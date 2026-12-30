@@ -29,5 +29,5 @@ pub use crate::cpu::CpuRenderer;
 pub use crate::image::{Frame, Image};
 pub use crate::shape::Shape;
 #[cfg(feature = "cpu")]
-pub use crate::testing::assert_pictures;
+pub use crate::testing::{assert_picture, assert_pictures};
 pub use crate::types::{Align, BadImage, Color, DrawError, Point, Size, TextStyle};

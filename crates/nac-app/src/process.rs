@@ -9,9 +9,8 @@ const RUNTIME_DIR: &str = "/run/nac-launcher";
 
 /// Writes a diagnostic line to stderr (which systemd sends to the journal), ignoring write errors
 /// so a closed stderr can never panic the app.
-#[cfg_attr(not(unix), allow(dead_code))]
-pub(crate) fn log(args: fmt::Arguments<'_>) {
-    let _ = writeln!(io::stderr(), "nac-app: {args}");
+pub fn log(args: fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr(), "{args}");
 }
 
 /// Derives the app id from the executable's folder or file stem (`a-z`, `0-9`, `-`).

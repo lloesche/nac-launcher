@@ -1,37 +1,42 @@
-//! Non-blocking Unix domain socket connection helper for [`crate::Connection`].
+//! Non-blocking Unix domain socket connection helper for [`crate::Connection`] and callers.
 
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Instant;
 
 use crate::{Connection, Error, Mode};
 
+/// Connects to a Unix domain socket in non-blocking mode (`SOCK_NONBLOCK | SOCK_CLOEXEC` on
+/// Linux) so a stuck peer with a full listen backlog can never block the caller's main loop.
+pub fn connect_unix_stream(path: &Path) -> io::Result<UnixStream> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_connect_nonblocking(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let s = UnixStream::connect(path)?;
+        s.set_nonblocking(true)?;
+        Ok(s)
+    }
+}
+
 impl Connection<UnixStream> {
     /// Connects to a Unix domain socket in non-blocking mode and starts the SASL handshake.
-    ///
-    /// On Linux, creates the socket with `SOCK_NONBLOCK | SOCK_CLOEXEC` before calling `connect`
-    /// so a hung peer with a full listen backlog can never block the main loop.
     pub fn connect_unix(
         path: &Path,
         mode: Mode,
         uid: u32,
         handshake_deadline: Instant,
     ) -> Result<Self, Error> {
-        #[cfg(target_os = "linux")]
-        let stream = linux_connect_nonblocking(path)?;
-        #[cfg(not(target_os = "linux"))]
-        let stream = {
-            let s = UnixStream::connect(path)?;
-            s.set_nonblocking(true)?;
-            s
-        };
+        let stream = connect_unix_stream(path)?;
         Ok(Self::new(stream, mode, uid, handshake_deadline))
     }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_connect_nonblocking(path: &Path) -> Result<UnixStream, Error> {
-    use std::io;
+fn linux_connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::FromRawFd;
 
@@ -55,13 +60,13 @@ fn linux_connect_nonblocking(path: &Path) -> Result<UnixStream, Error> {
 
     let path_bytes = path.as_os_str().as_bytes();
     if path_bytes.is_empty() || path_bytes.len() >= 108 || path_bytes.contains(&0) {
-        return Err(Error::Protocol("invalid Unix socket path"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid Unix socket path"));
     }
 
     // SAFETY: `socket` with standard Linux AF_UNIX/SOCK_STREAM flags returns a new fd or -1.
     let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
     if fd < 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
 
     let mut addr = SockAddrUn { sun_family: AF_UNIX as u16, sun_path: [0; 108] };
@@ -75,7 +80,7 @@ fn linux_connect_nonblocking(path: &Path) -> Result<UnixStream, Error> {
         if err.raw_os_error() != Some(EINPROGRESS) {
             // SAFETY: `fd` is owned here and not yet wrapped in `UnixStream`.
             unsafe { close(fd) };
-            return Err(err.into());
+            return Err(err);
         }
     }
 

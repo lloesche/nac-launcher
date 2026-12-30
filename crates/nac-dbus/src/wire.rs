@@ -74,6 +74,22 @@ impl Body {
         self
     }
 
+    /// Appends a D-Bus boolean (`b`).
+    pub fn bool(&mut self, value: bool) -> &mut Self {
+        self.align(4);
+        self.bytes.extend_from_slice(&u32::from(value).to_le_bytes());
+        self.signature.push('b');
+        self
+    }
+
+    /// Appends a D-Bus unsigned 16-bit integer (`q`).
+    pub fn uint16(&mut self, value: u16) -> &mut Self {
+        self.align(2);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.signature.push('q');
+        self
+    }
+
     /// Appends a D-Bus signed 32-bit integer (`i`).
     pub fn int32(&mut self, value: i32) -> &mut Self {
         self.align(4);
@@ -87,6 +103,22 @@ impl Body {
         self.align(4);
         self.bytes.extend_from_slice(&value.to_le_bytes());
         self.signature.push('u');
+        self
+    }
+
+    /// Appends a D-Bus signed 64-bit integer (`x`).
+    pub fn int64(&mut self, value: i64) -> &mut Self {
+        self.align(8);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.signature.push('x');
+        self
+    }
+
+    /// Appends a D-Bus unsigned 64-bit integer (`t`).
+    pub fn uint64(&mut self, value: u64) -> &mut Self {
+        self.align(8);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.signature.push('t');
         self
     }
 
@@ -232,6 +264,25 @@ impl Body {
         )
     }
 
+    /// Appends a dict entry (`{kv}`) inside an array (`a{kv}`).
+    pub fn dict_entry(
+        &mut self,
+        build: impl FnOnce(&mut Body) -> Result<(), Error>,
+    ) -> Result<&mut Self, Error> {
+        self.nested(
+            8,
+            |b| b.align(8),
+            build,
+            |b, _, inner_sig| {
+                let sig = format!("{{{inner_sig}}}");
+                validate_signature(&sig)?;
+                b.check_len(0)?;
+                b.signature.push_str(&sig);
+                Ok(())
+            },
+        )
+    }
+
     /// Appends a variant (`v`) with declared single-type signature `sig`.
     pub fn variant(
         &mut self,
@@ -317,6 +368,15 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
+    /// Reads a D-Bus boolean (`b`).
+    pub fn bool(&mut self) -> Result<bool, Error> {
+        match self.uint32()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::Protocol("invalid boolean value")),
+        }
+    }
+
     /// Reads a D-Bus signed 32-bit integer (`i`).
     pub fn int32(&mut self) -> Result<i32, Error> {
         Ok(self.uint32()? as i32)
@@ -327,6 +387,93 @@ impl<'a> Reader<'a> {
         self.align(4)?;
         let raw = self.take(4)?;
         Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    }
+
+    /// Skips one complete D-Bus value matching single-type signature `sig`.
+    ///
+    /// Useful when scanning `a{sv}` property maps (such as systemd's `Properties.GetAll`) where
+    /// only a handful of keys are inspected.
+    pub fn skip_value(&mut self, sig: &str) -> Result<(), Error> {
+        let bytes = sig.as_bytes();
+        let end = parse_single_type(bytes, 0, self.depth)?;
+        if end != bytes.len() {
+            return Err(Error::Protocol("skip_value expects a single complete type"));
+        }
+        self.skip_single_type(bytes, 0)?;
+        Ok(())
+    }
+
+    fn skip_single_type(&mut self, bytes: &[u8], start: usize) -> Result<usize, Error> {
+        let b = *bytes.get(start).ok_or(Error::Protocol("incomplete signature"))?;
+        match b {
+            b'y' => {
+                let _ = self.byte()?;
+                Ok(start + 1)
+            }
+            b'n' | b'q' => {
+                self.align(2)?;
+                let _ = self.take(2)?;
+                Ok(start + 1)
+            }
+            b'b' => {
+                let _ = self.bool()?;
+                Ok(start + 1)
+            }
+            b'i' | b'u' | b'h' => {
+                let _ = self.uint32()?;
+                Ok(start + 1)
+            }
+            b'x' | b't' | b'd' => {
+                self.align(8)?;
+                let _ = self.take(8)?;
+                Ok(start + 1)
+            }
+            b's' => {
+                let _ = self.string()?;
+                Ok(start + 1)
+            }
+            b'o' => {
+                let _ = self.object_path()?;
+                Ok(start + 1)
+            }
+            b'g' => {
+                let _ = self.dbus_signature()?;
+                Ok(start + 1)
+            }
+            b'v' => {
+                self.variant(|vsig, vr| vr.skip_value(vsig))?;
+                Ok(start + 1)
+            }
+            b'a' => {
+                let elem_end = parse_single_type(bytes, start + 1, self.depth)?;
+                let elem_sig = std::str::from_utf8(&bytes[start + 1..elem_end])
+                    .map_err(|_| Error::Protocol("invalid signature"))?;
+                let elem_align = single_type_alignment(elem_sig)?;
+                let _ = self.array(elem_align)?;
+                Ok(elem_end)
+            }
+            b'(' => {
+                let close = parse_single_type(bytes, start, self.depth)?;
+                self.structure(|r| {
+                    let mut i = start + 1;
+                    while i < close - 1 {
+                        i = r.skip_single_type(bytes, i)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(close)
+            }
+            b'{' => {
+                let close = parse_single_type(bytes, start, self.depth)?;
+                self.structure(|r| {
+                    let mid = r.skip_single_type(bytes, start + 1)?;
+                    let _ = r.skip_single_type(bytes, mid)?;
+                    Ok(())
+                })?;
+                Ok(close)
+            }
+            _ => Err(Error::Protocol("unknown type code")),
+        }
     }
 
     /// Reads a D-Bus UTF-8 string (`s`), verifying NUL termination and rejecting interior NULs.

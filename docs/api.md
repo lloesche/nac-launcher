@@ -20,8 +20,8 @@ fn main() -> std::process::ExitCode {
 ```
 
 That is the whole app. It looks where the switch is, presses if needed, waits for the car to confirm,
-and tries again, three times at most. Then it ends, and the launcher shows how it went: "Off", or a
-sentence that says why not. `design.md` has the rules.
+and tries again, three times at most. Then it ends, and the launcher shows how it went:
+"Stop and Start is off", or a sentence that says why not. `design.md` has the rules.
 
 ```rust
 /// Brings `switch` into `position` and ends. Returns what `main` returns.

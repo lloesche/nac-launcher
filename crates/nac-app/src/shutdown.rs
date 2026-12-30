@@ -31,11 +31,24 @@ impl Shutdown {
 
     /// Returns `true` if `SIGTERM` was received or the shutdown marker file exists.
     pub fn is_requested(&self) -> bool {
-        #[cfg(unix)]
-        if crate::sys::sigterm_received() {
-            return true;
-        }
+        self.sigterm_received() || self.prohibit_exists()
+    }
+
+    /// Returns `true` if `/run/prohibit_service_start` (unit shutdown marker) exists.
+    pub fn prohibit_exists(&self) -> bool {
         Path::new(&self.prohibit_path).exists()
+    }
+
+    /// Returns `true` if `SIGTERM` has been delivered to this process.
+    pub fn sigterm_received(&self) -> bool {
+        #[cfg(unix)]
+        {
+            crate::sys::sigterm_received()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     /// Returns a readable file descriptor that becomes ready when `SIGTERM` arrives, so a `poll`

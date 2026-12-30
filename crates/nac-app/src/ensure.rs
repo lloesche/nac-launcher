@@ -149,7 +149,10 @@ impl EnsureMachine {
 
         if let Some(until) = self.confirm_until {
             if current == Some(SwitchState::At(self.wanted)) {
-                return EnsureAction::Finish(EnsureOutcome::Done(self.wanted.label()));
+                return EnsureAction::Finish(EnsureOutcome::Done(done_label(
+                    self.switch,
+                    self.wanted,
+                )));
             }
             if now < until {
                 return EnsureAction::Wait(until);
@@ -159,7 +162,7 @@ impl EnsureMachine {
 
         match current {
             Some(SwitchState::At(pos)) if pos == self.wanted => {
-                EnsureAction::Finish(EnsureOutcome::Done(self.wanted.label()))
+                EnsureAction::Finish(EnsureOutcome::Done(done_label(self.switch, self.wanted)))
             }
             Some(SwitchState::At(_)) => {
                 if self.presses >= MAX_PRESSES || now + PRESS_HOLD >= self.deadline {
@@ -179,6 +182,13 @@ impl EnsureMachine {
 enum SwitchState {
     At(Position),
     Fault,
+}
+
+fn done_label(switch: Switch, position: Position) -> &'static str {
+    match (switch, position) {
+        (Switch::StopStart, Position::Off) => "Stop and Start is off",
+        (Switch::StopStart, Position::On) => "Stop and Start is on",
+    }
 }
 
 fn read_switch_state(car: &Car, switch: Switch) -> Option<SwitchState> {
@@ -662,7 +672,7 @@ mod tests {
     fn stop_start_on_switches_off_in_one_press() {
         let mut sim = Sim::new(Some(0));
         sim.bsi_flip_delay = Some(Duration::from_millis(200));
-        assert_eq!(sim.run(), EnsureOutcome::Done("Off"));
+        assert_eq!(sim.run(), EnsureOutcome::Done("Stop and Start is off"));
         assert_eq!(sim.presses.len(), 2);
         assert_eq!(sim.presses[1].1.duration_since(sim.presses[0].1), PRESS_HOLD);
         assert_eq!(sim.car_state, Some(1));
@@ -673,7 +683,7 @@ mod tests {
         // Cached Off without a change waits for the 5 s read, then exits Off with 0 presses.
         let mut sim = Sim::new(Some(1));
         let start = sim.now;
-        assert_eq!(sim.run(), EnsureOutcome::Done("Off"));
+        assert_eq!(sim.run(), EnsureOutcome::Done("Stop and Start is off"));
         assert!(sim.presses.is_empty());
         assert_eq!(sim.car_state, Some(1));
         assert!(sim.now.duration_since(start) >= Duration::from_secs(5));
@@ -691,7 +701,7 @@ mod tests {
         // Car reports real state On (0) as a push.
         sim.car_state = Some(0);
         sim.car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, sim.now);
-        assert_eq!(sim.run(), EnsureOutcome::Done("Off"));
+        assert_eq!(sim.run(), EnsureOutcome::Done("Stop and Start is off"));
         assert_eq!(sim.presses.iter().filter(|(p, _)| *p).count(), 1);
         assert_eq!(sim.car_state, Some(1));
     }
@@ -703,7 +713,7 @@ mod tests {
         // arrives at t=13 s and flips Off->On again. Accepted per design.md.
         let mut sim = Sim::new(Some(0));
         sim.bsi_flip_delay = Some(Duration::from_secs(8));
-        assert_eq!(sim.run(), EnsureOutcome::Done("Off"));
+        assert_eq!(sim.run(), EnsureOutcome::Done("Stop and Start is off"));
         assert_eq!(sim.presses.iter().filter(|(p, _)| *p).count(), 2);
         assert_eq!(sim.car_state, Some(1));
         // Drain the second toggle that was already in flight -> car flips back to On (0).

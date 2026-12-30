@@ -8,6 +8,11 @@ publish.workspace = true
 
 [dependencies]
 nac-dbus = { path = "../nac-dbus" }
+serde = { version = "1", default-features = false, features = ["std"] }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+
+[dev-dependencies]
+serde = { version = "1", default-features = false, features = ["derive", "std"] }
 
 [lints]
 workspace = true

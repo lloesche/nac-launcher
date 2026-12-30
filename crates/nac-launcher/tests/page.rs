@@ -1,0 +1,234 @@
+//! Golden-picture tests for the `800×425` launcher page (`empty`, `apps`, and `safe`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use nac_draw::{Image, Picture, assert_picture};
+use nac_launcher::launcher::{Event, Launcher, Memory, OOM_RESULT_TEXT};
+use nac_launcher::manifest::{AppId, AppKind, AppManifest};
+use nac_launcher::render::draw_page;
+use nac_launcher::units::{ActiveState, UnitSnapshot};
+
+fn golden_base(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden").join(name)
+}
+
+fn sample_app(
+    id: &str,
+    name: &str,
+    kind: AppKind,
+    on_boot: bool,
+    on_ignition: bool,
+) -> AppManifest {
+    AppManifest {
+        id: AppId::parse(id).unwrap(),
+        name: name.to_owned(),
+        icon: None,
+        program: id.to_owned(),
+        kind,
+        on_boot,
+        on_ignition,
+        dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{id}")),
+    }
+}
+
+#[test]
+fn empty_page_matches_reference_picture() {
+    let launcher = Launcher::new(Vec::new(), BTreeMap::new(), Memory::default(), true);
+    let mut picture = Picture::new();
+    draw_page(&launcher.page(), &BTreeMap::new(), &mut picture);
+    assert_picture(&picture, golden_base("empty"));
+}
+
+#[test]
+fn apps_page_matches_reference_picture() {
+    let apps = vec![
+        sample_app("start-stop-stopper", "Start/Stop Stopper", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", AppKind::Top, false, true),
+        sample_app("light-foot", "Light Foot", AppKind::Top, false, true),
+    ];
+    let switches = BTreeMap::from([
+        (AppId::parse("start-stop-stopper").unwrap(), true),
+        (AppId::parse("van-diesel").unwrap(), false),
+        (AppId::parse("light-foot").unwrap(), true),
+    ]);
+
+    let mut launcher = Launcher::new(apps, switches, Memory::default(), true);
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("start-stop-stopper").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    launcher.handle(
+        Event::Results(BTreeMap::from([(
+            AppId::parse("light-foot").unwrap(),
+            OOM_RESULT_TEXT.to_owned(),
+        )])),
+        Duration::from_secs(10),
+    );
+
+    let mut picture = Picture::new();
+    draw_page(&launcher.page(), &BTreeMap::new(), &mut picture);
+    assert_picture(&picture, golden_base("apps"));
+}
+
+#[test]
+fn safe_mode_page_matches_reference_picture() {
+    let apps = vec![
+        sample_app("start-stop-stopper", "Start/Stop Stopper", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", AppKind::Top, false, true),
+        sample_app("light-foot", "Light Foot", AppKind::Top, false, true),
+    ];
+    let switches = BTreeMap::from([
+        (AppId::parse("start-stop-stopper").unwrap(), true),
+        (AppId::parse("van-diesel").unwrap(), false),
+        (AppId::parse("light-foot").unwrap(), true),
+    ]);
+    let safe_mem = Memory { safe_mode: true, ..Memory::default() };
+    let mut safe = Launcher::new(apps, switches, safe_mem, true);
+    safe.handle(
+        Event::Results(BTreeMap::from([(
+            AppId::parse("light-foot").unwrap(),
+            OOM_RESULT_TEXT.to_owned(),
+        )])),
+        Duration::from_secs(10),
+    );
+    let mut picture = Picture::new();
+    draw_page(&safe.page(), &BTreeMap::new(), &mut picture);
+    assert_picture(&picture, golden_base("safe"));
+}
+
+fn synthetic_icon(bg: [u8; 3], badge: [u8; 3]) -> Image {
+    const W: u32 = 48;
+    const H: u32 = 48;
+    let mut raw = Vec::with_capacity((H * (1 + W * 4)) as usize);
+    for y in 0..H {
+        raw.push(0); // filter: None
+        for x in 0..W {
+            let dx = x as i32 - 24;
+            let dy = y as i32 - 24;
+            let inside_badge = dx * dx + dy * dy <= 12 * 12;
+            let rgb = if inside_badge { badge } else { bg };
+            raw.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xFF]);
+        }
+    }
+    let png = encode_uncompressed_rgba_png(W, H, &raw);
+    Image::from_png(&png).unwrap()
+}
+
+fn encode_uncompressed_rgba_png(w: u32, h: u32, raw_scanlines: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in data {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        (s2 << 16) | s1
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    push_chunk(&mut png, b"IHDR", &ihdr);
+
+    let mut zlib = vec![0x78, 0x01]; // zlib header, no compression
+    let mut pos = 0;
+    while pos < raw_scanlines.len() {
+        let end = (pos + 65535).min(raw_scanlines.len());
+        let last = u8::from(end == raw_scanlines.len());
+        let len = (end - pos) as u16;
+        zlib.push(last);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines[pos..end]);
+        pos = end;
+    }
+    zlib.extend_from_slice(&adler32(raw_scanlines).to_be_bytes());
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[test]
+fn scrolled_page_with_icons_matches_reference_picture() {
+    let apps = vec![
+        sample_app("start-stop-stopper", "Start/Stop Stopper", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", AppKind::Top, false, true),
+        sample_app("light-foot", "Light Foot", AppKind::Top, false, true),
+        sample_app("trip-meter", "Trip Meter", AppKind::Top, true, false),
+        sample_app("battery-watch", "Battery Watch", AppKind::Task, true, false),
+        sample_app("park-timer", "Park Timer", AppKind::Task, false, true),
+    ];
+    let switches = BTreeMap::from([
+        (AppId::parse("start-stop-stopper").unwrap(), true),
+        (AppId::parse("van-diesel").unwrap(), false),
+        (AppId::parse("light-foot").unwrap(), true),
+        (AppId::parse("trip-meter").unwrap(), true),
+    ]);
+
+    let mut launcher = Launcher::new(apps, switches, Memory::default(), true);
+    launcher.handle(
+        Event::Unit(AppId::parse("start-stop-stopper").unwrap(), UnitSnapshot::default()),
+        Duration::from_secs(10),
+    );
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("van-diesel").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    launcher.handle(
+        Event::Results(BTreeMap::from([(
+            AppId::parse("start-stop-stopper").unwrap(),
+            "Stop and Start is off".to_owned(),
+        )])),
+        Duration::from_secs(10),
+    );
+
+    let icons = BTreeMap::from([
+        (
+            AppId::parse("start-stop-stopper").unwrap(),
+            synthetic_icon([0x1E, 0x3A, 0x5F], [0x4E, 0xC9, 0xB0]),
+        ),
+        (
+            AppId::parse("van-diesel").unwrap(),
+            synthetic_icon([0x3B, 0x26, 0x48], [0xF0, 0xA8, 0x48]),
+        ),
+        (
+            AppId::parse("light-foot").unwrap(),
+            synthetic_icon([0x1C, 0x46, 0x34], [0x88, 0xE0, 0x6A]),
+        ),
+        (
+            AppId::parse("trip-meter").unwrap(),
+            synthetic_icon([0x4A, 0x2A, 0x22], [0xE8, 0x6B, 0x5B]),
+        ),
+    ]);
+
+    let mut picture = Picture::new();
+    draw_page(&launcher.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("scrolled"));
+}

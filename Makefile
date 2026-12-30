@@ -22,7 +22,7 @@ SETUP_BIN := $(TARGET_DIR)/$(MUSL_TARGET)/release/nac-launcher-setup
 .PHONY: all installer test lint check glibc clean
 
 all:
-	$(CARGO) build --release --locked -p start-stop-stopper --target $(MUSL_TARGET)
+	$(CARGO) build --release --locked -p start-stop-stopper -p nac-launcher --target $(MUSL_TARGET)
 
 installer:
 	$(CARGO) build --release --locked -p nac-launcher-setup --target $(MUSL_TARGET)

@@ -12,6 +12,7 @@ mod process;
 mod sensor;
 mod shutdown;
 pub mod signal;
+mod store;
 #[cfg(unix)]
 mod sys;
 mod systemd;
@@ -19,13 +20,50 @@ mod systemd;
 pub use car::Car;
 pub use ensure::ensure;
 pub use signal::{Position, Signal, StopStart, Switch};
+pub use store::Store;
 
 /// Low-level unit runtime helpers used by `nac-launcher` (not needed by regular apps).
 pub mod runtime {
+    use std::time::Duration;
+
     pub use crate::ensure::release_all_buttons;
     pub use crate::ignition::Ignition;
+    pub use crate::process::log;
     pub use crate::shutdown::Shutdown;
+    pub use crate::store::write_atomic;
     pub use crate::systemd::Systemd;
+
+    /// Standard reconnect backoff schedule (1, 2, 4, then every 10 s).
+    pub const RECONNECT_BACKOFFS: [Duration; 4] = [
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+        Duration::from_secs(4),
+        Duration::from_secs(10),
+    ];
+
+    /// Returns the process's current Unix user id.
+    #[cfg(unix)]
+    pub fn current_uid() -> u32 {
+        crate::sys::current_uid()
+    }
+
+    /// Polls `(fd, wants_write)` entries with `timeout`.
+    #[cfg(unix)]
+    pub fn poll(fds: &[(std::os::unix::io::RawFd, bool)], timeout: Duration) {
+        let mut pfds: Vec<crate::sys::PollFd> = fds
+            .iter()
+            .map(|&(fd, want_w)| crate::sys::PollFd {
+                fd,
+                events: if want_w {
+                    crate::sys::POLLIN | crate::sys::POLLOUT
+                } else {
+                    crate::sys::POLLIN
+                },
+                revents: 0,
+            })
+            .collect();
+        crate::sys::poll_fds(&mut pfds, timeout);
+    }
 }
 
 /// Operational health reported to systemd (`STATUS=`) and the launcher.

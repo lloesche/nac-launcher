@@ -27,6 +27,7 @@ mod field {
 #[derive(Debug)]
 pub(crate) struct RawMessage {
     pub kind: u8,
+    pub serial: Serial,
     pub reply_to: Option<u32>,
     pub path: Option<String>,
     pub interface: Option<String>,
@@ -106,6 +107,7 @@ pub(crate) fn parse_message(bytes: &[u8]) -> Result<RawMessage, Error> {
         return Err(Error::Protocol("message length mismatch"));
     }
     let kind = bytes[1];
+    let serial = Serial(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]));
     let fields_len = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
     let fields_end = FIXED_LEN + fields_len;
     let hdr_end = fields_end.next_multiple_of(8);
@@ -193,6 +195,7 @@ pub(crate) fn parse_message(bytes: &[u8]) -> Result<RawMessage, Error> {
 
     Ok(RawMessage {
         kind,
+        serial,
         reply_to,
         path,
         interface,

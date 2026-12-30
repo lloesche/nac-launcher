@@ -10,8 +10,8 @@ use crate::message::{
 };
 use crate::wire::Body;
 use crate::{
-    Error, Event, MAX_EVENTS, MAX_MESSAGE_BYTES, MAX_PENDING_CALLS, MAX_TX_BYTES, Method, Mode,
-    Reply, Serial, Signal,
+    Error, Event, MAX_EVENTS, MAX_MESSAGE_BYTES, MAX_PENDING_CALLS, MAX_TX_BYTES, Method,
+    MethodCall, Mode, Reply, Serial, Signal,
 };
 
 const MAX_AUTH_LINE: usize = 1024;
@@ -150,6 +150,47 @@ impl<S: Read + Write> Connection<S> {
         self.enqueue_tx(&bytes)?;
         self.pending.push(PendingCall { serial, deadline });
         Ok(serial)
+    }
+
+    /// Sends a `METHOD_RETURN` reply to an incoming [`MethodCall`].
+    pub fn reply(&mut self, to: &MethodCall, body: &Body) -> Result<(), Error> {
+        if self.phase != Phase::Ready {
+            return Err(Error::Protocol("connection is not ready"));
+        }
+        let serial = self.alloc_serial();
+        let bytes = encode_message(
+            &Header {
+                reply_to: Some(to.serial),
+                destination: to.sender.as_deref(),
+                ..Header::new(METHOD_RETURN, serial)
+            },
+            body,
+        )?;
+        self.enqueue_tx(&bytes)
+    }
+
+    /// Emits a D-Bus `SIGNAL` from an object hosted on this connection.
+    pub fn emit(
+        &mut self,
+        path: &str,
+        interface: &str,
+        member: &str,
+        body: &Body,
+    ) -> Result<(), Error> {
+        if self.phase != Phase::Ready {
+            return Err(Error::Protocol("connection is not ready"));
+        }
+        let serial = self.alloc_serial();
+        let bytes = encode_message(
+            &Header {
+                path: Some(path),
+                interface: Some(interface),
+                member: Some(member),
+                ..Header::new(SIGNAL, serial)
+            },
+            body,
+        )?;
+        self.enqueue_tx(&bytes)
     }
 
     /// Borrows the underlying stream.
@@ -333,7 +374,19 @@ impl<S: Read + Write> Connection<S> {
                 }));
                 Ok(())
             }
-            METHOD_CALL => Ok(()),
+            METHOD_CALL => {
+                let path = raw.path.ok_or(Error::Protocol("method call missing path"))?;
+                let member = raw.member.ok_or(Error::Protocol("method call missing member"))?;
+                self.events.push_back(Event::Call(MethodCall {
+                    serial: raw.serial,
+                    path,
+                    interface: raw.interface,
+                    member,
+                    sender: raw.sender,
+                    body: raw.body,
+                }));
+                Ok(())
+            }
             _ => Err(Error::Protocol("unknown message type")),
         }
     }
@@ -632,6 +685,52 @@ mod tests {
 
         let err = conn.drive(t0 + Duration::from_secs(2)).unwrap_err();
         assert!(matches!(err, Error::Timeout));
+    }
+
+    #[test]
+    fn incoming_method_call_delivers_event_and_sends_reply_error_and_signal() {
+        let t0 = Instant::now();
+        let mut conn =
+            Connection::new(MemoryStream::new(), Mode::Peer, 0, t0 + Duration::from_secs(2));
+        conn.stream_mut().push_rx(b"OK 1\r\n");
+        conn.drive(t0).unwrap();
+        conn.stream_mut().take_tx();
+        conn.pop_event();
+
+        let call_wire = encode_message(
+            &Header {
+                path: Some("/Browser"),
+                interface: Some("conn.brw.IBrowser"),
+                member: Some("getState"),
+                ..Header::new(METHOD_CALL, Serial(9))
+            },
+            &Body::new(),
+        )
+        .unwrap();
+        conn.stream_mut().push_rx(&call_wire);
+        conn.drive(t0).unwrap();
+
+        let Some(Event::Call(call)) = conn.pop_event() else {
+            panic!("expected incoming MethodCall");
+        };
+        assert_eq!(call.serial, Serial(9));
+        assert_eq!(call.member, "getState");
+
+        let mut rep = Body::new();
+        rep.int32(1);
+        conn.reply(&call, &rep).unwrap();
+        conn.emit("/Browser", "conn.brw.IBrowser", "onReady", &Body::new()).unwrap();
+        conn.drive(t0).unwrap();
+
+        let out = conn.stream_mut().take_tx();
+        let m1_len = message_len(&out).unwrap().unwrap();
+        let m1 = parse_message(&out[..m1_len]).unwrap();
+        assert_eq!(m1.kind, METHOD_RETURN);
+        assert_eq!(m1.reply_to, Some(9));
+
+        let m2 = parse_message(&out[m1_len..]).unwrap();
+        assert_eq!(m2.kind, SIGNAL);
+        assert_eq!(m2.member.as_deref(), Some("onReady"));
     }
 
     #[test]

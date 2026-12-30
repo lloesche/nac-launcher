@@ -15,6 +15,8 @@ use std::fmt;
 use std::io;
 
 pub use connection::Connection;
+#[cfg(unix)]
+pub use unix::connect_unix_stream;
 pub use wire::{Body, Reader};
 
 /// Standard path of the unit's system D-Bus socket.
@@ -116,6 +118,17 @@ pub struct Signal {
     pub body: Body,
 }
 
+/// Incoming D-Bus method call addressed to an object hosted on this connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodCall {
+    pub serial: Serial,
+    pub path: String,
+    pub interface: Option<String>,
+    pub member: String,
+    pub sender: Option<String>,
+    pub body: Body,
+}
+
 /// Events produced by [`Connection::pop_event`].
 #[derive(Debug)]
 pub enum Event {
@@ -125,4 +138,6 @@ pub enum Event {
     Reply { serial: Serial, result: Result<Reply, Error> },
     /// An incoming signal arrived.
     Signal(Signal),
+    /// An incoming method call arrived.
+    Call(MethodCall),
 }

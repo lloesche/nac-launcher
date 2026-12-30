@@ -19,17 +19,6 @@ pub enum Position {
     Off,
 }
 
-impl Position {
-    /// Short driver-facing label shown by the launcher once reached.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::On => "On",
-            Self::Off => "Off",
-        }
-    }
-}
-
 /// Switches that [`crate::ensure`] can toggle via `SensorFramework`.
 ///
 /// Only the switches in this enum can be written; the library has no general-purpose signal write.
