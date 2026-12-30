@@ -301,20 +301,9 @@ impl Car {
         }
     }
 
-    pub(crate) fn apply_signal(
-        &mut self,
-        id: i32,
-        status: i32,
-        data: &[u8],
-        source: ValueSource,
-        now: Instant,
-    ) {
+    pub(crate) fn apply_signal(&mut self, id: i32, data: &[u8], source: ValueSource, now: Instant) {
         let key = SignalKey::Sensor(id);
         if key == IGNITION.key {
-            if status != 0 {
-                self.set_ignition(IgnitionState::Unknown);
-                return;
-            }
             match signal::decode_sensor(id, data) {
                 Some(val @ SignalValue::Bool(false)) => {
                     // 0 counts when reported as a change, or when still 0 five seconds after
@@ -343,7 +332,7 @@ impl Car {
             }
         }
 
-        let Some(value) = (status == 0).then(|| signal::decode_sensor(id, data)).flatten() else {
+        let Some(value) = signal::decode_sensor(id, data) else {
             self.entries.remove(&key);
             return;
         };
@@ -417,17 +406,15 @@ mod tests {
         let t0 = Instant::now();
         let mut live = Car::new();
         live.on_connected(t0);
-        live.apply_signal(IGNITION.sensor_id().unwrap(), 0, &[1], ValueSource::Read, t0);
+        live.apply_signal(IGNITION.sensor_id().unwrap(), &[1], ValueSource::Read, t0);
         live.apply_signal(
             SPEED_KMH.sensor_id().unwrap(),
-            0,
             &5000u16.to_be_bytes(),
             ValueSource::Push,
             t0 + Duration::from_millis(10),
         );
         live.apply_signal(
             SPEED_KMH.sensor_id().unwrap(),
-            0,
             &5250u16.to_be_bytes(),
             ValueSource::Push,
             t0 + Duration::from_millis(25),
@@ -491,33 +478,33 @@ mod tests {
         let t0 = Instant::now();
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(signal::IGNITION_ID, 0, &[1], ValueSource::Read, t0);
+        car.apply_signal(signal::IGNITION_ID, &[1], ValueSource::Read, t0);
 
         // Speed valid bit (294): 0 = invalid hides speed even when 293 pushes 0.
-        car.apply_signal(SPEED_KMH_ID, 0, &[0, 0], ValueSource::Push, t0);
-        car.apply_signal(SPEED_VALID_ID, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(SPEED_KMH_ID, &[0, 0], ValueSource::Push, t0);
+        car.apply_signal(SPEED_VALID_ID, &[0], ValueSource::Push, t0);
         assert_eq!(car.get(SPEED_KMH), None);
         assert_eq!(car.arrivals(SPEED_KMH).count(), 0);
-        car.apply_signal(SPEED_VALID_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(SPEED_VALID_ID, &[1], ValueSource::Push, t0);
         assert_eq!(car.get(SPEED_KMH), Some(0.0));
 
         // Consumption inhibit (593 = 1) counts immediately even from Read and covers BOTH
         // instant consumption (595) and trip average consumption (651).
-        car.apply_signal(CONSO_INHIBIT_ID, 0, &[1], ValueSource::Read, t0);
-        car.apply_signal(CONSUMPTION_ID, 0, &[0, 0], ValueSource::Push, t0);
-        car.apply_signal(TRIP_CONSUMPTION_ID, 0, &[0, 0], ValueSource::Push, t0);
+        car.apply_signal(CONSO_INHIBIT_ID, &[1], ValueSource::Read, t0);
+        car.apply_signal(CONSUMPTION_ID, &[0, 0], ValueSource::Push, t0);
+        car.apply_signal(TRIP_CONSUMPTION_ID, &[0, 0], ValueSource::Push, t0);
         assert_eq!(car.get(CONSUMPTION_L_PER_100KM), None);
         assert_eq!(car.get(TRIP_CONSUMPTION_L_PER_100KM), None);
 
-        car.apply_signal(CONSO_INHIBIT_ID, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(CONSO_INHIBIT_ID, &[0], ValueSource::Push, t0);
         assert_eq!(car.get(CONSUMPTION_L_PER_100KM), Some(0.0));
         assert_eq!(car.get(TRIP_CONSUMPTION_L_PER_100KM), Some(0.0));
 
         // Range inhibit (594 = 1) hides RANGE_KM even when 596 sends 0.
-        car.apply_signal(RANGE_INHIBIT_ID, 0, &[1], ValueSource::Read, t0);
-        car.apply_signal(RANGE_KM_ID, 0, &[0, 0], ValueSource::Push, t0);
+        car.apply_signal(RANGE_INHIBIT_ID, &[1], ValueSource::Read, t0);
+        car.apply_signal(RANGE_KM_ID, &[0, 0], ValueSource::Push, t0);
         assert_eq!(car.get(RANGE_KM), None);
-        car.apply_signal(RANGE_INHIBIT_ID, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(RANGE_INHIBIT_ID, &[0], ValueSource::Push, t0);
         assert_eq!(car.get(RANGE_KM), Some(0.0));
     }
 
@@ -529,21 +516,21 @@ mod tests {
         car.on_connected(t0);
 
         // Cached / read 0 of ignition before 5 s -> Unknown (NOT Off).
-        car.apply_signal(ign_id, 0, &[0], ValueSource::Read, t0);
+        car.apply_signal(ign_id, &[0], ValueSource::Read, t0);
         assert!(car.is_ignition_unknown());
         assert!(!car.is_ignition_off());
         assert_eq!(car.get(IGNITION), None);
 
         // Contact (1) counts at once from any source.
-        car.apply_signal(ign_id, 0, &[1], ValueSource::Read, t0 + Duration::from_secs(1));
+        car.apply_signal(ign_id, &[1], ValueSource::Read, t0 + Duration::from_secs(1));
         assert_eq!(car.get(IGNITION), Some(true));
 
         // A stale read 0 before 5 s must not override a known On state.
-        car.apply_signal(ign_id, 0, &[0], ValueSource::Read, t0 + Duration::from_secs(2));
+        car.apply_signal(ign_id, &[0], ValueSource::Read, t0 + Duration::from_secs(2));
         assert_eq!(car.get(IGNITION), Some(true));
 
         // A pushed 0 immediately counts as Off.
-        car.apply_signal(ign_id, 0, &[0], ValueSource::Push, t0 + Duration::from_secs(3));
+        car.apply_signal(ign_id, &[0], ValueSource::Push, t0 + Duration::from_secs(3));
         assert!(car.is_ignition_off());
         assert_eq!(car.get(IGNITION), Some(false));
     }
@@ -555,12 +542,12 @@ mod tests {
         let mut car = Car::new();
         car.on_connected(t0);
 
-        car.apply_signal(ign_id, 0, &[0], ValueSource::Read, t0);
-        car.apply_signal(ign_id, 0, &[0], ValueSource::Read, t0 + Duration::from_secs(4));
+        car.apply_signal(ign_id, &[0], ValueSource::Read, t0);
+        car.apply_signal(ign_id, &[0], ValueSource::Read, t0 + Duration::from_secs(4));
         assert!(car.is_ignition_unknown());
         assert_eq!(car.get(IGNITION), None);
 
-        car.apply_signal(ign_id, 0, &[0], ValueSource::Read, t0 + Duration::from_secs(5));
+        car.apply_signal(ign_id, &[0], ValueSource::Read, t0 + Duration::from_secs(5));
         assert!(car.is_ignition_off());
         assert_eq!(car.get(IGNITION), Some(false));
     }
@@ -573,14 +560,14 @@ mod tests {
         let mut car = Car::new();
         car.on_connected(t0);
 
-        car.apply_signal(stt_id, 0, &[0], ValueSource::Read, t0);
+        car.apply_signal(stt_id, &[0], ValueSource::Read, t0);
         assert_eq!(car.get(STOP_START), None);
 
-        car.apply_signal(ign_id, 0, &[1], ValueSource::Read, t0);
-        car.apply_signal(stt_id, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(ign_id, &[1], ValueSource::Read, t0);
+        car.apply_signal(stt_id, &[0], ValueSource::Push, t0);
         assert_eq!(car.get(STOP_START), Some(StopStart::On));
 
-        car.apply_signal(stt_id, 0, &[3], ValueSource::Push, t0);
+        car.apply_signal(stt_id, &[3], ValueSource::Push, t0);
         assert_eq!(car.get(STOP_START), None);
         assert!(car.next_poll_read_at(stt_id).is_some());
 
@@ -589,10 +576,10 @@ mod tests {
 
         let t_rec = t0 + Duration::from_secs(10);
         car.on_connected(t_rec);
-        car.apply_signal(ign_id, 0, &[1], ValueSource::Read, t_rec);
-        car.apply_signal(stt_id, 0, &[0], ValueSource::Read, t_rec + Duration::from_secs(4));
+        car.apply_signal(ign_id, &[1], ValueSource::Read, t_rec);
+        car.apply_signal(stt_id, &[0], ValueSource::Read, t_rec + Duration::from_secs(4));
         assert_eq!(car.get(STOP_START), None);
-        car.apply_signal(stt_id, 0, &[0], ValueSource::Read, t_rec + Duration::from_secs(5));
+        car.apply_signal(stt_id, &[0], ValueSource::Read, t_rec + Duration::from_secs(5));
         assert_eq!(car.get(STOP_START), Some(StopStart::On));
     }
 }

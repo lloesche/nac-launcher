@@ -441,8 +441,8 @@ mod tests {
     fn connected_car(t0: Instant) -> Car {
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
-        car.apply_signal(SPEED_KMH_ID, 0, &[0, 0], ValueSource::Push, t0);
+        car.apply_signal(IGNITION_ID, &[1], ValueSource::Push, t0);
+        car.apply_signal(SPEED_KMH_ID, &[0, 0], ValueSource::Push, t0);
         car
     }
 
@@ -481,26 +481,20 @@ mod tests {
         let mut sd = Systemd::for_test();
         let mut runner = DashboardStep::new(ProbeApp::new(), MockDisplay::new());
 
-        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[1], ValueSource::Push, t0);
         runner.tick(t0, STEP_INTERVAL, &mut car, &[], &mut sd);
         assert_eq!(runner.display.wanted.get(), TopView::Full);
         assert_eq!(runner.display.draw_calls, 1);
 
         // PopUp (2) hides the app while update() continues running.
-        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, 0, &[2], ValueSource::Push, t0 + STEP_INTERVAL);
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[2], ValueSource::Push, t0 + STEP_INTERVAL);
         runner.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &[], &mut sd);
         assert_eq!(runner.display.wanted.get(), TopView::Hidden);
         assert_eq!(runner.display.draw_calls, 1);
         assert_eq!(runner.app.updates, 2);
 
         // Window (3) resumes drawing in Half view.
-        car.apply_signal(
-            CLUSTER_DISPLAY_MODE_ID,
-            0,
-            &[3],
-            ValueSource::Push,
-            t0 + STEP_INTERVAL * 2,
-        );
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[3], ValueSource::Push, t0 + STEP_INTERVAL * 2);
         runner.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &[], &mut sd);
         assert_eq!(runner.display.wanted.get(), TopView::Half);
         assert_eq!(runner.display.draw_calls, 2);
@@ -523,7 +517,6 @@ mod tests {
         // Moving: +0.35 g forward, +0.25 g left.
         car.apply_signal(
             SPEED_KMH_ID,
-            0,
             &5000u16.to_be_bytes(),
             ValueSource::Push,
             t0 + Duration::from_millis(2020),
@@ -550,13 +543,7 @@ mod tests {
         car.on_disconnected();
         runner.tick(t_move + Duration::from_millis(600), STEP_INTERVAL, &mut car, &[], &mut sd);
         car.on_connected(t_move + Duration::from_millis(700));
-        car.apply_signal(
-            IGNITION_ID,
-            0,
-            &[1],
-            ValueSource::Push,
-            t_move + Duration::from_millis(700),
-        );
+        car.apply_signal(IGNITION_ID, &[1], ValueSource::Push, t_move + Duration::from_millis(700));
         let t_rec = t_move + Duration::from_millis(720);
         runner.tick(
             t_rec,
@@ -569,21 +556,9 @@ mod tests {
         assert!((runner.app.last_forward_g.unwrap() - 0.20).abs() < 1e-4);
 
         // Real ignition off -> on starts a new trip and clears calibration.
-        car.apply_signal(
-            IGNITION_ID,
-            0,
-            &[0],
-            ValueSource::Push,
-            t_rec + Duration::from_millis(50),
-        );
+        car.apply_signal(IGNITION_ID, &[0], ValueSource::Push, t_rec + Duration::from_millis(50));
         runner.tick(t_rec + Duration::from_millis(60), STEP_INTERVAL, &mut car, &[], &mut sd);
-        car.apply_signal(
-            IGNITION_ID,
-            0,
-            &[1],
-            ValueSource::Push,
-            t_rec + Duration::from_millis(100),
-        );
+        car.apply_signal(IGNITION_ID, &[1], ValueSource::Push, t_rec + Duration::from_millis(100));
         let t_new = t_rec + Duration::from_millis(120);
         runner.tick(
             t_new,

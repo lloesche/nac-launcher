@@ -26,11 +26,11 @@ fn sensor_method(member: &str) -> Method<'_> {
     Method { destination: "", path: SENSOR_SRV_PATH, interface: SENSOR_SRV_IFACE, member }
 }
 
-/// Raw signal entry from `SensorFramework` (`(iiay)`).
+/// One of the signals that `SensorFramework` sends: `(iiay)`, which is its number, the time of the
+/// value in milliseconds, and the value. The time is 0 until the car drives, and we have our own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawSignal {
     pub id: i32,
-    pub status: i32,
     pub data: Vec<u8>,
 }
 
@@ -55,9 +55,9 @@ pub(crate) fn encode_signal_ids(ids: &[i32]) -> Result<Body, DbusError> {
 pub(crate) fn encode_set_signals(signals: &[(i32, i32, &[u8])]) -> Result<Body, DbusError> {
     let mut body = Body::new();
     body.array("(iiay)", |a| {
-        for &(id, status, data) in signals {
+        for &(id, time, data) in signals {
             a.structure(|s| {
-                s.int32(id).int32(status).byte_array(data)?;
+                s.int32(id).int32(time).byte_array(data)?;
                 Ok(())
             })?;
         }
@@ -74,9 +74,9 @@ pub(crate) fn decode_signal_list(
     while !arr.is_empty() {
         arr.structure(|s| {
             let id = s.int32()?;
-            let status = s.int32()?;
+            let _time = s.int32()?;
             let data = s.byte_array()?.to_vec();
-            out.push(RawSignal { id, status, data });
+            out.push(RawSignal { id, data });
             Ok(())
         })?;
     }
@@ -309,7 +309,6 @@ impl<S: Read + Write> SensorSession<S> {
                                         for item in list {
                                             car.apply_signal(
                                                 item.id,
-                                                item.status,
                                                 &item.data,
                                                 ValueSource::Read,
                                                 now,
@@ -550,7 +549,7 @@ fn apply_notification(
             } else {
                 ValueSource::Push
             };
-            car.apply_signal(item.id, item.status, &item.data, source, now);
+            car.apply_signal(item.id, &item.data, source, now);
         }
     }
 }
@@ -818,6 +817,19 @@ mod tests {
         let dl = session.next_deadline(&car).unwrap();
         assert!(dl > t_mid, "expected future call timeout, got {dl:?} <= {t_mid:?}");
         assert_eq!(dl, t0 + CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn a_value_with_a_time_counts_like_one_without() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        car.on_connected(t0);
+        for (time, value) in [(0, 1), (89_182, 0), (91_486, 1)] {
+            let body = encode_set_signals(&[(IGNITION_ID, time, &[value])]).unwrap();
+            let list = decode_signal_list(&mut body.reader("a(iiay)").unwrap()).unwrap();
+            car.apply_signal(list[0].id, &list[0].data, ValueSource::Push, t0);
+            assert_eq!(car.is_ignition_on(), value == 1);
+        }
     }
 
     #[test]
