@@ -13,4 +13,3 @@ pub mod render;
 pub mod settings;
 pub mod units;
 pub mod view;
-pub mod window;

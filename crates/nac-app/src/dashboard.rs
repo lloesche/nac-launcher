@@ -72,53 +72,75 @@ pub fn dashboard(app: impl Dashboard) -> ExitCode {
     }
 }
 
-#[cfg(any(test, all(target_arch = "arm", target_os = "linux", target_env = "gnu")))]
-mod runner {
+#[cfg(unix)]
+pub(crate) use beat::Beat;
+#[cfg(any(test, unix))]
+pub(crate) use beat::{IgnitionEdge, STEP_INTERVAL, health_status};
+
+#[cfg(any(test, unix))]
+mod beat {
     use std::time::{Duration, Instant};
 
-    use nac_draw::Canvas;
-    use nac_draw::top_screen::TopView;
-
-    use super::Dashboard;
     use crate::Health;
-    use crate::accel::{AccelCalibrator, AccelEvent, STANDSTILL_MAX_KMH};
     use crate::car::Car;
-    use crate::signal::{CLUSTER_DISPLAY_MODE, FORWARD_G, SIDEWAYS_G, SPEED_KMH};
-    use crate::systemd::Systemd;
 
-    /// Steady dashboard step period: 30 steps per second (~33.33 ms).
-    pub(super) const STEP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
+    /// Steady app step period: 30 steps per second (~33.33 ms).
+    pub(crate) const STEP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
-    /// Duration after which a silent top-screen worker thread counts as stuck and stops watchdog
-    /// pings. Changing the view takes two calls to the window manager, and its library gives up on
-    /// each only after six seconds.
-    const SCREEN_STUCK_LIMIT: Duration = Duration::from_secs(15);
+    /// Tracks ignition `off/unknown -> on` edges for both dashboards and windowed apps.
+    #[derive(Debug, Default)]
+    pub(crate) struct IgnitionEdge {
+        was_on: bool,
+    }
 
-    /// Duration after which missing 50 Hz accelerometer samples make `FORWARD_G` / `SIDEWAYS_G`
-    /// unknown again (so a stalled I2C bus never leaves stale g-forces frozen on screen).
-    const ACCEL_STALE_LIMIT: Duration = Duration::from_millis(500);
+    impl IgnitionEdge {
+        /// Returns `(entered_on, became_off)` for the current `car` state.
+        pub(crate) fn update(&mut self, car: &Car) -> (bool, bool) {
+            if car.is_ignition_on() && !self.was_on {
+                self.was_on = true;
+                (true, false)
+            } else if car.is_ignition_off() {
+                let was = self.was_on;
+                self.was_on = false;
+                (false, was)
+            } else {
+                (false, false)
+            }
+        }
+    }
+
+    /// Formats the systemd `STATUS=` text with library priority: `Car` > `extra` > `app`.
+    pub(crate) fn health_status(car: &Car, extra: Option<String>, app: Health) -> String {
+        match car.health() {
+            Health::Degraded(msg) => msg,
+            Health::Ok => extra.unwrap_or_else(|| match app {
+                Health::Ok => String::new(),
+                Health::Degraded(msg) => msg,
+            }),
+        }
+    }
 
     /// Steady-rate step scheduler that absorbs long pauses or slow draws without burst catch-up.
     #[derive(Debug)]
-    pub(super) struct Beat {
+    pub(crate) struct Beat {
         period: Duration,
         next: Instant,
         last: Instant,
     }
 
     impl Beat {
-        pub(super) fn new(now: Instant, period: Duration) -> Self {
+        pub(crate) fn new(now: Instant, period: Duration) -> Self {
             Self { period, next: now, last: now }
         }
 
-        pub(super) fn next_at(&self) -> Instant {
+        pub(crate) fn next_at(&self) -> Instant {
             self.next
         }
 
         /// If a step is due at `now`, advances the schedule and returns the elapsed time since the
         /// previous step. After a long pause or slow `draw`, jumps `next` forward to `now + period`
         /// so the loop does not fire a burst of catch-up steps.
-        pub(super) fn take_due(&mut self, now: Instant) -> Option<Duration> {
+        pub(crate) fn take_due(&mut self, now: Instant) -> Option<Duration> {
             if now < self.next {
                 return None;
             }
@@ -131,6 +153,30 @@ mod runner {
             Some(elapsed)
         }
     }
+}
+
+#[cfg(any(test, all(target_arch = "arm", target_os = "linux", target_env = "gnu")))]
+mod runner {
+    use std::time::{Duration, Instant};
+
+    use nac_draw::Canvas;
+    use nac_draw::top_screen::TopView;
+
+    use super::Dashboard;
+    pub(crate) use super::beat::{Beat, IgnitionEdge, STEP_INTERVAL, health_status};
+    use crate::accel::{AccelCalibrator, AccelEvent, STANDSTILL_MAX_KMH};
+    use crate::car::Car;
+    use crate::signal::{CLUSTER_DISPLAY_MODE, FORWARD_G, SIDEWAYS_G, SPEED_KMH};
+    use crate::systemd::Systemd;
+
+    /// Duration after which a silent top-screen worker thread counts as stuck and stops watchdog
+    /// pings. Changing the view takes two calls to the window manager, and its library gives up on
+    /// each only after six seconds.
+    const SCREEN_STUCK_LIMIT: Duration = Duration::from_secs(15);
+
+    /// Duration after which missing 50 Hz accelerometer samples make `FORWARD_G` / `SIDEWAYS_G`
+    /// unknown again (so a stalled I2C bus never leaves stale g-forces frozen on screen).
+    const ACCEL_STALE_LIMIT: Duration = Duration::from_millis(500);
 
     /// Narrow display interface matching `nac_draw::top_screen::TopScreen` so the 30 fps dashboard
     /// step logic is tested deterministically on the PC.
@@ -150,7 +196,7 @@ mod runner {
         calibrator: AccelCalibrator,
         last_accel_at: Option<Instant>,
         accel_unsupported: Option<String>,
-        was_ignition_on: bool,
+        ignition: IgnitionEdge,
     }
 
     impl<A: Dashboard, D: DashboardDisplay> DashboardStep<A, D> {
@@ -161,7 +207,7 @@ mod runner {
                 calibrator: AccelCalibrator::default(),
                 last_accel_at: None,
                 accel_unsupported: None,
-                was_ignition_on: false,
+                ignition: IgnitionEdge::default(),
             }
         }
 
@@ -175,11 +221,10 @@ mod runner {
             systemd: &mut Systemd,
         ) {
             let ign_on = car.is_ignition_on();
-            if ign_on && !self.was_ignition_on {
+            let (entered_on, became_off) = self.ignition.update(car);
+            if entered_on {
                 self.app.ignition_on();
-                self.was_ignition_on = true;
-            } else if car.is_ignition_off() {
-                self.was_ignition_on = false;
+            } else if became_off {
                 self.calibrator.reset();
                 self.last_accel_at = None;
             }
@@ -230,17 +275,8 @@ mod runner {
             car.clear_arrivals();
 
             // Health priority: SensorFramework > top-screen worker > unsupported accel > app.
-            let status = match car.health() {
-                Health::Degraded(msg) => msg,
-                Health::Ok => {
-                    self.display.health().or_else(|| self.accel_unsupported.clone()).unwrap_or_else(
-                        || match self.app.health() {
-                            Health::Ok => String::new(),
-                            Health::Degraded(msg) => msg,
-                        },
-                    )
-                }
-            };
+            let extra = self.display.health().or_else(|| self.accel_unsupported.clone());
+            let status = health_status(car, extra, self.app.health());
             systemd.status(&status);
 
             // Stop answering the watchdog if the top-screen worker thread is stuck.

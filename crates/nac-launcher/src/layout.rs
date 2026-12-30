@@ -143,8 +143,8 @@ pub struct EmptyStateLayout {
 
 /// Shared `800×425` page chrome matching `07-grid` and `08-app-info`.
 pub const LAYOUT: Layout = Layout {
-    width: 800,
-    height: 425,
+    width: nac_app::runtime::handover::WINDOW_WIDTH,
+    height: nac_app::runtime::handover::WINDOW_HEIGHT,
     list_bottom: 365,
     drag_threshold_px: 8,
     header_title_x: 24,

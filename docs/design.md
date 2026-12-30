@@ -48,7 +48,7 @@ version = "0.1.0"
 name = "Start/Stop Stopper"
 icon = "icon.png"                # 96x96, PNG with transparency
 program = "start-stop-stopper"   # in this folder
-kind = "task"                    # "task": does one thing and exits. "top": draws on the top screen
+kind = "task"                    # "task": does one thing and exits. "top": top screen. "window": touchscreen window
 on_boot = false                  # may start when the unit has booted
 on_ignition = true               # may start at every ignition on
 ```
@@ -77,8 +77,12 @@ launcher (an install may be in progress).
   a second time goes forward again. *(The on-screen Updates page that triggers updates and revert is
   not built yet; the layout, locking, recovery, and swap helpers live in `crates/nac-apps`.)*
 
-A third kind, an app with a window on the touchscreen, follows with the first app that needs one. It
-is known to work: the launcher destroys its surface, and the app registers one under the same name.
+A third kind, `kind = "window"`, is a long-running app with an 800×425 window on the touchscreen.
+It lives on while its window is closed. The launcher and `nac-app` share one Wayland client and
+coordinate handover over `/run/nac-launcher/window.sock` (`SHOW`, `RELEASE`, `COVERED`, `RELEASED`):
+the launcher destroys its own Wayland surface before sending `SHOW`, the app destroys its surface
+before replying `RELEASED`, and if an app crashes (socket EOF) or hangs on `RELEASE` (2 s timeout)
+the launcher stops a hung app and reclaims the touchscreen by itself.
 
 ## The library
 
@@ -247,7 +251,8 @@ launcher that was started again goes on exactly like one that has just been star
 5. **The pages.** The main page is a scrollable icon grid (three columns, two visible rows) with
    the app's name underneath. A running app is marked on its icon with a mint dot and a mint bar
    under the name; a small subtitle and matching badge appear only for `"Starting…"`, `"Stopping…"`,
-   or an error. A tap on a tile starts the app, or stops it if it is starting or running. At the
+   or an error. A tap on a tile starts the app, or stops it if it is starting or running (for a
+   `window` app, tapping while running opens its window without restarting it). At the
    bottom right sits `"App info"`, which opens a scrollable list (three visible rows) showing each
    app's name, installed version, and `"On boot"` / `"On ignition"` switches (only where `app.toml`
    allows them), leaving the right side open for future update and revert controls. In safe mode,

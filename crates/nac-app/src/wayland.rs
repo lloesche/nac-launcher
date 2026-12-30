@@ -1,7 +1,7 @@
 //! Minimal, self-healing Wayland `wl_shm` + `wl_ivi` window client.
 //!
-//! Structured as a self-contained module with no knowledge of the browser portal so it can move
-//! into `nac-app` unchanged when the first windowed touchscreen app needs it.
+//! Shared by `nac-launcher` and windowed apps (`nac_app::window`) so the repository has a single
+//! Wayland client.
 //!
 //! Key unit behaviours encoded here:
 //! - `winston` advertises two `wl_seat` globals that both report every tap; we bind **only the
@@ -18,6 +18,49 @@ pub enum TouchEvent {
     Move { id: i32, x: i32, y: i32 },
     Up { id: i32 },
     Cancel,
+}
+
+/// Single-finger touch event with finger IDs resolved and last position remembered for `Up`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Touch {
+    Down { x: i32, y: i32 },
+    Move { x: i32, y: i32 },
+    Up { x: i32, y: i32 },
+    Cancel,
+}
+
+/// Tracks the first active finger from multi-touch `wl_touch` events, ignoring secondary fingers
+/// until the active finger lifts or cancels.
+#[derive(Debug, Default)]
+pub struct SingleTouch {
+    active_finger: Option<i32>,
+    pos: (i32, i32),
+}
+
+impl SingleTouch {
+    pub fn feed(&mut self, tev: TouchEvent) -> Option<Touch> {
+        match tev {
+            TouchEvent::Down { id, x, y } if self.active_finger.is_none() => {
+                self.active_finger = Some(id);
+                self.pos = (x, y);
+                Some(Touch::Down { x, y })
+            }
+            TouchEvent::Move { id, x, y } if self.active_finger == Some(id) => {
+                self.pos = (x, y);
+                Some(Touch::Move { x, y })
+            }
+            TouchEvent::Up { id } if self.active_finger == Some(id) => {
+                self.active_finger = None;
+                Some(Touch::Up { x: self.pos.0, y: self.pos.1 })
+            }
+            TouchEvent::Cancel if self.active_finger.take().is_some() => Some(Touch::Cancel),
+            _ => None,
+        }
+    }
+
+    pub fn cancel(&mut self) -> Option<Touch> {
+        self.active_finger.take().map(|_| Touch::Cancel)
+    }
 }
 
 /// Encodes a Wayland string argument (4-byte length including NUL, bytes, NUL, 4-byte padding).
@@ -281,12 +324,12 @@ pub mod unix {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::ptr;
     use std::slice;
     use std::time::Instant;
 
-    use nac_app::runtime::{RECONNECT_BACKOFFS, log};
+    use crate::runtime::{RECONNECT_BACKOFFS, log};
 
     use super::{OutMsg, ProtocolState, TouchEvent, wl_put_str};
 
@@ -340,7 +383,7 @@ pub mod unix {
     impl ShmBuf {
         fn new(size: usize) -> io::Result<Self> {
             // Without a name as soon as it is open: nothing stays behind, however we end.
-            let path = format!("/tmp/nac_launcher_shm_{}", std::process::id());
+            let path = format!("/tmp/nac_wayland_shm_{}", std::process::id());
             let _ = fs::remove_file(&path);
             let file =
                 File::options().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
@@ -383,9 +426,11 @@ pub mod unix {
 
     /// Self-healing Wayland `wl_shm` window registered with `wl_ivi`.
     pub struct Window {
+        runtime_dir: PathBuf,
         surface_name: String,
         width: i32,
         height: i32,
+        active: bool,
         sock: Option<UnixStream>,
         shm: Option<ShmBuf>,
         proto: ProtocolState,
@@ -397,10 +442,23 @@ pub mod unix {
 
     impl Window {
         pub fn new(surface_name: impl Into<String>, width: i32, height: i32) -> Self {
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+            Self::in_runtime_dir(dir.into(), surface_name, width, height)
+        }
+
+        /// A window of the compositor whose socket is in `runtime_dir`.
+        pub(super) fn in_runtime_dir(
+            runtime_dir: PathBuf,
+            surface_name: impl Into<String>,
+            width: i32,
+            height: i32,
+        ) -> Self {
             Self {
+                runtime_dir,
                 surface_name: surface_name.into(),
                 width,
                 height,
+                active: true,
                 sock: None,
                 shm: None,
                 proto: ProtocolState::new(),
@@ -408,6 +466,105 @@ pub mod unix {
                 retry_idx: 0,
                 next_retry: None,
                 cancel_pending: false,
+            }
+        }
+
+        /// Enables or disables this Wayland surface.
+        ///
+        /// Disabling destroys `wl_surface` and closes the compositor socket immediately so another
+        /// process can register the same `wl_ivi` surface name cleanly.
+        pub fn set_active(&mut self, active: bool) {
+            if self.active == active {
+                return;
+            }
+            self.active = active;
+            if active {
+                self.retry_idx = 0;
+                self.next_retry = None;
+            } else {
+                self.release_surface();
+            }
+        }
+
+        /// Immediately destroys the Wayland surface (if created), waits briefly for a
+        /// `wl_display::sync` roundtrip so the compositor deregisters the IVI surface name before
+        /// another process claims it, and closes the compositor socket.
+        pub fn release_surface(&mut self) {
+            if let Some(surf_id) = self.proto.surface_id {
+                // wl_surface::destroy (opcode 0, no payload)
+                let _ =
+                    self.send_msg(&OutMsg { object_id: surf_id, opcode: 0, payload: Vec::new() });
+                // wl_display::sync (object 1, opcode 0, new_id = callback_id)
+                let cb_id = self.proto.alloc_id();
+                if self
+                    .send_msg(&OutMsg {
+                        object_id: 1,
+                        opcode: 0,
+                        payload: cb_id.to_le_bytes().to_vec(),
+                    })
+                    .is_ok()
+                {
+                    self.wait_sync_done(cb_id, std::time::Duration::from_millis(100));
+                }
+            }
+            self.sock = None;
+            self.shm = None;
+            self.proto = ProtocolState::new();
+            self.rx.clear();
+            self.cancel_pending = true;
+        }
+
+        /// Destroys and re-registers the surface when the launcher already believes it owns the
+        /// window (e.g., recovering after a launcher restart while an app held the surface).
+        pub fn reregister(&mut self) {
+            if !self.active {
+                return;
+            }
+            self.release_surface();
+            self.retry_idx = 0;
+            self.next_retry = None;
+        }
+
+        fn wait_sync_done(&mut self, cb_id: u32, limit: std::time::Duration) {
+            let deadline = Instant::now() + limit;
+            while Instant::now() < deadline {
+                let Some(ref mut sock) = self.sock else {
+                    return;
+                };
+                let mut tmp = [0u8; 512];
+                match sock.read(&mut tmp) {
+                    Ok(0) => return,
+                    Ok(n) => self.rx.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return;
+                        }
+                        crate::runtime::poll(
+                            &[(sock.as_raw_fd(), false)],
+                            rem.min(std::time::Duration::from_millis(20)),
+                        );
+                        continue;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => return,
+                }
+                while self.rx.len() >= 8 {
+                    let obj = u32::from_le_bytes([self.rx[0], self.rx[1], self.rx[2], self.rx[3]]);
+                    let word = u32::from_le_bytes([self.rx[4], self.rx[5], self.rx[6], self.rx[7]]);
+                    let size = (word >> 16) as usize;
+                    let op = (word & 0xffff) as u16;
+                    if size < 8 || !size.is_multiple_of(4) {
+                        return;
+                    }
+                    if self.rx.len() < size {
+                        break;
+                    }
+                    self.rx.drain(..size);
+                    if obj == cb_id && op == 0 {
+                        return;
+                    }
+                }
             }
         }
 
@@ -419,7 +576,7 @@ pub mod unix {
         /// Returns `true` when the window is ready to accept a frame (`wl_buffer::release` received
         /// or first frame not yet committed).
         pub fn can_draw(&self) -> bool {
-            self.sock.is_some() && self.proto.can_draw()
+            self.active && self.sock.is_some() && self.proto.can_draw()
         }
 
         /// Returns `true` if the window is connected and has not yet committed its first picture.
@@ -432,6 +589,9 @@ pub mod unix {
             let mut touches = Vec::new();
             if std::mem::take(&mut self.cancel_pending) {
                 touches.push(TouchEvent::Cancel);
+            }
+            if !self.active {
+                return touches;
             }
             if self.sock.is_none() {
                 if self.next_retry.is_none_or(|t| now >= t) {
@@ -496,9 +656,7 @@ pub mod unix {
                         match self.setup_surface_and_buffer() {
                             Ok(()) => self.retry_idx = 0,
                             Err(err) => {
-                                log(format_args!(
-                                    "nac-launcher: wayland window setup failed: {err}"
-                                ));
+                                log(format_args!("nac-app: wayland window setup failed: {err}"));
                                 failed = true;
                             }
                         }
@@ -524,6 +682,9 @@ pub mod unix {
             picture: &nac_draw::Picture,
             now: Instant,
         ) -> bool {
+            if !self.active {
+                return false;
+            }
             let Some(slot) = self.proto.free_buffer_slot() else {
                 return false;
             };
@@ -538,7 +699,7 @@ pub mod unix {
             let start = slot * frame_bytes;
             let dst = &mut shm.as_mut_slice()[start..start + frame_bytes];
             if let Err(err) = renderer.render_argb8888(picture, dst) {
-                log(format_args!("nac-launcher: render_argb8888 failed: {err}"));
+                log(format_args!("nac-app: render_argb8888 failed: {err}"));
                 return false;
             }
 
@@ -572,9 +733,7 @@ pub mod unix {
         }
 
         fn try_connect(&mut self, now: Instant) {
-            let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_owned());
-            let path = format!("{dir}/wayland-0");
-            match nac_dbus::connect_unix_stream(Path::new(&path)) {
+            match nac_dbus::connect_unix_stream(&self.runtime_dir.join("wayland-0")) {
                 Ok(sock) => {
                     self.sock = Some(sock);
                     self.proto = ProtocolState::new();
@@ -781,5 +940,43 @@ mod tests {
     fn wl_read_str_rejects_max_u32_without_overflow() {
         let mut off = 0;
         assert_eq!(wl_read_str(&u32::MAX.to_le_bytes(), &mut off), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compositor_restart_emits_cancel_and_reconnects_after_backoff() {
+        use std::os::unix::net::UnixListener;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("nac_wl_restart_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("wayland-0");
+        let l1 = UnixListener::bind(&sock_path).unwrap();
+        l1.set_nonblocking(true).unwrap();
+
+        let t0 = Instant::now();
+        let mut win =
+            unix::Window::in_runtime_dir(dir.clone(), "/Browser/IWebPageWindow1", 800, 425);
+        let _ = win.step(t0);
+        let (peer1, _) = l1.accept().unwrap();
+        assert!(win.fd().is_some());
+
+        // Compositor crashes (peer1 drops + listener replaced).
+        drop(peer1);
+        drop(l1);
+        let touches = win.step(t0 + Duration::from_millis(10));
+        assert_eq!(touches, vec![TouchEvent::Cancel]);
+        assert!(win.fd().is_none());
+
+        // Compositor restarts -> window reconnects after 1 s backoff.
+        let _ = std::fs::remove_file(&sock_path);
+        let l2 = UnixListener::bind(&sock_path).unwrap();
+        l2.set_nonblocking(true).unwrap();
+        let _ = win.step(t0 + Duration::from_secs(2));
+        assert!(l2.accept().is_ok(), "window must reconnect after compositor restart");
+        assert!(win.fd().is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

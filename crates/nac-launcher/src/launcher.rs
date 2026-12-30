@@ -56,6 +56,9 @@ pub const MAX_RELOAD_ATTEMPTS: usize = 4;
 /// Result text written to `/run/nac-launcher/<id>.result` when an app exceeds 200 MiB RSS.
 pub const OOM_RESULT_TEXT: &str = "Stopped: used too much memory";
 
+/// Result text written to `/run/nac-launcher/<id>.result` when a windowed app hangs on release.
+pub const HUNG_WINDOW_RESULT_TEXT: &str = "Stopped: did not release screen";
+
 /// Why an app was placed into the serial start queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -130,6 +133,8 @@ pub enum Event {
     TouchUp { x: i32, y: i32 },
     /// Touch gesture cancelled by compositor or compositor disconnect.
     TouchCancel,
+    /// A `kind = "window"` app failed to release the touchscreen in time; stop it with retries.
+    StopHungWindow(AppId),
     /// `SIGTERM`: exit the launcher and leave all running apps alone.
     Sigterm,
     /// Unit shutdown (`/run/prohibit_service_start` or portal `sgnShutDown`): stop apps and exit.
@@ -157,6 +162,9 @@ pub enum Action {
     ReloadGaveUp,
     /// Start `nac-firewall.service` to allow outgoing IPv4 connections.
     AllowOutgoing,
+    /// Hand the touchscreen window to a `kind = "window"` app (immediately if already connected,
+    /// or as soon as it connects after starting).
+    ShowWindow(AppId),
     /// Exit the launcher process.
     Exit,
 }
@@ -478,9 +486,10 @@ impl Launcher {
                 }
             }
             Event::TouchDown { x, y } => {
-                if self.visible {
-                    self.view.touch_down(x, y);
-                }
+                // The compositor only delivers wl_touch while our surface is visible on screen;
+                // if the launcher restarted while Connect Apps was already open, recover visibility.
+                self.visible = true;
+                self.view.touch_down(x, y);
             }
             Event::TouchMove { x, y } => {
                 self.view.touch_move(x, y, self.apps.len());
@@ -494,6 +503,15 @@ impl Launcher {
             }
             Event::TouchCancel => {
                 self.view.touch_cancel(self.apps.len());
+            }
+            Event::StopHungWindow(id) => {
+                self.request_stop(
+                    id,
+                    Some(HUNG_WINDOW_RESULT_TEXT.to_owned()),
+                    None,
+                    now,
+                    &mut actions,
+                );
             }
             Event::Sigterm => {
                 self.shutting_down = true;
@@ -633,7 +651,6 @@ impl Launcher {
             || !self.firmware_ok
             || !self.bus_ready
             || self.reload != ReloadState::Done
-            || !self.all_units_known()
         {
             return;
         }
@@ -655,6 +672,18 @@ impl Launcher {
                 *memory_dirty = true;
                 continue;
             };
+
+            // Wait until this app's own state is known (and for dashboards, all dashboards' states
+            // so we never start two dashboards at once).
+            if self.unit(&app.id).is_none()
+                || (app.kind == AppKind::Top
+                    && self
+                        .apps
+                        .iter()
+                        .any(|a| a.kind == AppKind::Top && self.unit(&a.id).is_none()))
+            {
+                return;
+            }
 
             if self.unit_errors.contains(&app.id) {
                 self.memory.queue.remove(0);
@@ -701,7 +730,10 @@ impl Launcher {
             );
             self.active_start =
                 Some(ActiveStart { id: app.id.clone(), started_at: now, awaiting_accept: true });
-            actions.push(Action::Start(app.id));
+            actions.push(Action::Start(app.id.clone()));
+            if app.kind == AppKind::Window && front.reason == QueueReason::User {
+                actions.push(Action::ShowWindow(app.id));
+            }
             return;
         }
     }
@@ -715,13 +747,26 @@ impl Launcher {
     ) {
         match target {
             HitTarget::App(id) => {
-                if !self.firmware_ok || !self.all_units_known() {
+                if !self.firmware_ok {
                     return;
                 }
                 let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() else {
                     return;
                 };
+                if self.unit(&id).is_none()
+                    || (app.kind == AppKind::Top
+                        && self
+                            .apps
+                            .iter()
+                            .any(|a| a.kind == AppKind::Top && self.unit(&a.id).is_none()))
+                {
+                    return;
+                }
                 if self.unit(&id).is_some_and(UnitSnapshot::is_starting_or_running) {
+                    if app.kind == AppKind::Window {
+                        actions.push(Action::ShowWindow(id));
+                        return;
+                    }
                     let prev_len = self.memory.queue.len();
                     self.memory.queue.retain(|item| item.id != id);
                     if self.memory.queue.len() != prev_len {
@@ -1790,5 +1835,57 @@ mod tests {
             safe.handle(Event::NodeState(5), Duration::from_secs(10))
                 .contains(&Action::AllowOutgoing)
         );
+    }
+
+    #[test]
+    fn window_app_starts_on_tap_and_reopens_window_when_already_running() {
+        let apps = vec![app("plex", AppKind::Window, false, false)];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+
+        // 1. Tap stopped window app -> Start + ShowWindow.
+        let acts = tap(&mut l, 100, 90, 11);
+        assert!(acts.contains(&Action::Start(id("plex"))));
+        assert!(acts.contains(&Action::ShowWindow(id("plex"))));
+
+        // 2. App is now Active (window closed in background): tile is marked running.
+        l.handle(Event::StartAccepted(id("plex")), Duration::from_secs(12));
+        l.handle(Event::Unit(id("plex"), snap(ActiveState::Active)), Duration::from_secs(12));
+        assert_eq!(grid_tiles(&l.page())[0].badge, TileBadge::Running);
+
+        // 3. Tap already-running window app -> ShowWindow only (never stops or restarts it).
+        let acts = tap(&mut l, 100, 90, 13);
+        assert_eq!(acts, vec![Action::ShowWindow(id("plex"))]);
+    }
+
+    #[test]
+    fn tapping_known_window_app_works_even_when_another_app_state_is_unknown() {
+        let apps = vec![
+            app("win-a", AppKind::Window, false, false),
+            app("win-b", AppKind::Window, false, false),
+        ];
+        let mut l = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::BusReady(true), Duration::from_secs(1));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(2));
+        l.handle(Event::Visible(true), Duration::from_secs(3));
+        // Only win-a's unit state is known; win-b's state is still unknown (None).
+        l.handle(Event::Unit(id("win-a"), snap(ActiveState::Inactive)), Duration::from_secs(4));
+
+        let acts = tap(&mut l, 100, 90, 5);
+        assert!(acts.contains(&Action::Start(id("win-a"))));
+        assert!(acts.contains(&Action::ShowWindow(id("win-a"))));
+    }
+
+    #[test]
+    fn touch_after_restart_without_set_visible_recovers_visibility_and_opens_app() {
+        let apps = vec![app("win-a", AppKind::Window, false, false)];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        // Simulate restart while page is already visible: `setVisible(true)` was never re-sent.
+        assert!(!l.is_visible());
+
+        let acts = tap(&mut l, 100, 90, 11);
+        assert!(l.is_visible());
+        assert!(acts.contains(&Action::Start(id("win-a"))));
+        assert!(acts.contains(&Action::ShowWindow(id("win-a"))));
     }
 }

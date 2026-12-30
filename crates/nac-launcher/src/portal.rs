@@ -11,7 +11,7 @@ use crate::layout::LAYOUT;
 pub const PORTAL_BUS_NAME: &str = "conn.brw.Browser1000000";
 
 /// Wayland IVI surface name and D-Bus page-window path expected by `PortalBrowserApplication`.
-pub const PAGE_WINDOW_PATH: &str = "/Browser/IWebPageWindow1";
+pub const PAGE_WINDOW_PATH: &str = nac_app::runtime::handover::WINDOW_SURFACE_NAME;
 
 /// Signal emitted in response to a portal method call.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -135,7 +135,7 @@ pub fn render_unit(app: &AppManifest, launcher_bin: &str) -> String {
     let _ = writeln!(out, "OOMScoreAdjust=900");
 
     match app.kind {
-        AppKind::Top => {
+        AppKind::Top | AppKind::Window => {
             let _ = writeln!(out, "Type=notify");
             let _ = writeln!(out, "TimeoutStartSec=15");
             let _ = writeln!(out, "WatchdogSec=10");

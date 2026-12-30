@@ -82,6 +82,44 @@ pub enum Health { Ok, Degraded(String) }
 An app that only shows the car's values has no data of its own and needs `draw` alone. So it can't go
 on showing a value that is gone.
 
+## A window on the touchscreen
+
+An app with `kind = "window"` in `app.toml` lives on while its window is closed (for example, while
+a film plays on the top screen). The library owns the Wayland surface and hands it back to the
+launcher in the right order when closed, covered, or stopped.
+
+```rust
+pub fn window(app: impl WindowApp) -> ExitCode;
+
+pub trait WindowApp {
+    /// Draws the page (800x425). Called while the window is `Open` (and once for the first frame
+    /// if covered at open) and shown only if the picture changed.
+    fn draw(&self, canvas: &mut Canvas) {}
+    /// A finger touch on the touchscreen, in canvas pixels.
+    fn touch(&mut self, touch: Touch) {}
+    /// 30 steps a second, also while the window is `Covered` or `Closed`.
+    /// Return `WindowAction::Close` to give the touchscreen back to the launcher; the app keeps running.
+    fn update(&mut self, car: &Car, window: Window, elapsed: Duration) -> WindowAction {
+        WindowAction::Keep
+    }
+    /// The ignition was switched on: a new trip begins.
+    fn ignition_on(&mut self) {}
+    /// How the app is, for the launcher's page. The library adds lost connections by itself.
+    fn health(&self) -> Health { Health::Ok }
+}
+
+pub enum Window { Open, Covered, Closed }
+pub enum WindowAction { Keep, Close }
+pub enum Touch { Down { x: i32, y: i32 }, Move { x: i32, y: i32 }, Up { x: i32, y: i32 }, Cancel }
+```
+
+`update` goes on while the window is closed, so an app that has nothing to do then should do
+nothing and return `WindowAction::Keep`. Meanwhile, the launcher's row shows the app's `Health`,
+or `"Running"`. Tapping the row again opens the window without restarting the app. The unit's
+bottom-left arrow closes the whole Connect Apps area and leaves the app open behind it, so an app
+needs its own way back ending in `WindowAction::Close`. The accelerometer (`FORWARD_G`,
+`SIDEWAYS_G`) is not available in `WindowApp` (dashboards only).
+
 ## The car
 
 ```rust

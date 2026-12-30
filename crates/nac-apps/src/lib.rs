@@ -249,6 +249,8 @@ pub enum AppKind {
     Task,
     /// Long-running dashboard on the top screen; at most one runs at a time.
     Top,
+    /// Long-running app with a window on the touchscreen; lives on while its window is closed.
+    Window,
 }
 
 /// Validated metadata for an installed app.

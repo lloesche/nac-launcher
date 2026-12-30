@@ -10,6 +10,7 @@ mod car;
 mod dashboard;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod ensure;
+mod handover;
 mod ignition;
 mod process;
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -20,6 +21,8 @@ mod store;
 #[cfg(unix)]
 mod sys;
 mod systemd;
+mod wayland;
+mod window;
 
 pub use car::Car;
 #[cfg(not(target_arch = "arm"))]
@@ -29,6 +32,7 @@ pub use ensure::ensure;
 pub use nac_draw::{Align, BadImage, Canvas, Color, Image, Point, Shape, Size, TextStyle};
 pub use signal::{Gear, Position, Signal, StopStart, Switch};
 pub use store::Store;
+pub use window::{Touch, Window, WindowAction, WindowApp, window};
 
 /// Low-level unit runtime helpers used by `nac-launcher` (not needed by regular apps).
 pub mod runtime {
@@ -40,6 +44,16 @@ pub mod runtime {
     pub use crate::shutdown::Shutdown;
     pub use crate::store::{SETTINGS_DIR, write_atomic};
     pub use crate::systemd::Systemd;
+
+    /// Window handover protocol and server/client used by `nac-launcher` and `nac_app::window`.
+    pub mod handover {
+        pub use crate::handover::*;
+    }
+
+    /// Minimal self-healing Wayland `wl_shm` + `wl_ivi` client shared by `nac-launcher` and apps.
+    pub mod wayland {
+        pub use crate::wayland::*;
+    }
 
     /// Standard reconnect backoff schedule (1, 2, 4, then every 10 s).
     pub const RECONNECT_BACKOFFS: [Duration; 4] = [

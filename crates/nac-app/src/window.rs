@@ -1,0 +1,603 @@
+//! Windowed touchscreen app trait (`kind = "window"`) and 30 fps runner.
+//!
+//! The library owns the Wayland surface and the handover socket with `nac-launcher`, ensuring the
+//! surface is always destroyed before replying `RELEASED` and reclaimed automatically if the app
+//! crashes or hangs.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use nac_draw::Canvas;
+
+use crate::Health;
+use crate::car::Car;
+pub use crate::wayland::Touch;
+
+/// Current touchscreen window state handed to [`WindowApp::update`] on every step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    /// This app holds the touchscreen window and it is visible.
+    Open,
+    /// This app holds the touchscreen window, but another unit page covers it.
+    Covered,
+    /// The launcher holds the touchscreen; the app keeps running in the background.
+    Closed,
+}
+
+/// Action returned by [`WindowApp::update`] and [`WindowApp::back`] to keep or close the
+/// touchscreen window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowAction {
+    /// Keep the current window state.
+    #[default]
+    Keep,
+    /// Destroy the touchscreen surface and hand the touchscreen back to the launcher.
+    /// The app keeps running.
+    Close,
+}
+
+/// A long-running app with a window on the touchscreen (`kind = "window"` in `app.toml`).
+pub trait WindowApp {
+    /// Draws the page (`800×425`). Called while the window is [`Window::Open`] (and once for the
+    /// initial frame if covered at open), and shown only if the picture changed.
+    fn draw(&self, _canvas: &mut Canvas) {}
+
+    /// A finger touch on the touchscreen, in canvas pixels.
+    fn touch(&mut self, _touch: Touch) {}
+
+    /// Advances the app by one step: 30 times a second, also while the window is
+    /// [`Window::Covered`] or [`Window::Closed`]. An app that has nothing to do while closed
+    /// should simply return [`WindowAction::Keep`].
+    ///
+    /// Return [`WindowAction::Close`] to give the touchscreen back to the launcher while keeping
+    /// the app running.
+    fn update(&mut self, _car: &Car, _window: Window, _elapsed: Duration) -> WindowAction {
+        WindowAction::Keep
+    }
+
+    /// The ignition was switched on: a new trip begins.
+    fn ignition_on(&mut self) {}
+
+    /// How the app is, for the launcher's page (shown as the row's status while running, or
+    /// `"Running"` when `Health::Ok`). The library adds lost connections by itself.
+    fn health(&self) -> Health {
+        Health::Ok
+    }
+}
+
+/// Runs a [`WindowApp`] on the head unit at 30 steps a second until `SIGTERM` or
+/// `/run/prohibit_service_start`.
+pub fn window(app: impl WindowApp) -> ExitCode {
+    #[cfg(unix)]
+    {
+        unit_live::run_window(app)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = app;
+        ExitCode::FAILURE
+    }
+}
+
+#[cfg(any(test, unix))]
+mod runner {
+    use std::time::{Duration, Instant};
+
+    use nac_draw::Picture;
+
+    use super::{Window, WindowAction, WindowApp};
+    use crate::car::Car;
+    use crate::dashboard::{IgnitionEdge, health_status};
+    use crate::handover::{ServerMsg, WINDOW_HEIGHT, WINDOW_WIDTH};
+    use crate::systemd::Systemd;
+    use crate::wayland::{SingleTouch, TouchEvent};
+
+    /// Narrow surface abstraction so [`WindowStep`] is tested deterministically on the PC.
+    pub(super) trait WindowSurface {
+        fn open(&mut self);
+        fn close(&mut self);
+        fn can_draw(&self) -> bool;
+        fn needs_first_frame(&self) -> bool;
+        fn present(&mut self, picture: &Picture, now: Instant) -> bool;
+    }
+
+    /// Pure step coordinator for a [`WindowApp`].
+    pub(super) struct WindowStep<A, S> {
+        pub(super) app: A,
+        pub(super) surface: S,
+        held: bool,
+        covered: bool,
+        touch: SingleTouch,
+        picture: Picture,
+        last_picture: Picture,
+        have_drawn: bool,
+        ignition: IgnitionEdge,
+    }
+
+    impl<A: WindowApp, S: WindowSurface> WindowStep<A, S> {
+        pub(super) fn new(app: A, surface: S) -> Self {
+            Self {
+                app,
+                surface,
+                held: false,
+                covered: false,
+                touch: SingleTouch::default(),
+                picture: Picture::new(),
+                last_picture: Picture::new(),
+                have_drawn: false,
+                ignition: IgnitionEdge::default(),
+            }
+        }
+
+        pub(super) fn state(&self) -> Window {
+            if !self.held {
+                Window::Closed
+            } else if self.covered {
+                Window::Covered
+            } else {
+                Window::Open
+            }
+        }
+
+        /// Processes incoming handover messages immediately.
+        ///
+        /// Returns `true` if `RELEASED` must be sent back to `nac-launcher` (always AFTER the
+        /// Wayland surface has been destroyed).
+        pub(super) fn handle_handover(&mut self, msgs: &[ServerMsg]) -> bool {
+            let mut send_released = false;
+            for &msg in msgs {
+                match msg {
+                    ServerMsg::Show => {
+                        if !self.held {
+                            self.held = true;
+                            self.covered = false;
+                            self.have_drawn = false;
+                            self.surface.open();
+                        }
+                        send_released = false;
+                    }
+                    ServerMsg::Release => {
+                        if self.held {
+                            self.close_surface();
+                            send_released = true;
+                        }
+                    }
+                    ServerMsg::Covered(c) => {
+                        if self.covered != c {
+                            self.covered = c;
+                            if c && let Some(cancel) = self.touch.cancel() {
+                                self.app.touch(cancel);
+                            }
+                        }
+                    }
+                }
+            }
+            send_released && !self.held
+        }
+
+        /// Delivers raw Wayland touch events immediately while [`Window::Open`].
+        pub(super) fn handle_touches(&mut self, touches: &[TouchEvent]) {
+            if self.state() != Window::Open {
+                return;
+            }
+            for &tev in touches {
+                if let Some(t) = self.touch.feed(tev) {
+                    self.app.touch(t);
+                }
+            }
+        }
+
+        /// Runs one 30 Hz step (`update`, `draw`, health, watchdog).
+        ///
+        /// Returns `true` if `RELEASED` must be sent back to `nac-launcher` (always AFTER the
+        /// Wayland surface has been destroyed).
+        pub(super) fn tick(
+            &mut self,
+            now: Instant,
+            elapsed: Duration,
+            car: &mut Car,
+            systemd: &mut Systemd,
+        ) -> bool {
+            let (entered_on, _) = self.ignition.update(car);
+            if entered_on {
+                self.app.ignition_on();
+            }
+
+            car.set_step_time(now);
+            let action = self.app.update(car, self.state(), elapsed);
+            car.clear_arrivals();
+
+            let mut send_released = false;
+            if action == WindowAction::Close && self.held {
+                self.close_surface();
+                send_released = true;
+            }
+
+            // Draw while Open, and also commit the first frame if Covered at SHOW so uncovering
+            // never shows a black screen.
+            let should_draw = self.state() == Window::Open || (self.held && !self.have_drawn);
+            if should_draw && self.surface.can_draw() {
+                let app = &self.app;
+                self.picture.record(WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32, |canvas| {
+                    app.draw(canvas);
+                });
+                if (!self.have_drawn
+                    || self.surface.needs_first_frame()
+                    || self.picture != self.last_picture)
+                    && self.surface.present(&self.picture, now)
+                {
+                    std::mem::swap(&mut self.last_picture, &mut self.picture);
+                    self.have_drawn = true;
+                }
+            }
+
+            let status = health_status(car, None, self.app.health());
+            systemd.status(&status);
+            systemd.watchdog(now);
+
+            send_released
+        }
+
+        pub(super) fn close_surface(&mut self) {
+            self.surface.close();
+            self.held = false;
+            self.covered = false;
+            self.have_drawn = false;
+            if let Some(cancel) = self.touch.cancel() {
+                self.app.touch(cancel);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unit_live {
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::ExitCode;
+    use std::time::{Duration, Instant};
+
+    use nac_dbus::{Connection, Mode};
+    use nac_draw::{CpuRenderer, Picture};
+
+    use super::WindowApp;
+    use super::runner::{WindowStep, WindowSurface};
+    use crate::car::Car;
+    use crate::dashboard::{Beat, STEP_INTERVAL};
+    use crate::handover::unix::HandoverClient;
+    use crate::handover::{WINDOW_HEIGHT, WINDOW_SOCK_PATH, WINDOW_SURFACE_NAME, WINDOW_WIDTH};
+    use crate::process;
+    use crate::runtime::poll;
+    use crate::sensor::SensorSession;
+    use crate::shutdown::Shutdown;
+    use crate::signal::IGNITION_ID;
+    use crate::sys::current_uid;
+    use crate::systemd::Systemd;
+    use crate::wayland::unix::Window as WaylandWindow;
+
+    struct LiveSurface {
+        wl: WaylandWindow,
+        renderer: CpuRenderer,
+    }
+
+    impl LiveSurface {
+        fn new() -> Self {
+            let mut wl = WaylandWindow::new(WINDOW_SURFACE_NAME, WINDOW_WIDTH, WINDOW_HEIGHT);
+            wl.set_active(false);
+            Self { wl, renderer: CpuRenderer::new() }
+        }
+    }
+
+    impl WindowSurface for LiveSurface {
+        fn open(&mut self) {
+            self.wl.set_active(true);
+        }
+
+        fn close(&mut self) {
+            self.wl.set_active(false);
+        }
+
+        fn can_draw(&self) -> bool {
+            self.wl.can_draw()
+        }
+
+        fn needs_first_frame(&self) -> bool {
+            self.wl.needs_first_frame()
+        }
+
+        fn present(&mut self, picture: &Picture, now: Instant) -> bool {
+            self.wl.present_picture(&mut self.renderer, picture, now)
+        }
+    }
+
+    pub(super) fn run_window(app: impl WindowApp) -> ExitCode {
+        let app_id = process::detect_app_id();
+        process::install_panic_hook(app_id.clone());
+
+        let uid = current_uid();
+        let now = Instant::now();
+        let shutdown = Shutdown::install();
+        if shutdown.prohibit_exists() {
+            return ExitCode::SUCCESS;
+        }
+
+        let id_str = app_id.unwrap_or_else(|| "unknown".to_owned());
+        let mut systemd = Systemd::from_env();
+        let mut car = Car::new();
+        let mut sensor: SensorSession<UnixStream> = SensorSession::new(now, &[IGNITION_ID]);
+        let mut handover = HandoverClient::new(WINDOW_SOCK_PATH, id_str);
+        let mut step = WindowStep::new(app, LiveSurface::new());
+        let mut beat = Beat::new(now, STEP_INTERVAL);
+
+        let mut open = |path: &str, mode: Mode, deadline: Instant| {
+            Connection::connect_unix(Path::new(path), mode, uid, deadline)
+        };
+
+        systemd.ready();
+
+        while !shutdown.is_requested() {
+            let now = Instant::now();
+            let _ = sensor.step(now, &mut car, &mut open);
+
+            let handover_msgs = handover.step(now);
+            if step.handle_handover(&handover_msgs) {
+                handover.send_released(now);
+            }
+
+            // Drive Wayland once right after handover so `Show` connects immediately.
+            let touches = step.surface.wl.step(now);
+            step.handle_touches(&touches);
+
+            if let Some(elapsed) = beat.take_due(now) {
+                let close_release = step.tick(now, elapsed, &mut car, &mut systemd);
+                sensor.subscribe(&car.requested_sensor_ids());
+                if close_release {
+                    handover.send_released(Instant::now());
+                }
+            }
+
+            let mut fds = Vec::with_capacity(4);
+            if let Some(fd) = handover.poll_fd() {
+                fds.push(fd);
+            }
+            if let Some(fd) = step.surface.wl.fd() {
+                fds.push((fd, false));
+            }
+            if let Some(fd) = sensor.poll_fd() {
+                fds.push(fd);
+            }
+            if let Some(fd) = shutdown.wake_fd() {
+                fds.push((fd, false));
+            }
+
+            let now = Instant::now();
+            let mut wait = beat.next_at().saturating_duration_since(now);
+            if let Some(dl) = sensor.next_deadline(&car) {
+                wait = wait.min(dl.saturating_duration_since(now));
+            }
+            poll(&fds, wait.max(Duration::from_millis(1)));
+        }
+
+        step.close_surface();
+        handover.send_released(Instant::now());
+        systemd.stopping();
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use nac_draw::{Canvas, Color, Picture, Shape};
+
+    use super::runner::{WindowStep, WindowSurface};
+    use super::{Touch, Window, WindowAction, WindowApp};
+    use crate::car::Car;
+    use crate::dashboard::STEP_INTERVAL;
+    use crate::handover::ServerMsg;
+    use crate::systemd::Systemd;
+    use crate::wayland::TouchEvent;
+
+    struct MockSurface {
+        is_open: bool,
+        events: Vec<&'static str>,
+        presents: usize,
+    }
+
+    impl MockSurface {
+        fn new() -> Self {
+            Self { is_open: false, events: Vec::new(), presents: 0 }
+        }
+    }
+
+    impl WindowSurface for MockSurface {
+        fn open(&mut self) {
+            self.is_open = true;
+            self.events.push("open");
+        }
+
+        fn close(&mut self) {
+            self.is_open = false;
+            self.events.push("close");
+        }
+
+        fn can_draw(&self) -> bool {
+            self.is_open
+        }
+
+        fn needs_first_frame(&self) -> bool {
+            self.is_open && self.presents == 0
+        }
+
+        fn present(&mut self, _picture: &Picture, _now: Instant) -> bool {
+            self.presents += 1;
+            self.events.push("present");
+            true
+        }
+    }
+
+    struct TestApp {
+        updates: Vec<Window>,
+        touches: Vec<Touch>,
+        close_on_next: bool,
+        frame_color: u32,
+    }
+
+    impl TestApp {
+        fn new() -> Self {
+            Self {
+                updates: Vec::new(),
+                touches: Vec::new(),
+                close_on_next: false,
+                frame_color: 0x112233,
+            }
+        }
+    }
+
+    impl WindowApp for TestApp {
+        fn draw(&self, canvas: &mut Canvas) {
+            canvas.fill(
+                Shape::rectangle((0.0, 0.0), (100.0, 100.0), 0.0),
+                Color::rgb(self.frame_color),
+            );
+        }
+
+        fn touch(&mut self, touch: Touch) {
+            self.touches.push(touch);
+        }
+
+        fn update(&mut self, _car: &Car, window: Window, _elapsed: Duration) -> WindowAction {
+            self.updates.push(window);
+            if self.close_on_next {
+                self.close_on_next = false;
+                WindowAction::Close
+            } else {
+                WindowAction::Keep
+            }
+        }
+    }
+
+    #[test]
+    fn window_step_draws_first_frame_when_covered_and_closes_before_release() {
+        let t0 = Instant::now();
+        let mut car = Car::unknown();
+        let mut sd = Systemd::for_test();
+        let mut step = WindowStep::new(TestApp::new(), MockSurface::new());
+
+        // Starts closed: update runs, nothing drawn.
+        assert!(!step.tick(t0, STEP_INTERVAL, &mut car, &mut sd));
+        assert_eq!(step.app.updates, vec![Window::Closed]);
+        assert_eq!(step.surface.presents, 0);
+
+        // SHOW + Covered(true) at open -> still draws the first frame so uncovering isn't black!
+        assert!(!step.handle_handover(&[ServerMsg::Show, ServerMsg::Covered(true)]));
+        assert_eq!(step.state(), Window::Covered);
+        assert!(!step.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &mut sd));
+        assert_eq!(step.surface.presents, 1);
+
+        // Uncovered -> touches work.
+        assert!(!step.handle_handover(&[ServerMsg::Covered(false)]));
+        step.handle_touches(&[TouchEvent::Down { id: 1, x: 40, y: 50 }]);
+        assert_eq!(step.app.touches, vec![Touch::Down { x: 40, y: 50 }]);
+
+        // Self-close via WindowAction::Close destroys surface before sending RELEASED.
+        step.app.close_on_next = true;
+        assert!(step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut sd));
+        assert!(!step.surface.is_open);
+        assert_eq!(step.state(), Window::Closed);
+        assert_eq!(step.surface.events.last(), Some(&"close"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_handover_covers_crash_hang_launcher_restart_partial_lines_and_peer_cap() {
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        use crate::handover::unix::{HandoverClient, HandoverServer, MAX_PEERS};
+        use crate::handover::{MAX_LINE_BYTES, RELEASE_TIMEOUT, SurfaceCmd};
+
+        let sock = std::env::temp_dir()
+            .join(format!("nac_window_handover_test_{}.sock", std::process::id()));
+        let mut server = HandoverServer::bind(&sock);
+        let t0 = Instant::now();
+        let last_cmd = Cell::new(SurfaceCmd::Acquire);
+        let mut on_surf = |cmd: SurfaceCmd| last_cmd.set(cmd);
+        let _ = server.on_visible(true, &mut on_surf);
+
+        // 1. Crashing client -> server reclaims surface immediately.
+        let mut crasher = HandoverClient::new(&sock, "crash-app");
+        let _ = crasher.step(t0);
+        let _ = server.step(t0, &mut on_surf);
+        assert!(server.request_show("crash-app".into(), t0, &mut on_surf).is_empty());
+        assert_eq!(last_cmd.get(), SurfaceCmd::Release);
+
+        drop(crasher);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = server.step(t0 + Duration::from_millis(20), &mut on_surf);
+        assert_eq!(last_cmd.get(), SurfaceCmd::Acquire);
+        assert!(server.host().launcher_owns_surface());
+
+        // 2. Hanging client -> StopApp at 2 s, surface NOT reclaimed until process exits (EOF)!
+        let mut hanger = HandoverClient::new(&sock, "hung-app");
+        let _ = hanger.step(t0);
+        let _ = server.step(t0, &mut on_surf);
+        let _ = server.request_show("hung-app".into(), t0, &mut on_surf);
+        assert_eq!(hanger.step(t0), vec![ServerMsg::Show]);
+
+        let _ = server.request_show("other-app".into(), t0 + Duration::from_secs(1), &mut on_surf);
+        assert_eq!(hanger.step(t0 + Duration::from_secs(1)), vec![ServerMsg::Release]);
+
+        let stops = server.step(t0 + Duration::from_secs(1) + RELEASE_TIMEOUT, &mut on_surf);
+        assert_eq!(stops, vec!["hung-app".to_owned()]);
+        assert!(!server.host().launcher_owns_surface(), "must wait for hung process to exit");
+        assert_eq!(last_cmd.get(), SurfaceCmd::Release);
+
+        drop(hanger);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = server.step(t0 + Duration::from_secs(4), &mut on_surf);
+        assert!(server.host().launcher_owns_surface());
+        assert_eq!(last_cmd.get(), SurfaceCmd::Acquire);
+
+        // 3. Half line + overlong line handling.
+        let mut half = UnixStream::connect(&sock).unwrap();
+        half.write_all(b"HEL").unwrap();
+        let _ = server.step(t0, &mut on_surf);
+        half.write_all(b"LO split-app\n").unwrap();
+        let _ = server.step(t0, &mut on_surf);
+        assert!(server.request_show("split-app".into(), t0, &mut on_surf).is_empty());
+        assert_eq!(server.host().holder(), Some("split-app"));
+        drop(half);
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = server.step(t0, &mut on_surf);
+
+        let mut overlong = UnixStream::connect(&sock).unwrap();
+        overlong.write_all(&vec![b'a'; MAX_LINE_BYTES * 5]).unwrap();
+        let _ = server.step(t0, &mut on_surf);
+        drop(overlong);
+
+        // 4. Launcher gone while app holds window -> client emits Release and reconnects cleanly.
+        let mut survivor = HandoverClient::new(&sock, "survivor");
+        let _ = survivor.step(t0);
+        let _ = server.step(t0, &mut on_surf);
+        let _ = server.request_show("survivor".into(), t0, &mut on_surf);
+        assert_eq!(survivor.step(t0), vec![ServerMsg::Show]);
+        drop(server);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(survivor.step(t0 + Duration::from_millis(20)), vec![ServerMsg::Release]);
+
+        // 5. 32-peer cap (33rd peer dropped without panicking).
+        let mut server2 = HandoverServer::bind(&sock);
+        let mut conns = Vec::new();
+        for _ in 0..=MAX_PEERS {
+            if let Ok(s) = UnixStream::connect(&sock) {
+                conns.push(s);
+            }
+        }
+        let _ = server2.step(t0, &mut on_surf);
+        drop(conns);
+        let _ = std::fs::remove_file(&sock);
+    }
+}

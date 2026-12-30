@@ -55,6 +55,10 @@ mod unix_main {
     use std::time::{Duration, Instant};
 
     use nac_app::Store;
+    use nac_app::runtime::handover::unix::HandoverServer;
+    use nac_app::runtime::handover::{SurfaceCmd, WINDOW_SOCK_PATH};
+    use nac_app::runtime::wayland::unix::Window;
+    use nac_app::runtime::wayland::{SingleTouch, Touch};
     use nac_app::runtime::{Ignition, Shutdown, Systemd, log, poll, write_atomic};
     use nac_draw::{CpuRenderer, Image, Picture};
     use nac_launcher::dbus::unix::{BusClient, read_all_results};
@@ -68,8 +72,6 @@ mod unix_main {
         DEFAULT_LAUNCHER_BIN, OS_RELEASE_PATH, RUNTIME_DIR, SYSTEMD_RUN_DIR, check_firmware,
         orphan_unit_ids, parse_uptime_secs, remove_unit_file, sync_unit_files, write_result,
     };
-    use nac_launcher::window::TouchEvent;
-    use nac_launcher::window::unix::Window;
 
     const APPS_DIR: &str = "/mnt/mmc_ovip_rw/apps";
     /// Longest sleep when idle so `/run/prohibit_service_start` is noticed within 500 ms.
@@ -79,11 +81,37 @@ mod unix_main {
     struct Shell<'a> {
         bus: &'a mut BusClient,
         settings_store: &'a mut Store<LauncherSettings>,
+        window: &'a mut Window,
+        handover: &'a mut HandoverServer,
         state_path: &'a Path,
         runtime_dir: &'a Path,
     }
 
+    fn apply_surface_cmd(window: &mut Window, cmd: SurfaceCmd) {
+        match cmd {
+            SurfaceCmd::Release => window.set_active(false),
+            SurfaceCmd::Acquire => window.set_active(true),
+            SurfaceCmd::Reregister => window.reregister(),
+        }
+    }
+
     impl Shell<'_> {
+        fn stop_hung_windows(
+            &mut self,
+            launcher: &mut Launcher,
+            to_stop: Vec<String>,
+            now: Instant,
+            uptime: Duration,
+        ) -> bool {
+            let mut should_exit = false;
+            for id in to_stop {
+                if let Ok(app_id) = AppId::parse(&id) {
+                    should_exit |=
+                        self.dispatch(launcher, Event::StopHungWindow(app_id), now, uptime);
+                }
+            }
+            should_exit
+        }
         /// Feeds one event into `launcher` and executes all resulting actions before the caller
         /// pops the next event (so e.g. `Start(b)` drops any buffered stale `Unit(b)` in `bus`).
         fn dispatch(
@@ -140,6 +168,19 @@ mod unix_main {
                                 follow_up.extend(
                                     launcher.handle(Event::OutgoingFailed { refused }, uptime),
                                 );
+                            }
+                        }
+                        Action::ShowWindow(id) => {
+                            let to_stop =
+                                self.handover.request_show(id.to_string(), now, &mut |cmd| {
+                                    apply_surface_cmd(self.window, cmd)
+                                });
+                            for hung in to_stop {
+                                if let Ok(app_id) = AppId::parse(&hung) {
+                                    follow_up.extend(
+                                        launcher.handle(Event::StopHungWindow(app_id), uptime),
+                                    );
+                                }
                             }
                         }
                         Action::Exit => should_exit = true,
@@ -216,6 +257,7 @@ mod unix_main {
         }
 
         let mut window = Window::new(PAGE_WINDOW_PATH, LAYOUT.width, LAYOUT.height);
+        let mut handover = HandoverServer::bind(WINDOW_SOCK_PATH);
         let mut ignition = Ignition::new(Instant::now());
         let mut systemd = Systemd::from_env();
         let mut renderer = CpuRenderer::new();
@@ -226,8 +268,7 @@ mod unix_main {
         let mut last_unit_poll: Option<Instant> = None;
         let mut last_ignition: Option<bool> = None;
         let mut last_store_failed = false;
-        let mut active_finger: Option<i32> = None;
-        let mut touch_pos: (i32, i32) = (0, 0);
+        let mut touch = SingleTouch::default();
 
         loop {
             let now = Instant::now();
@@ -238,6 +279,8 @@ mod unix_main {
                 let mut shell = Shell {
                     bus: &mut bus,
                     settings_store: &mut settings_store,
+                    window: &mut window,
+                    handover: &mut handover,
                     state_path: &state_path,
                     runtime_dir: &runtime_dir,
                 };
@@ -270,36 +313,38 @@ mod unix_main {
                     if matches!(ev, Event::Unit(_, _)) {
                         saw_unit = true;
                     }
+                    if let Event::Visible(v) = ev {
+                        let to_stop = shell
+                            .handover
+                            .on_visible(v, &mut |cmd| apply_surface_cmd(shell.window, cmd));
+                        should_exit |= shell.stop_hung_windows(&mut launcher, to_stop, now, uptime);
+                    }
                     should_exit |= shell.dispatch(&mut launcher, ev, now, uptime);
                 }
+                let to_stop =
+                    shell.handover.step(now, &mut |cmd| apply_surface_cmd(shell.window, cmd));
+                should_exit |= shell.stop_hung_windows(&mut launcher, to_stop, now, uptime);
                 if saw_unit {
                     let results = read_all_results(&runtime_dir, launcher.apps());
                     should_exit |=
                         shell.dispatch(&mut launcher, Event::Results(results), now, uptime);
                 }
 
-                for tev in window.step(now) {
-                    let maybe_ev = match tev {
-                        TouchEvent::Down { id, x, y } if active_finger.is_none() => {
-                            active_finger = Some(id);
-                            touch_pos = (x, y);
-                            Some(Event::TouchDown { x, y })
+                for tev in shell.window.step(now) {
+                    if let Some(t) = touch.feed(tev) {
+                        if matches!(t, Touch::Down { .. }) && !launcher.is_visible() {
+                            let to_stop = shell
+                                .handover
+                                .on_visible(true, &mut |cmd| apply_surface_cmd(shell.window, cmd));
+                            should_exit |=
+                                shell.stop_hung_windows(&mut launcher, to_stop, now, uptime);
                         }
-                        TouchEvent::Move { id, x, y } if active_finger == Some(id) => {
-                            touch_pos = (x, y);
-                            Some(Event::TouchMove { x, y })
-                        }
-                        TouchEvent::Up { id } if active_finger == Some(id) => {
-                            active_finger = None;
-                            Some(Event::TouchUp { x: touch_pos.0, y: touch_pos.1 })
-                        }
-                        TouchEvent::Cancel => {
-                            active_finger = None;
-                            Some(Event::TouchCancel)
-                        }
-                        _ => None,
-                    };
-                    if let Some(ev) = maybe_ev {
+                        let ev = match t {
+                            Touch::Down { x, y } => Event::TouchDown { x, y },
+                            Touch::Move { x, y } => Event::TouchMove { x, y },
+                            Touch::Up { x, y } => Event::TouchUp { x, y },
+                            Touch::Cancel => Event::TouchCancel,
+                        };
                         should_exit |= shell.dispatch(&mut launcher, ev, now, uptime);
                     }
                 }
@@ -362,13 +407,14 @@ mod unix_main {
 
             systemd.watchdog(now);
 
-            let mut fds = Vec::with_capacity(4);
+            let mut fds = Vec::with_capacity(6);
             if let Some(fd) = bus.poll_fd() {
                 fds.push(fd);
             }
             if let Some(fd) = window.fd() {
                 fds.push((fd, false));
             }
+            handover.poll_fds(&mut fds);
             if let Some(fd) = ignition.poll_fd() {
                 fds.push(fd);
             }
@@ -382,7 +428,10 @@ mod unix_main {
                 let next_poll = last + launcher.unit_poll_interval();
                 wait = wait.min(next_poll.saturating_duration_since(now));
             }
-            for dl in [bus.next_deadline(), ignition.next_deadline()].into_iter().flatten() {
+            for dl in [bus.next_deadline(), ignition.next_deadline(), handover.next_deadline()]
+                .into_iter()
+                .flatten()
+            {
                 wait = wait.min(dl.saturating_duration_since(now));
             }
             poll(&fds, wait.max(Duration::from_millis(1)));
