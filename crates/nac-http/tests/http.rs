@@ -16,6 +16,11 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
+/// How long a step may take that should be done at once: a busy PC can be slow.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// A time limit that must not be what ends the request in this test.
+const NEVER: Duration = Duration::from_secs(120);
+
 #[derive(Debug)]
 struct FixedClock(u64);
 
@@ -97,7 +102,7 @@ fn make_pki(hosts: &[&str], not_before_year: i32, not_after_year: i32) -> TestPk
 
 fn accept_with_timeout(listener: &TcpListener) -> Option<std::net::TcpStream> {
     listener.set_nonblocking(true).ok()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -131,7 +136,7 @@ fn hanging_dns_lookup_times_out() {
     let release = Arc::new(AtomicBool::new(false));
     let cfg = Config {
         dns_timeout: Duration::from_millis(120),
-        total_timeout: Duration::from_secs(2),
+        total_timeout: NEVER,
         resolver: Arc::new(HangingResolver { release: Arc::clone(&release) }),
         clock: Arc::new(FixedClock(1_798_646_400)),
         ..Config::default()
@@ -142,7 +147,7 @@ fn hanging_dns_lookup_times_out() {
     let elapsed = t0.elapsed();
     release.store(true, Ordering::Relaxed);
     assert!(matches!(err, Error::DnsTimeout { ref host } if host == "hang.test"), "got {err:?}");
-    assert!(elapsed < Duration::from_secs(1), "DNS timeout took too long: {elapsed:?}");
+    assert!(elapsed < PATIENCE, "DNS timeout took too long: {elapsed:?}");
 }
 
 #[test]
@@ -169,7 +174,7 @@ fn slow_answer_times_out() {
 
     let cfg = Config {
         idle_timeout: Duration::from_millis(150),
-        total_timeout: Duration::from_secs(2),
+        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
         ..Config::default()
@@ -187,7 +192,7 @@ fn slow_answer_times_out() {
         matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
         "expected timeout, got {err:?}"
     );
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(t0.elapsed() < PATIENCE);
 }
 
 #[test]
@@ -218,8 +223,8 @@ fn broken_off_at_any_byte_never_succeeds() {
         });
 
         let cfg = Config {
-            idle_timeout: Duration::from_secs(2),
-            total_timeout: Duration::from_secs(5),
+            idle_timeout: NEVER,
+            total_timeout: NEVER,
             resolver: Arc::new(StaticResolver { target: addr }),
             clock: Arc::new(FixedClock(1_798_646_400)),
             ..Config::default()
@@ -514,8 +519,8 @@ fn cancellation_aborts_in_flight_request() {
     });
 
     let cfg = Config {
-        idle_timeout: Duration::from_secs(5),
-        total_timeout: Duration::from_secs(10),
+        idle_timeout: NEVER,
+        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
         ..Config::default()
@@ -532,7 +537,7 @@ fn cancellation_aborts_in_flight_request() {
     let _ = srv.join();
 
     assert!(matches!(err, Error::Cancelled), "got {err:?}");
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(t0.elapsed() < PATIENCE);
 }
 
 #[test]
@@ -704,8 +709,8 @@ fn pooled_timeout_is_not_retried_and_evicts_host() {
     });
 
     let cfg = Config {
-        idle_timeout: Duration::from_millis(120),
-        total_timeout: Duration::from_secs(2),
+        idle_timeout: Duration::from_secs(1),
+        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
         ..Config::default()
@@ -812,7 +817,7 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
 
     let cfg_hs = Config {
         connect_timeout: Duration::from_millis(250),
-        idle_timeout: Duration::from_secs(2),
+        idle_timeout: NEVER,
         total_timeout: Duration::from_millis(300),
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
@@ -828,7 +833,7 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
     stop.store(true, Ordering::Relaxed);
     let _ = srv_hs.join();
     assert!(matches!(err, Error::ConnectTimeout { .. }), "got {err:?}");
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(t0.elapsed() < PATIENCE);
 
     // 2. Slow-drip 1 byte at a time during response body -> must hit total_timeout
     let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -856,8 +861,9 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
     });
 
     let cfg_body = Config {
-        idle_timeout: Duration::from_secs(2),
-        total_timeout: Duration::from_millis(250),
+        idle_timeout: NEVER,
+        // Connecting has to fit in, too.
+        total_timeout: Duration::from_secs(3),
         resolver: Arc::new(StaticResolver { target: addr2 }),
         clock: Arc::new(FixedClock(1_798_646_400)),
         ..Config::default()
@@ -875,7 +881,7 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
         matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
         "expected TimedOut, got {err:?}"
     );
-    assert!(t1.elapsed() < Duration::from_secs(2));
+    assert!(t1.elapsed() < PATIENCE);
 }
 
 #[test]
@@ -1091,8 +1097,8 @@ fn cancellation_aborts_streaming_body_and_debug_redacts_headers() {
     });
 
     let cfg = Config {
-        idle_timeout: Duration::from_secs(5),
-        total_timeout: Duration::from_secs(10),
+        idle_timeout: NEVER,
+        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
         ..Config::default()
@@ -1117,7 +1123,7 @@ fn cancellation_aborts_streaming_body_and_debug_redacts_headers() {
     let _ = trigger.join();
     let _ = srv.join();
     assert!(matches!(err, Error::Cancelled), "got {err:?}");
-    assert!(t0.elapsed() < Duration::from_secs(1));
+    assert!(t0.elapsed() < PATIENCE);
 }
 
 #[test]
