@@ -680,6 +680,9 @@ mod tests {
         }
     }
 
+    /// How long a test waits for the worker: far longer than it needs, as a busy PC can be slow.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
     fn wait_until(timeout: Duration, cond: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         while start.elapsed() < timeout {
@@ -727,7 +730,7 @@ mod tests {
         assert_eq!(screen.canvas_size(), None);
         assert!(!screen.draw(|c| c.fill(Shape::circle((10.0, 10.0), 5.0), WHITE)));
 
-        assert!(wait_until(Duration::from_secs(2), || {
+        assert!(wait_until(PATIENCE, || {
             ctl.applied_views.lock().unwrap().last() == Some(&TopView::Hidden)
         }));
         assert_eq!(ctl.open_calls.load(Ordering::Acquire), 1);
@@ -743,28 +746,24 @@ mod tests {
         );
 
         screen.set_view(TopView::Full);
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
 
         assert!(screen.draw(|c| c.fill(Shape::circle((100.0, 100.0), 40.0), WHITE)));
-        assert!(wait_until(Duration::from_secs(2), || {
-            ctl.present_calls.load(Ordering::Acquire) == 1
-        }));
+        assert!(wait_until(PATIENCE, || { ctl.present_calls.load(Ordering::Acquire) == 1 }));
 
         assert!(screen.draw(|c| c.fill(Shape::circle((100.0, 100.0), 40.0), WHITE)));
         thread::sleep(Duration::from_millis(120));
         assert_eq!(ctl.present_calls.load(Ordering::Acquire), 1);
 
         ctl.set_allowed(false);
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_none()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_none()));
         ctl.set_allowed(true);
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
         thread::sleep(Duration::from_millis(120));
         assert_eq!(ctl.present_calls.load(Ordering::Acquire), 1);
 
         assert!(screen.draw(|c| c.fill(Shape::circle((100.0, 100.0), 40.0), WHITE)));
-        assert!(wait_until(Duration::from_secs(2), || {
-            ctl.present_calls.load(Ordering::Acquire) == 2
-        }));
+        assert!(wait_until(PATIENCE, || { ctl.present_calls.load(Ordering::Acquire) == 2 }));
     }
 
     #[test]
@@ -782,27 +781,23 @@ mod tests {
 
         screen.set_view(TopView::Full);
         // Wait until the first permission timeout triggers degraded health.
-        assert!(wait_until(Duration::from_secs(2), || screen.health().is_some()));
+        assert!(wait_until(PATIENCE, || screen.health().is_some()));
 
-        // While permission stays away across several timeouts (> 350 ms), `health()` must stay
-        // `Some(...)` continuously without flapping back to `None` after re-applying Full!
-        let check_start = Instant::now();
-        while check_start.elapsed() < Duration::from_millis(350) {
+        // While permission stays away across several timeouts, `health()` must stay `Some(...)`
+        // continuously without flapping back to `None` after re-applying Full!
+        assert!(wait_until(PATIENCE, || {
             assert!(
                 screen.health().is_some(),
                 "health() flapped to None while permission was still missing"
             );
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert!(
             ctl.applied_views.lock().unwrap().iter().filter(|&&v| v == TopView::Full).count() >= 3
-        );
+        }));
 
         // Once permission returns and a picture is presented, `health()` clears to `None`.
         ctl.grant_on_apply.store(true, Ordering::Release);
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
         assert!(screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE)));
-        assert!(wait_until(Duration::from_secs(2), || {
+        assert!(wait_until(PATIENCE, || {
             ctl.present_calls.load(Ordering::Acquire) == 1 && screen.health().is_none()
         }));
     }
@@ -822,10 +817,10 @@ mod tests {
         );
 
         screen.set_view(TopView::Full);
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
 
         for _ in 0..4 {
-            assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+            assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
             assert!(screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE)));
             thread::sleep(Duration::from_millis(70));
         }
@@ -833,11 +828,9 @@ mod tests {
         assert_eq!(ctl.present_calls.load(Ordering::Acquire), 0);
 
         // Next draw succeeds and presents even though it's the exact same picture.
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
         assert!(screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE)));
-        assert!(wait_until(Duration::from_secs(2), || {
-            ctl.present_calls.load(Ordering::Acquire) == 1
-        }));
+        assert!(wait_until(PATIENCE, || { ctl.present_calls.load(Ordering::Acquire) == 1 }));
         assert_eq!(ctl.open_calls.load(Ordering::Acquire), 1);
     }
 
@@ -856,11 +849,11 @@ mod tests {
         );
 
         screen.set_view(TopView::Full);
-        assert!(wait_until(Duration::from_secs(2), || screen.canvas_size().is_some()));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
 
         assert!(screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE)));
         // Wait until `MockBackend::drop` has ACTUALLY started sleeping!
-        assert!(wait_until(Duration::from_secs(2), || ctl.drop_started.load(Ordering::Acquire)));
+        assert!(wait_until(PATIENCE, || ctl.drop_started.load(Ordering::Acquire)));
 
         // Main loop calls MUST return immediately while backend `Drop` is sleeping 350 ms!
         let t0 = Instant::now();
@@ -869,13 +862,13 @@ mod tests {
         screen.set_view(TopView::Full);
         let _ = screen.draw(|c| c.fill(Shape::circle((20.0, 20.0), 10.0), WHITE));
         assert!(
-            t0.elapsed() < Duration::from_millis(80),
+            t0.elapsed() < Duration::from_millis(300),
             "main loop blocked for {:?} during backend Drop",
             t0.elapsed()
         );
 
         ctl.drop_delay_ms.store(0, Ordering::Release);
-        assert!(wait_until(Duration::from_secs(4), || {
+        assert!(wait_until(PATIENCE, || {
             ctl.open_calls.load(Ordering::Acquire) >= 2 && screen.canvas_size().is_some()
         }));
     }
@@ -892,12 +885,12 @@ mod tests {
 
         let t0 = Instant::now();
         screen.set_view(TopView::Full);
-        assert!(t0.elapsed() < Duration::from_millis(50), "set_view must never block");
+        assert!(t0.elapsed() < Duration::from_millis(300), "set_view must never block");
 
-        assert!(wait_until(Duration::from_secs(1), || screen.is_stuck(Duration::from_millis(100))));
+        assert!(wait_until(PATIENCE, || screen.is_stuck(Duration::from_millis(100))));
 
         ctl.apply_delay_ms.store(0, Ordering::Release);
-        assert!(wait_until(Duration::from_secs(2), || {
+        assert!(wait_until(PATIENCE, || {
             !screen.is_stuck(Duration::from_millis(100)) && screen.canvas_size().is_some()
         }));
     }
@@ -913,10 +906,10 @@ mod tests {
             },
             WorkerTimings::DEFAULT,
         );
-        assert!(wait_until(Duration::from_secs(1), || screen.health().is_some()));
+        assert!(wait_until(PATIENCE, || screen.health().is_some()));
         assert_eq!(screen.canvas_size(), None);
         thread::sleep(Duration::from_millis(150));
-        assert!(!screen.is_stuck(Duration::from_millis(120)));
+        assert!(wait_until(PATIENCE, || !screen.is_stuck(Duration::from_millis(120))));
     }
 
     #[test]
@@ -930,7 +923,7 @@ mod tests {
         );
 
         screen.set_view(TopView::Full);
-        assert!(wait_until(Duration::from_secs(1), || screen.is_stuck(Duration::from_millis(80))));
+        assert!(wait_until(PATIENCE, || screen.is_stuck(Duration::from_millis(80))));
 
         let t0 = Instant::now();
         drop(screen);

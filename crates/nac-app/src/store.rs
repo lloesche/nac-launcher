@@ -437,6 +437,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Waits for the writer thread, which can take its time on a busy PC.
+    fn within_ten_seconds(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        true
+    }
+
     #[test]
     fn failed_write_is_retried_once_storage_becomes_writable() {
         let dir = std::env::temp_dir().join(format!("nac_lstore_retry_{}", std::process::id()));
@@ -448,22 +460,10 @@ mod tests {
 
         let mut store = Store::<Config>::open_at(path.clone(), Duration::from_millis(30));
         store.change(|c| c.count = 5);
-        for _ in 0..50 {
-            if store.failed() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(store.failed());
+        assert!(within_ten_seconds(|| store.failed()));
 
         fs::remove_dir(&blocker).unwrap();
-        for _ in 0..50 {
-            if !store.failed() && path.exists() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(15));
-        }
-        assert!(!store.failed());
+        assert!(within_ten_seconds(|| !store.failed() && path.exists()));
         drop(store);
 
         let reloaded = Store::<Config>::open_at(path.clone(), Duration::from_secs(60));
