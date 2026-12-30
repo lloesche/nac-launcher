@@ -19,12 +19,15 @@
 //!   cargo test --release -p nac-launcher --test dashboards_live -- --ignored --nocapture --test-threads=1
 //! ```
 
+mod common;
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use common::{install_launcher, required_binary};
 use nac_testbed::{
     ClusterDisplayMode, DrivingState, DrivingTelemetry, ForwardGear, Gear, Ignition, Options,
     Picture, Screen, TestUnit,
@@ -34,14 +37,6 @@ const WORKSPACE_ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 fn repo_root() -> PathBuf {
     Path::new(WORKSPACE_ROOT).join("../..").canonicalize().expect("resolve workspace root")
-}
-
-fn required_binary(var: &str) -> Vec<u8> {
-    let path = env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {var} to the ARMv7 binary path before running live tests"));
-    fs::read(&path).unwrap_or_else(|err| panic!("read {} ({var}): {err}", path.display()))
 }
 
 fn app_assets_dir(id: &str, env_var: &str) -> PathBuf {
@@ -305,8 +300,6 @@ fn set_driving(
 #[test]
 #[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_LAUNCHER_BIN, NAC_LIGHT_FOOT_BIN, NAC_VAN_DIESEL_BIN"]
 fn launcher_runs_light_foot_and_van_diesel_on_top_screen() {
-    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
-    let launcher_bin = required_binary("NAC_LAUNCHER_BIN");
     let light_foot_bin = required_binary("NAC_LIGHT_FOOT_BIN");
     let van_diesel_bin = required_binary("NAC_VAN_DIESEL_BIN");
     let light_foot_dir = app_assets_dir("light-foot", "NAC_LIGHT_FOOT_DIR");
@@ -322,20 +315,7 @@ fn launcher_runs_light_foot_and_van_diesel_on_top_screen() {
     .expect("start fresh test unit");
 
     // 1. Install real nac-launcher via nac-launcher-setup (also swaps NAV/WMDM in windowmanager.conf).
-    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(60))
-        .expect("upload setup");
-    unit.put_bytes(&launcher_bin, "/tmp/nac-launcher-live", 0o755, Duration::from_secs(60))
-        .expect("upload launcher");
-    let install = unit
-        .exec(
-            &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/nac-launcher-live",
-                launcher_bin.len()
-            ),
-            Duration::from_secs(120),
-        )
-        .expect("install launcher");
-    assert_eq!(install.exit_code, 0, "install failed:\n{}", install.stdout);
+    install_launcher(&unit);
 
     // 2. Deploy glibc and both dashboards in the versioned .app layout; enable light-foot autostart.
     deploy_glibc(&unit, &glibc_dir);

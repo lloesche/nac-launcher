@@ -684,6 +684,7 @@ dependencies = [
  "nac-apps",
  "nac-dbus",
  "nac-draw",
+ "nac-launcher-setup",
  "nac-testbed",
  "serde",
  "toml",

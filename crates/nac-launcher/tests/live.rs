@@ -9,21 +9,16 @@
 //!   cargo test --release -p nac-launcher --test live -- --ignored --nocapture --test-threads=1
 //! ```
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use common::{install_launcher, required_binary};
 use nac_testbed::{Options, Picture, Screen, TestUnit};
-
-fn required_binary(var: &str) -> Vec<u8> {
-    let path = env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {var} to the ARMv7 binary path before running live tests"));
-    fs::read(&path).unwrap_or_else(|err| panic!("read {} ({var}): {err}", path.display()))
-}
 
 fn failed_unit_services(unit: &TestUnit) -> BTreeSet<String> {
     let out = unit
@@ -38,9 +33,6 @@ fn failed_unit_services(unit: &TestUnit) -> BTreeSet<String> {
 #[test]
 #[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_LAUNCHER_BIN"]
 fn first_start_of_app_on_fresh_unit() {
-    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
-    let launcher_bin = required_binary("NAC_LAUNCHER_BIN");
-
     let mut unit = TestUnit::start_with(Options {
         boot_timeout: Duration::from_secs(300),
         ..Options::default()
@@ -50,21 +42,7 @@ fn first_start_of_app_on_fresh_unit() {
     // Baseline before installing the launcher (no startup Reload from us).
     let baseline_failed = failed_unit_services(&unit);
 
-    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
-        .expect("upload nac-launcher-setup");
-    unit.put_bytes(&launcher_bin, "/tmp/nac-launcher-live", 0o755, Duration::from_secs(30))
-        .expect("upload nac-launcher");
-
-    let install = unit
-        .exec(
-            &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/nac-launcher-live",
-                launcher_bin.len()
-            ),
-            Duration::from_secs(120),
-        )
-        .expect("install nac-launcher");
-    assert_eq!(install.exit_code, 0, "install failed:\n{}", install.stdout);
+    install_launcher(&unit);
 
     // Place a brand-new app in the versioned `.app` layout and enable its `on_boot` switch in
     // `/mnt/mmc_ovip_rw/settings/launcher.toml`, then reboot into a clean `/run/systemd/system`.
@@ -238,8 +216,6 @@ fn open_connect_apps(unit: &TestUnit) {
 #[test]
 #[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_LAUNCHER_BIN, NAC_WINDOW_TEST_APP"]
 fn window_handover_on_unit() {
-    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
-    let launcher_bin = required_binary("NAC_LAUNCHER_BIN");
     let app_bin = required_binary("NAC_WINDOW_TEST_APP");
 
     let mut unit = TestUnit::start_with(Options {
@@ -248,23 +224,9 @@ fn window_handover_on_unit() {
     })
     .expect("start fresh test unit");
 
-    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
-        .expect("upload nac-launcher-setup");
-    unit.put_bytes(&launcher_bin, "/tmp/nac-launcher-live", 0o755, Duration::from_secs(30))
-        .expect("upload nac-launcher");
+    install_launcher(&unit);
     unit.put_bytes(&app_bin, "/tmp/window-test-app", 0o755, Duration::from_secs(30))
         .expect("upload window-test-app");
-
-    let install = unit
-        .exec(
-            &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/nac-launcher-live",
-                launcher_bin.len()
-            ),
-            Duration::from_secs(120),
-        )
-        .expect("install nac-launcher");
-    assert_eq!(install.exit_code, 0, "install failed:\n{}", install.stdout);
 
     let seed = unit
         .exec(
