@@ -8,10 +8,10 @@ publish.workspace = true
 description = "Installs, updates, checks, and removes the NAC launcher on a head unit over SSH"
 
 [dependencies]
-nac-ssh = { git = "https://github.com/lloesche/nactwin", rev = "4e4f6440" }
+nac-ssh = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
 
 [dev-dependencies]
-nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "4e4f6440" }
+nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
 
 [lints]
 workspace = true

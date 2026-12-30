@@ -197,7 +197,7 @@ change counts from the next boot on.
 
 A call to the window manager can take six seconds if it doesn't answer, and drawing takes time, too. So a
 thread of its own owns the window manager, OpenGL and the renderer. The loop hands it the wanted view
-and the newest recorded picture, and never waits for it. If that thread is stuck for ten seconds, the
+and the newest recorded picture, and never waits for it. If that thread is stuck for fifteen seconds, the
 loop stops answering the watchdog, and systemd starts the app again.
 
 ### Keeping things

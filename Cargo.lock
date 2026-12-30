@@ -530,7 +530,7 @@ dependencies = [
 [[package]]
 name = "nac-atb"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "nac-gnss",
  "nac-link",
@@ -540,7 +540,7 @@ dependencies = [
 [[package]]
 name = "nac-csr"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "aes-kw",
  "getrandom 0.4.4",
@@ -553,7 +553,7 @@ dependencies = [
 [[package]]
 name = "nac-cuse"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "thiserror",
 ]
@@ -578,7 +578,7 @@ dependencies = [
 [[package]]
 name = "nac-emu"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -600,7 +600,7 @@ dependencies = [
 [[package]]
 name = "nac-factory"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "nac-link",
  "smoltcp",
@@ -609,12 +609,12 @@ dependencies = [
 [[package]]
 name = "nac-files"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 
 [[package]]
 name = "nac-gnss"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "nac-i2c",
  "nac-link",
@@ -636,7 +636,7 @@ dependencies = [
 [[package]]
 name = "nac-i2c"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "thiserror",
 ]
@@ -644,12 +644,12 @@ dependencies = [
 [[package]]
 name = "nac-iio"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 
 [[package]]
 name = "nac-image"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "flate2",
  "nac-iio",
@@ -693,7 +693,7 @@ dependencies = [
 [[package]]
 name = "nac-link"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "libc",
  "thiserror",
@@ -703,7 +703,7 @@ dependencies = [
 [[package]]
 name = "nac-lvds"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "log",
  "nac-cuse",
@@ -714,25 +714,27 @@ dependencies = [
 [[package]]
 name = "nac-ssh"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 
 [[package]]
 name = "nac-testbed"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "log",
  "nac-emu",
+ "nac-gnss",
  "nac-link",
  "nac-lvds",
  "nac-vuc",
+ "png",
  "thiserror",
 ]
 
 [[package]]
 name = "nac-usb-hub"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "log",
  "nac-link",
@@ -741,7 +743,7 @@ dependencies = [
 [[package]]
 name = "nac-vuc"
 version = "0.1.0"
-source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
+source = "git+https://github.com/lloesche/nactwin?rev=986ff682#986ff682a0ab49c6734dcac1c0b93af1633e7391"
 dependencies = [
  "log",
  "nac-cuse",

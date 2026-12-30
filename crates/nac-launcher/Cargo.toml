@@ -15,7 +15,7 @@ serde = { version = "1", default-features = false, features = ["derive", "std"] 
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
-nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "4e4f6440" }
+nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
 
 [lints]
 workspace = true

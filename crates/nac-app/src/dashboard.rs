@@ -90,8 +90,9 @@ mod runner {
     pub(super) const STEP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
     /// Duration after which a silent top-screen worker thread counts as stuck and stops watchdog
-    /// pings.
-    const SCREEN_STUCK_LIMIT: Duration = Duration::from_secs(10);
+    /// pings. Changing the view takes two calls to the window manager, and its library gives up on
+    /// each only after six seconds.
+    const SCREEN_STUCK_LIMIT: Duration = Duration::from_secs(15);
 
     /// Duration after which missing 50 Hz accelerometer samples make `FORWARD_G` / `SIDEWAYS_G`
     /// unknown again (so a stalled I2C bus never leaves stale g-forces frozen on screen).
@@ -242,7 +243,7 @@ mod runner {
             };
             systemd.status(&status);
 
-            // Stop answering the watchdog if the top-screen worker thread is stuck for 10 seconds.
+            // Stop answering the watchdog if the top-screen worker thread is stuck.
             if !self.display.is_stuck(SCREEN_STUCK_LIMIT) {
                 systemd.watchdog(now);
             }
