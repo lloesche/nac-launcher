@@ -133,7 +133,7 @@ impl TextStyle {
 pub struct BadImage(pub(crate) String);
 
 /// Errors returned by rendering and PNG encoding operations.
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum DrawError {
     /// Invalid surface dimensions (zero, too large, or overflow).
     #[error("invalid dimensions {width}x{height}")]
@@ -154,4 +154,8 @@ pub enum DrawError {
     /// Failed to encode a PNG image.
     #[error("PNG encode failed: {0}")]
     PngEncode(String),
+    /// Backend renderer failure.
+    #[cfg(feature = "gles2")]
+    #[error("renderer error: {0}")]
+    Renderer(String),
 }

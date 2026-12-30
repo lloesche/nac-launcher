@@ -116,6 +116,12 @@ impl Image {
         (self.width, self.height)
     }
 
+    #[cfg(feature = "gles2")]
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn premul_rgba(&self) -> &[u8] {
         &self.premul_rgba
     }

@@ -30,12 +30,15 @@ installer:
 
 test:
 	$(CARGO) test --release --locked --workspace
+	$(CARGO) test --release --locked -p nac-draw --features cpu,gles2
 
 lint:
 	$(CARGO) fmt --all -- --check
 	$(CARGO) clippy --release --locked --workspace --all-targets -- -D warnings
+	$(CARGO) clippy --release --locked -p nac-draw --all-targets --features cpu,gles2 -- -D warnings
 	$(CARGO) clippy --release --locked --workspace --target $(MUSL_TARGET) -- -D warnings
 	$(CARGO) clippy --release --locked --workspace --target $(GNU_TARGET) -- -D warnings
+	$(CARGO) clippy --release --locked -p nac-draw --all-targets --features cpu,top-screen --target $(GNU_TARGET) -- -D warnings
 
 check: lint test
 
