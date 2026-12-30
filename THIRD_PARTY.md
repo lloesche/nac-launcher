@@ -25,3 +25,13 @@ alongside this file, `LICENSES/`, the font OFL notices, and the Debian `copyrigh
 accompany the release with the corresponding Debian source packages for `glibc` (`2.36-9+deb12u10`)
 and `gcc-12` (`12.2.0-14+deb12u1`) directly (not merely upstream links), as required by LGPL-2.1
 and GPL-3.0.
+
+## TLS and HTTP Crates (`crates/nac-http`)
+
+| Crate | Purpose | Licence |
+|---|---|---|
+| `rustls` | TLS 1.2 / 1.3 implementation | Apache-2.0 OR ISC OR MIT |
+| `rustls-webpki` | X.509 certificate verification | ISC |
+| `ring` | Cryptographic primitives (compiled for ARMv7 with pinned `zig cc`) | ISC-style / OpenSSL / BoringSSL (see crate `LICENSE`) |
+| `webpki-roots` | Mozilla root CA certificates compiled into the binary | CDLA-Permissive-2.0 |
+| `httparse` | HTTP/1.1 response head and chunk-size parser | MIT OR Apache-2.0 |

@@ -1,0 +1,21 @@
+[package]
+name = "nac-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Minimal blocking HTTP/1.1 keep-alive client over rustls + ring for nac-launcher"
+
+[dependencies]
+httparse = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", default-features = false, features = ["std"] }
+thiserror = { version = "2", default-features = false }
+webpki-roots = { version = "0.26", default-features = false }
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+
+[lints]
+workspace = true

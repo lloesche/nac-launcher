@@ -44,11 +44,12 @@ developed and tested.
 
 ## Building for the unit
 
-Install both ARMv7 targets and fetch the pinned glibc 2.36 runtime/sysroot once:
+Install both ARMv7 targets and fetch the pinned glibc 2.36 runtime/sysroot and Zig toolchain once:
 
 ```sh
 rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-gnueabi
 make glibc
+make zig
 ```
 
 ## Licence

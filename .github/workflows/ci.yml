@@ -24,6 +24,13 @@ jobs:
             --target armv7-unknown-linux-musleabi \
             --target armv7-unknown-linux-gnueabi
           echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$GITHUB_ENV"
+      - name: Cache Zig download
+        uses: actions/cache@v4
+        with:
+          path: data/zig/downloads
+          key: zig-linux-${{ hashFiles('scripts/zig-0.14.0.sha256') }}
+      - name: Fetch Zig for ARMv7 cross-compilation
+        run: make zig
       - name: Check formatting, lints and tests
         run: make check
       - name: Build unit programs
@@ -55,6 +62,13 @@ jobs:
             --target armv7-unknown-linux-musleabi \
             --target armv7-unknown-linux-gnueabi
           echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$(cygpath -u "$GITHUB_ENV")"
+      - name: Cache Zig download
+        uses: actions/cache@v4
+        with:
+          path: data/zig/downloads
+          key: zig-windows-${{ hashFiles('scripts/zig-0.14.0.sha256') }}
+      - name: Fetch Zig for ARMv7 cross-compilation
+        run: mingw32-make zig
       - name: Check formatting, lints and tests
         run: mingw32-make check
       - name: Build unit programs

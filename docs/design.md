@@ -9,6 +9,7 @@ What runs on the unit, and what happens when something goes wrong. What an app l
 |---|---|---|
 | `crates/nac-dbus` | unit | D-Bus that never blocks: calls with a time limit, signals, and objects of our own |
 | `crates/nac-apps` | unit, PC | app folder layout, `app.toml` parsing, locking, tidying, update, and revert |
+| `crates/nac-http` | unit, PC | blocking HTTP/1.1 keep-alive client over `rustls` and `ring`, with strict timeouts and limits |
 | `crates/nac-draw` | unit, PC | what an app draws with, and the renderers that turn it into a picture |
 | `crates/nac-app` | unit | the library for apps: the loop, health, the car, the screens |
 | `crates/nac-launcher` | unit | the launcher, built on the three above |
