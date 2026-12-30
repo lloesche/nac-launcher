@@ -1,0 +1,27 @@
+# Cross-compilation link settings for Continental NAC Wave 2 (ARMv7 soft-float EABI).
+#
+# Static programs (launcher and tasks) use `armv7-unknown-linux-musleabi` with Rust's
+# self-contained musl and `rust-lld`.
+#
+# Dynamic dashboards use `armv7-unknown-linux-gnueabi` linked directly with `rust-lld` against
+# the reproducible Debian 12 (bookworm) armel glibc 2.36 runtime and sysroot fetched by
+# `make glibc` (`scripts/fetch-glibc.sh`). No external C compiler, zig, or patchelf is required
+# on Windows or Linux.
+
+[target.armv7-unknown-linux-musleabi]
+linker = "rust-lld"
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "link-self-contained=yes",
+]
+
+[target.armv7-unknown-linux-gnueabi]
+linker = "rust-lld"
+rustflags = [
+  "-C", "link-arg=-Ldata/glibc/runtime",
+  "-C", "link-arg=-Ldata/glibc/sysroot",
+  "-C", "link-arg=--dynamic-linker=/mnt/mmc_ovip_rw/launcher/glibc/ld-linux.so.3",
+  "-C", "link-arg=-rpath=/mnt/mmc_ovip_rw/launcher/glibc:/usr/lib:/lib",
+  "-C", "link-arg=--disable-new-dtags",
+  "-C", "link-arg=data/glibc/sysroot/Scrt1.o",
+]

@@ -1,0 +1,303 @@
+# Design
+
+What runs on the unit, and what happens when something goes wrong. What an app looks like in Rust is in
+[`api.md`](api.md), the rules behind it all in [`CLAUDE.md`](../CLAUDE.md).
+
+## Parts
+
+| Crate | Runs on | What it does |
+|---|---|---|
+| `crates/nac-dbus` | unit | D-Bus that never blocks: calls with a time limit, signals, and objects of our own |
+| `crates/nac-draw` | unit, PC | what an app draws with, and the renderers that turn it into a picture |
+| `crates/nac-app` | unit | the library for apps: the loop, health, the car, the screens |
+| `crates/nac-launcher` | unit | the launcher, built on the three above |
+| `crates/nac-launcher-install` | PC | installs and removes the launcher over SSH |
+| `apps/start-stop-stopper` | unit | switches Stop and Start off |
+| `apps/van-diesel` | unit | racing dashboard on the top screen |
+| `apps/light-foot` | unit | eco dashboard on the top screen |
+
+Each app contains its own copy of the library: updating one app never breaks another. Using the
+library is optional; any program that behaves as the unit file below expects is an app, too.
+
+## An app on the unit
+
+A folder `/mnt/mmc_ovip_rw/apps/<id>/`; the folder's name (`a-z`, `0-9`, `-`) is the app's id.
+
+```toml
+name = "Start/Stop Stopper"
+icon = "icon.png"                # 96x96, PNG with transparency
+program = "start-stop-stopper"   # in this folder
+kind = "task"                    # "task": does one thing and exits. "top": draws on the top screen
+on_boot = false                  # may start when the unit has booted
+on_ignition = true               # may start at every ignition on
+```
+
+`on_boot` and `on_ignition` say what makes sense for the app; the user's switch in the launcher
+decides whether it happens. Unknown keys are ignored, so that newer apps run on older launchers. A
+folder with a broken `app.toml` is skipped and logged.
+
+A third kind, an app with a window on the touchscreen, follows with the first app that needs one. It
+is known to work: the launcher destroys its surface, and the app registers one under the same name.
+
+## The library
+
+### The loop
+
+One `poll` over all connections with a time limit, and nothing else that waits. The two things that can
+take long, drawing on the top screen and flushing files, have a thread each. It takes a
+limited number of messages per round, so that a flood can't starve the rest. Each round that has done
+its work may send `WATCHDOG=1`, at most every two seconds: a hung app misses it. The loop ends within a
+round on SIGTERM, and when `/run/prohibit_service_start` appears, with which the unit announces its
+shutdown.
+
+A dashboard gets a steady beat of 30 steps a second. A picture is recorded first and compared with the
+one before; only a different one is drawn and shown. After the app was hidden or its size changed, the
+picture is always drawn.
+
+All times are from the monotonic clock. The unit sets its wall clock some time after boot.
+
+### Health
+
+An app is `Ok` or `Degraded(text)`. Both keep it running; the text goes to systemd as `STATUS=`, and the
+launcher shows it. Lost connections are reported this way by the library, before anything the app says.
+A missing service or signal is never a reason to exit: a restart doesn't bring it back. A panic ends the
+process with an exit code instead of a signal, systemd starts it again, and the panic's text is kept in
+`/run/nac-launcher/<id>.panic`.
+
+### The car
+
+The unit's sensor service hands out the car's signals over a private connection. It has three habits
+that decide how we use it:
+
+- It reports a value only when it changes. So a value that hasn't come for a while isn't old, and there
+  are no age limits.
+- Right after we subscribe, it sends what it remembers, which may be from before the ignition was last
+  off. So the first message for each signal is a memory, not news.
+- It answers 0 for a signal the car has never sent, and doesn't say so.
+
+A value therefore counts if the service has reported a change since ignition on, or if it is what the
+service remembers at least five seconds after ignition on, or after connecting if that was later. The
+car repeats its state all the time, so by then the memory is current. Until then the value is unknown;
+so it is while the ignition is off, without a connection, and where the car itself marks it as invalid.
+
+The ignition is signal 334 (0 off, 1 on, 2 starting). 1 and 2 count at once, as the service never invents
+them. 0 counts when it is reported as a change, or when it is still 0 five seconds after connecting: a
+car that is on would have sent its state by then.
+
+All signals stand in one table: name, number, how the bytes become a value, and whether the meaning is
+confirmed in a car or only read from the firmware. The connection is opened again after 1, 2, 4 and then
+every 10 seconds. The service is vital to the unit, which restarts itself when it crashes: what we send
+to it is fixed and tested.
+
+### Switches
+
+The car's switches are buttons: a press toggles, and only the car knows the state. `ensure` does this:
+
+1. Wait until the state is known. If it is the wanted one, end.
+2. Press: send 1, wait 150 ms, send 0.
+3. Wait up to 5 seconds for the wanted state. If it comes, end.
+4. If the car still reports the other state, press again, three times in all. If the state is unknown or
+   a fault now, don't press, but wait for it to become known.
+5. Give up after 30 seconds, or when the ignition goes off. If a release is still owed then, two more
+   seconds are for that.
+
+A car that needs longer than 5 seconds to answer gets a second press, which can undo the first. The
+unit's own menu gives up after one second, so this is accepted.
+
+A button that stays pressed would be bad, so the release doesn't depend on the app: systemd runs
+`nac-launcher --release` when it has ended in any way. While a release is owed, nothing else is sent. It
+is tried again every 250 ms at most. An app has no other way to press anything.
+
+### Drawing
+
+`Canvas` records what to draw; a renderer makes the picture:
+
+- **on the CPU** (`tiny-skia`): for the launcher's still page, into the memory shared with the unit's
+  compositor, and for pictures on the PC;
+- **on the 3D chip** (`femtovg` on OpenGL ES 2.0): for dashboards.
+
+So the same code draws on the unit and into a PNG on the PC. Both renderers get text as outlines from
+the same place, so that it looks the same; a test on an emulated unit compares them. The font is one we
+may ship, contained in the program.
+
+### Two kinds of programs
+
+The launcher and tasks are static (`armv7-unknown-linux-musleabi`) and use none of the unit's
+libraries. A dashboard needs the unit's OpenGL library, and Rust needs a newer glibc than the unit's:
+such an app (`armv7-unknown-linux-gnueabi`) brings its own glibc and loader, in
+`/mnt/mmc_ovip_rw/launcher/glibc`, used by nothing else on the unit. The build sets the program's
+loader and its `DT_RPATH` (not `DT_RUNPATH`, which the libraries it loads wouldn't inherit).
+
+### The top screen
+
+The unit's window manager decides who draws on the top screen: each client has a channel with a
+priority. The library uses the free channel `WMDM`, never the camera's (`RVC`). It follows the
+instrument cluster's wish (CAN `0x2D7`):
+
+| The cluster wants | Then |
+|---|---|
+| full view (its *Navigation* view) | the app draws 768x400 |
+| half view (*Personal*, with navigation as a field) | the app draws 384x400 |
+| a pop-up | the library hides the app, so that the navigation can show its turn |
+| nothing (all other views) | the app is hidden and doesn't draw |
+
+A hidden app keeps running and is updated as always. The launcher's row says so: "Running. Choose
+Navigation on the display to see it". The navigation's map stays alive behind the app and is back when
+it ends.
+
+Only one client may draw at a time, the one with the lowest number in `/etc/windowmanager.conf`. The
+navigation has 2 and always wants the screen, `WMDM` has 3. The installer therefore exchanges these
+two numbers. The navigation is then told to stop drawing while an app of ours has the screen, and to go
+on when it ends. The window manager reads the file only when it starts, early in the boot, so the
+change counts from the next boot on.
+
+A call to the window manager can take six seconds if it doesn't answer, and drawing takes time, too. So a
+thread of its own owns the window manager, OpenGL and the renderer. The loop hands it the wanted view
+and the newest recorded picture, and never waits for it. If that thread is stuck for ten seconds, the
+loop stops answering the watchdog, and systemd starts the app again.
+
+### Keeping things
+
+`Store` keeps one small document per app: a new file, flushed, renamed over the old one, and the folder
+flushed. After a power cut there is the old or the new version. Flushing can take seconds, so a thread
+of its own does it, never the loop. It writes at most once a minute, whatever the app does. A file that
+can't be read counts as missing and is logged.
+
+## The launcher
+
+It keeps no picture of its own of what the apps are doing. systemd knows that, and the launcher asks: once
+a second while its page is shown or something is waiting to start, else every five seconds. So a
+launcher that was started again goes on exactly like one that has just been started.
+
+1. **Start.** The unit starts it at boot in place of the browser. If `/run/prohibit_service_start`
+   exists, it exits. Else it takes the bus name `conn.brw.Browser1000000` before anything else: the unit
+   only watches over a program that has it. If the name is taken, another launcher runs, and it exits.
+   Then it counts this start (safe mode, below) and answers the portal, which lights the button. The
+   answers depend on nothing else, so a late compositor doesn't hold them up.
+2. **Wait.** No app starts by itself before the unit's node state is 5 (fully operational) or higher; it
+   goes on to 7 later. The launcher asks once a second until then. If it hasn't come three minutes after
+   the unit's boot, apps start anyway.
+3. **Autostart.** What has to start stands in a queue. When the unit is ready for the first time, the
+   `on_boot` apps go into it, and when the ignition is found on and wasn't before, the `on_ignition`
+   ones. That counts for an ignition that was on before the launcher looked, too. When it goes off,
+   those that still wait are dropped, and running tasks are stopped. The next app starts when the one
+   before is ready or has ended, or after 20 seconds. One that is running isn't started again; one that
+   is just stopping is.
+4. **The page.** One row per app: icon, name, what it is doing, and a switch for autostart if the app
+   can. A tap on the row starts the app, or stops it if it is starting or running.
+5. **One dashboard at a time.** A tap on another one stops the first, and the new one waits in the queue
+   until the first is gone. Autostart never replaces a dashboard that is running: what the driver chose
+   stays.
+
+What has to survive a crash of the launcher is one small file, `/run/nac-launcher/state.toml`, replaced as
+a whole: the times of the last starts, safe mode, whether the `on_boot` apps had their turn, whether the
+ignition was on, and the queue. An app leaves the queue when systemd has accepted its start. A crash
+in between repeats at most this one start, which does no harm.
+
+It draws when its window is new, and after that only while the page is shown and only after a change. The
+compositor offers two input seats that both report each tap; it uses the first.
+
+### How it runs an app
+
+It writes a unit file into `/run/systemd/system`, which is in RAM, and lets systemd do the rest:
+
+```ini
+[Unit]
+ConditionPathExists=!/run/prohibit_service_start
+
+[Service]
+ExecStart=/mnt/mmc_ovip_rw/apps/van-diesel/van-diesel
+WorkingDirectory=/mnt/mmc_ovip_rw/apps/van-diesel
+Environment=XDG_RUNTIME_DIR=/tmp
+NotifyAccess=main
+LimitCORE=1
+TimeoutAbortSec=2
+TimeoutStopSec=3
+CPUAffinity=3
+ControlGroup=cpu:/nac-apps
+ControlGroupAttribute=cpu.shares 64
+OOMScoreAdjust=900
+
+# a dashboard
+Type=notify
+TimeoutStartSec=15
+WatchdogSec=10
+Restart=on-failure
+RestartSec=5
+StartLimitInterval=600
+StartLimitBurst=5
+
+# a task
+ExecStopPost=/mnt/mmc_ovip_rw/launcher/nac-launcher --release
+```
+
+The unit has systemd 204 with the maker's changes. What matters there:
+
+- The start limit belongs in `[Service]`. It counts every start, so the launcher resets it
+  (`ResetFailedUnit`) before a start of its own.
+- A hung program first gets SIGABRT, and each fatal signal starts the unit's crash reporter, which
+  packs a full dump into RAM. `LimitCORE=1` is the one value with which the kernel skips it.
+- `cpu:/nac-apps` is a group beside the unit's own ones, with the weight 64 where they have 1024. A
+  weight inside the unit's group for services would only count against those, not against CarPlay.
+- `READY=1` only means something with `Type=notify`. A dashboard is ready when its loop runs, also
+  without a connection to the car.
+- systemd finds a new unit file by itself, but not a changed one. The files depend only on the app's id
+  and kind, so a reload (half a second) is rare.
+- The unit's kernel has neither memory limits for groups nor CPU quotas. So all apps share one of the
+  four cores, and every five seconds the launcher compares each app's memory with 100 MB. An app above
+  that is stopped and marked; it can be started again by hand.
+
+systemd forgets a unit that has ended well, its status text included. The one text about how an app ended
+therefore stands in `/run/nac-launcher/<id>.result`: a task writes how it went, also when it failed, and
+the launcher why it stopped an app. It is shown while the app isn't running, and deleted before the next
+start. An app that failed without a word has "crashed".
+
+### How the unit runs the launcher
+
+`/etc/systemd/system/ovip-pi-wb-0-0.service.d/99-launcher.conf`, the one file we add to the system
+partition:
+
+```ini
+[Unit]
+Requires=emmc-mount-rw.service
+After=emmc-mount-rw.service
+
+[Service]
+ExecStart=
+ExecStart=/mnt/mmc_ovip_rw/launcher/nac-launcher
+Environment=LD_PRELOAD= XDG_RUNTIME_DIR=/tmp
+NotifyAccess=main
+WatchdogSec=30
+LimitCORE=1
+TimeoutAbortSec=2
+StartLimitInterval=600
+StartLimitBurst=8
+```
+
+There is no `Restart=`: the unit's browser factory already starts this service again when it ends, and
+two that do so get in each other's way. The start limit ends that loop if the launcher can't run at
+all. The button is grey then, and the unit is otherwise as always.
+
+### When things go wrong
+
+| What | Then |
+|---|---|
+| an app crashes or hangs | started again, five times in ten minutes at most; then its row says so |
+| the launcher crashes or hangs | started again; the apps run on |
+| it starts for the fourth time in ten minutes | safe mode until the next boot: no autostart |
+| the compositor is late or gone | the portal is answered as always; the window comes when it can |
+| it starts for the ninth time in ten minutes | it stays off until the next boot |
+| the bus or a service of the unit is gone | it carries on and connects again |
+| the apps' folder or the switches can't be read | an empty page or the defaults, never an exit |
+| the eMMC is full or read-only | everything works except saving, and the page says so |
+| the firmware isn't 21.08.90.52 | the page says so, and no app starts |
+| the unit shuts down (the file above, or the portal's `sgnShutDown`) | the launcher tells systemd to stop the apps and exits, within a second |
+| the launcher alone is stopped (SIGTERM) | it exits, and the apps run on |
+
+## Tests
+
+- **On the PC, in CI:** all logic, with a car and a unit in memory and a clock that the test moves.
+- **On an emulated unit,** with one command on a developer's machine, as the firmware can't be in CI:
+  nactwin starts a throwaway copy of a unit, and the failures above are caused for real: killed and
+  frozen processes, a full disk, a power cut while saving, a car that doesn't answer or answers late,
+  an ignition that changes quickly. After each, the unit's own radio page must work.

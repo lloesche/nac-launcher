@@ -1,0 +1,6 @@
+name = "Start/Stop Stopper"
+icon = "icon.png"
+program = "start-stop-stopper"
+kind = "task"
+on_boot = false
+on_ignition = true

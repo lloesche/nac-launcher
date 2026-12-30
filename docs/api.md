@@ -1,0 +1,200 @@
+# The interface for apps
+
+What `nac-app` and `nac-draw` show to someone who writes an app. What happens behind it is in
+[`design.md`](design.md).
+
+- **The easy way is the safe and the fast way.** What is difficult to do right is done by the library,
+  and there is no second way that leaves it out.
+- **An app is data and a few plain functions.** No loop, no threads, no handles, nothing to clean up.
+  So it can be tested without a unit, its pictures included.
+- **Nothing is there for later.** A function is added with the first app that needs it.
+
+## Putting a switch where it belongs
+
+```rust
+use nac_app::{Position, Switch};
+
+fn main() -> std::process::ExitCode {
+    nac_app::ensure(Switch::StopStart, Position::Off)
+}
+```
+
+That is the whole app. It looks where the switch is, presses if needed, waits for the car to confirm,
+and tries again, three times at most. Then it ends, and the launcher shows how it went: "Off", or a
+sentence that says why not. `design.md` has the rules.
+
+```rust
+/// Brings `switch` into `position` and ends. Returns what `main` returns.
+pub fn ensure(switch: Switch, position: Position) -> ExitCode;
+
+pub enum Switch { StopStart }
+pub enum Position { On, Off }
+```
+
+## A dashboard
+
+```rust
+use nac_app::{number, signal, Align, Canvas, Car, Color, Dashboard, Shape, TextStyle};
+
+const BIG: TextStyle = TextStyle::readout(120.0, Color::rgb(0xffffff)).align(Align::Center);
+
+struct Speedometer;
+
+impl Dashboard for Speedometer {
+    fn draw(&self, car: &Car, canvas: &mut Canvas) {
+        let (width, height) = canvas.size();
+        let centre = (width / 2.0, height / 2.0);
+        canvas.still(dial);
+        canvas.text(&number(car.get(signal::SPEED_KMH), 0), centre, &BIG);
+    }
+}
+
+/// The part that never changes.
+fn dial(canvas: &mut Canvas) { … }
+
+fn main() -> std::process::ExitCode {
+    nac_app::dashboard(Speedometer)
+}
+```
+
+```rust
+pub fn dashboard(app: impl Dashboard) -> ExitCode;
+
+pub trait Dashboard {
+    /// Draws the whole picture. The library calls it only while the top screen shows the app, and
+    /// shows the result only if it differs from the picture before.
+    fn draw(&self, car: &Car, canvas: &mut Canvas);
+
+    /// Takes the app's own data on by one step: 30 times a second, also while the app isn't shown.
+    /// `elapsed` is the time since the step before.
+    fn update(&mut self, car: &Car, elapsed: Duration) {}
+
+    /// The ignition was switched on: a new trip begins.
+    fn ignition_on(&mut self) {}
+
+    /// How the app is, for the launcher's page. The library adds lost connections by itself.
+    fn health(&self) -> Health { Health::Ok }
+}
+
+pub enum Health { Ok, Degraded(String) }
+```
+
+An app that only shows the car's values has no data of its own and needs `draw` alone. So it can't go
+on showing a value that is gone.
+
+## The car
+
+```rust
+impl Car {
+    /// The signal's value, or `None` if it isn't known now.
+    pub fn get<T: Copy>(&self, signal: Signal<T>) -> Option<T>;
+
+    /// Each value that has come since the step before, with how long ago it came. For measuring:
+    /// `get` only knows the last one.
+    pub fn arrivals<T: Copy>(&self, signal: Signal<T>) -> impl Iterator<Item = (Duration, T)>;
+}
+
+/// The value with `decimals` digits after the point, or "--" if it is unknown.
+pub fn number(value: Option<f32>, decimals: usize) -> String;
+```
+
+A signal's name carries its unit: `SPEED_KMH`, `ENGINE_RPM`, `CONSUMPTION_L_PER_100KM`. Its
+documentation says where it comes from and whether its meaning was confirmed in a car. The first use
+of a signal subscribes to it, so it is unknown for a moment then.
+
+## Drawing
+
+Lengths are pixels. Angles are degrees, clockwise from three o'clock. The canvas is 768x400 or
+384x400, as the cluster shows it, and starts black.
+
+```rust
+pub type Point = (f32, f32);
+pub type Size = (f32, f32);
+
+impl Canvas {
+    pub fn size(&self) -> Size;
+    pub fn fill(&mut self, shape: Shape, color: Color);
+    /// Lines and arcs have round ends.
+    pub fn stroke(&mut self, shape: Shape, width: f32, color: Color);
+    pub fn text(&mut self, text: &str, at: Point, style: &TextStyle);
+    /// `at` is the picture's top left corner.
+    pub fn image(&mut self, image: &Image, at: Point, size: Size);
+    /// Draws with the origin at `at`, turned by `degrees`: needles, tiles.
+    pub fn place(&mut self, at: Point, degrees: f32, draw: impl FnOnce(&mut Canvas));
+    /// Draws a part that never changes. It is drawn once for each size of the canvas and kept on the
+    /// graphics chip. It covers the whole canvas, wherever it is called.
+    pub fn still(&mut self, draw: fn(&mut Canvas));
+}
+
+/// A plain value, cheap to make anew for each picture.
+#[derive(Clone, Copy)]
+pub struct Shape<'a> { … }
+impl<'a> Shape<'a> {
+    pub fn circle(centre: Point, radius: f32) -> Self;
+    /// Filled, it is a piece of cake.
+    pub fn arc(centre: Point, radius: f32, from: f32, sweep: f32) -> Self;
+    pub fn rectangle(at: Point, size: Size, corner: f32) -> Self;
+    pub fn line(points: &'a [Point]) -> Self;
+    pub fn polygon(points: &'a [Point]) -> Self;
+}
+
+impl Color {
+    pub const fn rgb(hex: u32) -> Self;
+    pub const fn alpha(self, alpha: f32) -> Self;
+}
+
+impl TextStyle {
+    /// Text that starts at its point and is centred on it vertically.
+    pub const fn new(size: f32, color: Color) -> Self;
+    /// The same in the wide font for values that are read at a glance.
+    pub const fn readout(size: f32, color: Color) -> Self;
+    pub const fn align(self, align: Align) -> Self;
+    /// Its point is on the line the text stands on: for texts of different sizes side by side.
+    pub const fn on_baseline(self) -> Self;
+    pub fn width(&self, text: &str) -> f32;
+}
+
+/// A picture, decoded once and cheap to clone.
+impl Image {
+    pub fn from_png(png: &[u8]) -> Result<Self, BadImage>;
+}
+```
+
+`still` takes a function, not a closure: it can't use the app's data, so a part that does change
+doesn't compile there. Nothing in `Canvas` can fail or has to be undone. What has a coordinate or a size
+beyond 10,000 pixels, or a number that isn't finite, isn't drawn. All digits have the same width.
+
+## Testing a dashboard
+
+```rust
+#[test]
+fn shows_dashes_without_a_speed() {
+    assert_pictures(&Speedometer, &Car::unknown(), "tests/unknown");
+}
+
+#[test]
+fn shows_the_speed() {
+    let car = Car::unknown().with(signal::SPEED_KMH, 83.4);
+    assert_pictures(&Speedometer, &car, "tests/driving");
+}
+```
+
+`assert_pictures` draws both sizes on the PC and compares them with the stored `…-full.png` and
+`…-half.png`. If there are none yet, it writes them, to be looked at, and fails.
+
+## Keeping something
+
+```rust
+/// One small document per app. After a power cut there is the old or the new one.
+impl<T: Serialize + DeserializeOwned + Default> Store<T> {
+    pub fn open() -> Self;
+    /// For tests: nothing is written.
+    pub fn in_memory(value: T) -> Self;
+    pub fn get(&self) -> &T;
+    /// Changes the document. It is written in the background: at once, but at most once a minute, and
+    /// when the app ends.
+    pub fn change(&mut self, edit: impl FnOnce(&mut T));
+    /// Whether the last writing failed, because the storage is full or read-only.
+    pub fn failed(&self) -> bool;
+}
+```

@@ -1,0 +1,14 @@
+# build output, scratch and machine-specific settings
+/target/
+/tmp/
+/data/
+/local.mk
+/CLAUDE.local.md
+
+# anything taken from a unit or its firmware
+*.key
+*.img
+*.fsn*
+
+# failed golden-picture test outputs
+*.actual.png

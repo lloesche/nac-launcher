@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-linux:
+    name: Linux x64
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        run: |
+          toolchain=$(cat rust-version)
+          rustup toolchain install "$toolchain" --no-self-update --profile minimal --component rustfmt,clippy \
+            --target armv7-unknown-linux-musleabi \
+            --target armv7-unknown-linux-gnueabi
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$GITHUB_ENV"
+      - name: Check formatting, lints and tests
+        run: make check
+      - name: Build unit programs
+        if: ${{ !cancelled() }}
+        run: make
+      - name: Fetch glibc and link an armv7-unknown-linux-gnueabi program
+        if: ${{ !cancelled() }}
+        run: |
+          make glibc
+          cargo build --release --locked -p start-stop-stopper --target armv7-unknown-linux-gnueabi
+
+  check-windows:
+    name: Windows x64
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make
+      - name: Install Rust
+        run: |
+          toolchain=$(cat rust-version)-x86_64-pc-windows-gnu
+          rustup toolchain install "$toolchain" --no-self-update --profile minimal --component rustfmt,clippy \
+            --target armv7-unknown-linux-musleabi \
+            --target armv7-unknown-linux-gnueabi
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$(cygpath -u "$GITHUB_ENV")"
+      - name: Check formatting, lints and tests
+        run: mingw32-make check
+      - name: Build unit programs
+        if: ${{ !cancelled() }}
+        run: mingw32-make

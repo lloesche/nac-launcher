@@ -1,0 +1,51 @@
+# nac-launcher
+
+A launcher and a small app framework for the Continental NAC head unit (Wave 2, firmware
+21.08.90.52) in Peugeot, Citroën and DS cars. The launcher takes the place of the web browser behind
+the unit's Connect Apps button and starts apps of our own.
+
+> **In development.** Nothing here has run in a car yet.
+
+## How it works
+
+- **Two small changes on the system partition:** a systemd drop-in that starts the launcher instead of
+  the browser, and two exchanged numbers in `/etc/windowmanager.conf`, so that apps can use the top
+  screen. The installer makes both and takes both back. Everything else is on the eMMC.
+- **One folder per app,** `/mnt/mmc_ovip_rw/apps/<name>/`, with the program, an icon and `app.toml`:
+
+  ```toml
+  name = "Start/Stop Stopper"
+  icon = "icon.png"
+  program = "start-stop-stopper"
+  on_boot = false
+  on_ignition = true
+  ```
+
+- **The launcher** shows the icons, starts the apps and hands them the window. Apps start only after
+  the unit has finished booting.
+- **systemd** watches the apps and the launcher, and starts them again when they hang or crash.
+
+## Parts
+
+| Part | What it is |
+|---|---|
+| launcher | runs on the unit in place of the browser |
+| `nac-app` | the Rust library for apps: main loop, screens, drawing, the car's signals |
+| installer | sets a unit up over SSH from a PC, and undoes it |
+| apps | the first is the Start/Stop Stopper, which switches Stop and Start off at every ignition on |
+
+[nactwin](https://github.com/lloesche/nactwin), an emulator of the head unit, is where all of this is
+developed and tested.
+
+## Building for the unit
+
+Install both ARMv7 targets and fetch the pinned glibc 2.36 runtime/sysroot once:
+
+```sh
+rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-gnueabi
+make glibc
+```
+
+## Licence
+
+[MIT](LICENSE)

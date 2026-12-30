@@ -1,0 +1,825 @@
+//! `SensorFramework` D-Bus protocol helpers and reconnecting session state machine.
+
+use std::io::{Read, Write};
+use std::time::{Duration, Instant};
+
+use nac_dbus::{Body, Connection, Error as DbusError, Event, Method, Mode, Reply, Serial};
+
+use crate::car::{Car, ValueSource};
+use crate::process::log;
+use crate::signal::{IGNITION, Switch};
+
+const SENSOR_DEST: &str = "com.contiautomotive.sensor";
+const SENSOR_CONN_PATH: &str = "/com/contiautomotive/sensor";
+const SENSOR_CONN_IFACE: &str = "com.contiautomotive.sensor.ISensorConnection";
+const SENSOR_SRV_PATH: &str = "/com/contiautomotive/sensorserver";
+const SENSOR_SRV_IFACE: &str = "com.contiautomotive.sensor.ISensorServer";
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(3);
+const RECONNECT_BACKOFF_SECS: &[u64] = &[1, 2, 4, 10];
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+fn sensor_method(member: &str) -> Method<'_> {
+    Method { destination: "", path: SENSOR_SRV_PATH, interface: SENSOR_SRV_IFACE, member }
+}
+
+/// Raw signal entry from `SensorFramework` (`(iiay)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawSignal {
+    pub id: i32,
+    pub status: i32,
+    pub data: Vec<u8>,
+}
+
+/// Completion event for an in-flight `setSignals` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ButtonAck {
+    pub pressed: bool,
+    pub ok: bool,
+}
+
+pub(crate) fn encode_signal_ids(ids: &[i32]) -> Result<Body, DbusError> {
+    let mut body = Body::new();
+    body.array("i", |a| {
+        for &id in ids {
+            a.int32(id);
+        }
+        Ok(())
+    })?;
+    Ok(body)
+}
+
+pub(crate) fn encode_set_signals(signals: &[(i32, i32, &[u8])]) -> Result<Body, DbusError> {
+    let mut body = Body::new();
+    body.array("(iiay)", |a| {
+        for &(id, status, data) in signals {
+            a.structure(|s| {
+                s.int32(id).int32(status).byte_array(data)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    Ok(body)
+}
+
+pub(crate) fn decode_signal_list(
+    reader: &mut nac_dbus::Reader<'_>,
+) -> Result<Vec<RawSignal>, DbusError> {
+    let mut arr = reader.array(8)?;
+    let mut out = Vec::new();
+    while !arr.is_empty() {
+        arr.structure(|s| {
+            let id = s.int32()?;
+            let status = s.int32()?;
+            let data = s.byte_array()?.to_vec();
+            out.push(RawSignal { id, status, data });
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_sock_address(reply: &Reply) -> Result<String, DbusError> {
+    let mut r = reply.body.reader("s")?;
+    let addr = r.string()?;
+    let without_prefix = addr.strip_prefix("unix:path=").unwrap_or(addr);
+    let path = without_prefix.split(',').next().unwrap_or("");
+    if path.is_empty() {
+        return Err(DbusError::Protocol("empty SensorFramework socket path"));
+    }
+    Ok(path.to_owned())
+}
+
+enum Stage<S> {
+    Disconnected {
+        retry_at: Instant,
+    },
+    GettingAddress {
+        sys: Connection<S>,
+        pending: Option<Serial>,
+    },
+    Peer {
+        peer: Connection<S>,
+        register_serial: Option<Serial>,
+        pending_read: Option<Serial>,
+        pending_set: Option<(Serial, bool)>,
+    },
+}
+
+/// Non-blocking `SensorFramework` client state machine generic over stream `S`.
+pub(crate) struct SensorSession<S> {
+    stage: Stage<S>,
+    subscribed: Vec<i32>,
+    /// Subscribed signal IDs whose first `newSignalNotification` after `registerFor` is still due.
+    /// `SensorFramework` pushes its cached value on subscribe, so the first notification per ID
+    /// counts as a [`ValueSource::Read`], and later ones as [`ValueSource::Push`].
+    first_push_due: Vec<i32>,
+    reconnect_attempt: usize,
+    last_poll_read: Option<Instant>,
+}
+
+impl<S: Read + Write> SensorSession<S> {
+    /// Creates a new session that subscribes to `subscribed` once connected (pass `&[]` when
+    /// only writing buttons, e.g. in `release_all_buttons`).
+    pub(crate) fn new(now: Instant, subscribed: &[i32]) -> Self {
+        Self {
+            stage: Stage::Disconnected { retry_at: now },
+            subscribed: subscribed.to_vec(),
+            first_push_due: Vec::new(),
+            reconnect_attempt: 0,
+            last_poll_read: None,
+        }
+    }
+
+    /// Transitions to `Disconnected` with exponential backoff and returns any in-flight button
+    /// call as a failed [`ButtonAck`] so no disconnect path can ever drop it.
+    fn disconnect(&mut self, car: &mut Car, now: Instant) -> Option<ButtonAck> {
+        let failed_set = match &mut self.stage {
+            Stage::Peer { pending_set, .. } => {
+                pending_set.take().map(|(_, pressed)| ButtonAck { pressed, ok: false })
+            }
+            _ => None,
+        };
+        car.on_disconnected();
+        let idx = self.reconnect_attempt.min(RECONNECT_BACKOFF_SECS.len() - 1);
+        let delay = Duration::from_secs(RECONNECT_BACKOFF_SECS[idx]);
+        self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        self.first_push_due.clear();
+        self.last_poll_read = None;
+        self.stage = Stage::Disconnected { retry_at: now + delay };
+        failed_set
+    }
+
+    /// Drives the active connection, handles reconnects, drains all received events, and feeds
+    /// decoded signals into `car`. Returns `Some(ButtonAck)` when a `setSignals` call completes
+    /// or fails.
+    pub(crate) fn step<F>(
+        &mut self,
+        now: Instant,
+        car: &mut Car,
+        open_stream: &mut F,
+    ) -> Option<ButtonAck>
+    where
+        F: FnMut(&str, Mode, Instant) -> Result<Connection<S>, DbusError>,
+    {
+        match &mut self.stage {
+            Stage::Disconnected { retry_at } => {
+                if now >= *retry_at {
+                    match open_stream(nac_dbus::SYSTEM_BUS_PATH, Mode::Bus, now + CALL_TIMEOUT) {
+                        Ok(sys) => self.stage = Stage::GettingAddress { sys, pending: None },
+                        Err(err) => {
+                            log(format_args!("system bus connect failed: {err}"));
+                            return self.disconnect(car, now);
+                        }
+                    }
+                }
+                None
+            }
+            Stage::GettingAddress { sys, pending } => {
+                if let Err(err) = sys.drive(now) {
+                    log(format_args!("system bus error while locating sensor service: {err}"));
+                    return self.disconnect(car, now);
+                }
+                while let Some(ev) = sys.pop_event() {
+                    match ev {
+                        Event::Ready => {
+                            let method = Method {
+                                destination: SENSOR_DEST,
+                                path: SENSOR_CONN_PATH,
+                                interface: SENSOR_CONN_IFACE,
+                                member: "getSockAddress",
+                            };
+                            match sys.call(method, &Body::new(), now + CALL_TIMEOUT) {
+                                Ok(ser) => *pending = Some(ser),
+                                Err(err) => {
+                                    log(format_args!("getSockAddress call failed: {err}"));
+                                    return self.disconnect(car, now);
+                                }
+                            }
+                        }
+                        Event::Reply { serial, result } if Some(serial) == *pending => {
+                            match result.and_then(|r| parse_sock_address(&r)) {
+                                Ok(path) => {
+                                    match open_stream(&path, Mode::Peer, now + CALL_TIMEOUT) {
+                                        Ok(peer) => {
+                                            self.stage = Stage::Peer {
+                                                peer,
+                                                register_serial: None,
+                                                pending_read: None,
+                                                pending_set: None,
+                                            };
+                                            return None;
+                                        }
+                                        Err(err) => {
+                                            log(format_args!(
+                                                "sensor peer connect failed ({path}): {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(err) => log(format_args!("getSockAddress failed: {err}")),
+                            }
+                            return self.disconnect(car, now);
+                        }
+                        _ => {}
+                    }
+                }
+                None
+            }
+            Stage::Peer { peer, register_serial, pending_read, pending_set } => {
+                if let Err(err) = peer.drive(now) {
+                    log(format_args!("sensor peer disconnected: {err}"));
+                    return self.disconnect(car, now);
+                }
+                let mut ack = None;
+                while let Some(ev) = peer.pop_event() {
+                    match ev {
+                        Event::Ready => {
+                            if self.subscribed.is_empty() {
+                                self.reconnect_attempt = 0;
+                                car.on_connected(now);
+                                continue;
+                            }
+                            let Ok(ids_body) = encode_signal_ids(&self.subscribed) else {
+                                return self.disconnect(car, now);
+                            };
+                            match (
+                                peer.call(
+                                    sensor_method("registerFor"),
+                                    &ids_body,
+                                    now + CALL_TIMEOUT,
+                                ),
+                                peer.call(
+                                    sensor_method("getSignals"),
+                                    &ids_body,
+                                    now + CALL_TIMEOUT,
+                                ),
+                            ) {
+                                (Ok(r), Ok(g)) => {
+                                    *register_serial = Some(r);
+                                    *pending_read = Some(g);
+                                    self.first_push_due = self.subscribed.clone();
+                                    self.last_poll_read = Some(now);
+                                }
+                                _ => return self.disconnect(car, now),
+                            }
+                        }
+                        Event::Reply { serial, result } if Some(serial) == *register_serial => {
+                            *register_serial = None;
+                            if let Err(err) = result {
+                                log(format_args!("registerFor failed: {err}"));
+                                return self.disconnect(car, now);
+                            }
+                            self.reconnect_attempt = 0;
+                            car.on_connected(now);
+                        }
+                        Event::Reply { serial, result } if Some(serial) == *pending_read => {
+                            *pending_read = None;
+                            match result {
+                                Ok(reply) => {
+                                    if let Ok(mut r) = reply.body.reader("a(iiay)")
+                                        && let Ok(list) = decode_signal_list(&mut r)
+                                    {
+                                        for item in list {
+                                            car.apply_signal(
+                                                item.id,
+                                                item.status,
+                                                &item.data,
+                                                ValueSource::Read,
+                                                now,
+                                            );
+                                        }
+                                    } else {
+                                        log(format_args!("malformed getSignals reply"));
+                                    }
+                                }
+                                Err(err) => log(format_args!("getSignals failed: {err}")),
+                            }
+                        }
+                        Event::Reply { serial, result }
+                            if pending_set.is_some_and(|(s, _)| s == serial) =>
+                        {
+                            if let Some((_, pressed)) = pending_set.take() {
+                                ack = Some(ButtonAck { pressed, ok: result.is_ok() });
+                            }
+                        }
+                        Event::Signal(sig) if sig.member == "newSignalNotification" => {
+                            apply_notification(&sig, &mut self.first_push_due, car, now);
+                        }
+                        _ => {}
+                    }
+                }
+                self.maybe_poll_reads(car, now);
+                ack
+            }
+        }
+    }
+
+    /// Returns when the next periodic or 5-second fallback `getSignals` read is due, or `None`
+    /// while a read is already in flight or nothing needs polling.
+    fn next_read_at(&self, car: &Car) -> Option<Instant> {
+        let Stage::Peer { pending_read: None, .. } = &self.stage else {
+            return None;
+        };
+        if !car.is_connected() || self.subscribed.is_empty() {
+            return None;
+        }
+        let earliest = if car.is_ignition_unknown() {
+            Some(self.last_poll_read.map_or_else(Instant::now, |t| t + POLL_INTERVAL))
+        } else {
+            self.subscribed
+                .iter()
+                .copied()
+                .filter(|&id| id != IGNITION.id)
+                .filter_map(|id| car.next_poll_read_at(id))
+                .min()
+        };
+        let due = earliest?;
+        Some(match self.last_poll_read {
+            Some(last) => due.max(last + POLL_INTERVAL),
+            None => due,
+        })
+    }
+
+    fn maybe_poll_reads(&mut self, car: &Car, now: Instant) {
+        let Some(due) = self.next_read_at(car) else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        let ids: Vec<i32> = if car.is_ignition_unknown() {
+            self.subscribed.clone()
+        } else {
+            self.subscribed
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    id != IGNITION.id && car.next_poll_read_at(id).is_some_and(|t| now >= t)
+                })
+                .collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let Stage::Peer { peer, pending_read, .. } = &mut self.stage else {
+            return;
+        };
+        // Counts even if the call can't be sent, so that a failure is retried a second later
+        // instead of at once.
+        self.last_poll_read = Some(now);
+        if let Ok(body) = encode_signal_ids(&ids)
+            && let Ok(ser) = peer.call(sensor_method("getSignals"), &body, now + CALL_TIMEOUT)
+        {
+            *pending_read = Some(ser);
+        }
+    }
+
+    /// Sends a single switch button state (`1` = pressed, `0` = released) via `setSignals`.
+    pub(crate) fn send_button(&mut self, switch: Switch, pressed: bool, now: Instant) -> bool {
+        let val = u8::from(pressed);
+        self.send_signals(&[(switch.button_signal_id(), 0, &[val])], pressed, now)
+    }
+
+    /// Sends release (`0`) for all switches in [`Switch::ALL`].
+    pub(crate) fn send_release_all(&mut self, now: Instant) -> bool {
+        let pairs: Vec<(i32, i32, &[u8])> =
+            Switch::ALL.iter().map(|s| (s.button_signal_id(), 0, &[0u8][..])).collect();
+        self.send_signals(&pairs, false, now)
+    }
+
+    fn send_signals(&mut self, pairs: &[(i32, i32, &[u8])], pressed: bool, now: Instant) -> bool {
+        let Stage::Peer { peer, pending_set, .. } = &mut self.stage else {
+            return false;
+        };
+        if !peer.is_ready() {
+            return false;
+        }
+        let Ok(body) = encode_set_signals(pairs) else {
+            return false;
+        };
+        match peer.call(sensor_method("setSignals"), &body, now + CALL_TIMEOUT) {
+            Ok(ser) => {
+                *pending_set = Some((ser, pressed));
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Returns `true` when the peer connection is ready to accept `setSignals` calls.
+    pub(crate) fn is_peer_ready(&self) -> bool {
+        matches!(&self.stage, Stage::Peer { peer, .. } if peer.is_ready())
+    }
+
+    /// Returns the earliest deadline needed by the active connection, signal reads, or reconnect.
+    pub(crate) fn next_deadline(&self, car: &Car) -> Option<Instant> {
+        let mut dl = match &self.stage {
+            Stage::Disconnected { retry_at } => Some(*retry_at),
+            Stage::GettingAddress { sys, .. } => sys.next_deadline(),
+            Stage::Peer { peer, .. } => peer.next_deadline(),
+        };
+        if let Some(read_at) = self.next_read_at(car) {
+            dl = Some(match dl {
+                Some(cur) => cur.min(read_at),
+                None => read_at,
+            });
+        }
+        dl
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn poll_fd(&self) -> Option<(std::os::unix::io::RawFd, bool)>
+    where
+        S: std::os::unix::io::AsRawFd,
+    {
+        match &self.stage {
+            Stage::Disconnected { .. } => None,
+            Stage::GettingAddress { sys, .. } => {
+                Some((sys.stream().as_raw_fd(), sys.wants_write()))
+            }
+            Stage::Peer { peer, .. } => Some((peer.stream().as_raw_fd(), peer.wants_write())),
+        }
+    }
+}
+
+fn apply_notification(
+    sig: &nac_dbus::Signal,
+    first_push_due: &mut Vec<i32>,
+    car: &mut Car,
+    now: Instant,
+) {
+    if let Ok(mut r) = sig.body.reader("a(iiay)")
+        && let Ok(list) = decode_signal_list(&mut r)
+    {
+        for item in list {
+            let source = if let Some(pos) = first_push_due.iter().position(|&id| id == item.id) {
+                first_push_due.swap_remove(pos);
+                ValueSource::Read
+            } else {
+                ValueSource::Push
+            };
+            car.apply_signal(item.id, item.status, &item.data, source, now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::rc::Rc;
+
+    use crate::signal::{IGNITION, STOP_START, StopStart};
+
+    #[derive(Default)]
+    struct SharedBuf {
+        rx: VecDeque<u8>,
+        tx: Vec<u8>,
+        closed: bool,
+    }
+
+    #[derive(Clone)]
+    struct MemStream(Rc<RefCell<SharedBuf>>);
+
+    impl MemStream {
+        fn new() -> Self {
+            Self(Rc::new(RefCell::new(SharedBuf::default())))
+        }
+        fn push_rx(&self, data: &[u8]) {
+            self.0.borrow_mut().rx.extend(data);
+        }
+        fn take_tx(&self) -> Vec<u8> {
+            std::mem::take(&mut self.0.borrow_mut().tx)
+        }
+        fn close(&self) {
+            self.0.borrow_mut().closed = true;
+        }
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut b = self.0.borrow_mut();
+            if b.rx.is_empty() {
+                if b.closed {
+                    return Ok(0);
+                }
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(b.rx.len());
+            for slot in &mut buf[..n] {
+                *slot = b.rx.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for MemStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().tx.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn wire_reply(
+        kind: u8,
+        serial: u32,
+        reply_to: u32,
+        err_name: Option<&str>,
+        body: &Body,
+    ) -> Vec<u8> {
+        let mut fields = Body::new();
+        fields
+            .structure(|s| {
+                s.byte(5);
+                s.variant("u", |v| {
+                    v.uint32(reply_to);
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        if let Some(name) = err_name {
+            fields
+                .structure(|s| {
+                    s.byte(4);
+                    s.variant("s", |v| {
+                        v.string(name)?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        if !body.signature().is_empty() {
+            fields
+                .structure(|s| {
+                    s.byte(8);
+                    s.variant("g", |v| {
+                        v.dbus_signature(body.signature())?;
+                        Ok(())
+                    })?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let hdr_end = (16 + fields.bytes().len()).next_multiple_of(8);
+        let mut out = vec![b'l', kind, 0, 1];
+        out.extend_from_slice(&(body.bytes().len() as u32).to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(fields.bytes().len() as u32).to_le_bytes());
+        out.extend_from_slice(fields.bytes());
+        out.resize(hdr_end, 0);
+        out.extend_from_slice(body.bytes());
+        out
+    }
+
+    fn wire_signal(serial: u32, body: &Body) -> Vec<u8> {
+        let mut fields = Body::new();
+        for (code, sig, val) in [
+            (1u8, "o", SENSOR_SRV_PATH),
+            (2u8, "s", SENSOR_SRV_IFACE),
+            (3u8, "s", "newSignalNotification"),
+        ] {
+            fields
+                .structure(|s| {
+                    s.byte(code);
+                    s.variant(sig, |v| {
+                        if sig == "o" {
+                            v.object_path(val)?;
+                        } else {
+                            v.string(val)?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        fields
+            .structure(|s| {
+                s.byte(8);
+                s.variant("g", |v| {
+                    v.dbus_signature(body.signature())?;
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .unwrap();
+        let hdr_end = (16 + fields.bytes().len()).next_multiple_of(8);
+        let mut out = vec![b'l', 4, 0, 1];
+        out.extend_from_slice(&(body.bytes().len() as u32).to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&(fields.bytes().len() as u32).to_le_bytes());
+        out.extend_from_slice(fields.bytes());
+        out.resize(hdr_end, 0);
+        out.extend_from_slice(body.bytes());
+        out
+    }
+
+    fn connect_peer(
+        t0: Instant,
+        session: &mut SensorSession<MemStream>,
+        car: &mut Car,
+    ) -> (MemStream, MemStream) {
+        let sys = MemStream::new();
+        let peer = MemStream::new();
+        let mut open = |path: &str, mode: Mode, dl: Instant| {
+            if path == nac_dbus::SYSTEM_BUS_PATH {
+                Ok(Connection::new(sys.clone(), mode, 0, dl))
+            } else {
+                Ok(Connection::new(peer.clone(), mode, 0, dl))
+            }
+        };
+        session.step(t0, car, &mut open);
+        sys.push_rx(b"OK 1\r\n");
+        session.step(t0, car, &mut open);
+        let mut hello_rep = Body::new();
+        hello_rep.string(":1.42").unwrap();
+        sys.push_rx(&wire_reply(2, 10, 1, None, &hello_rep));
+        session.step(t0, car, &mut open);
+        let mut addr_rep = Body::new();
+        addr_rep.string("unix:path=/tmp/ovip-SensorServer7,guid=abc").unwrap();
+        sys.push_rx(&wire_reply(2, 11, 2, None, &addr_rep));
+        session.step(t0, car, &mut open);
+        peer.push_rx(b"OK 2\r\n");
+        session.step(t0, car, &mut open);
+        (sys, peer)
+    }
+
+    #[test]
+    fn full_session_lifecycle_connects_pushes_sets_and_reconnects_with_backoff() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION.id, STOP_START.id]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+
+        assert!(session.is_peer_ready());
+        assert!(!peer.take_tx().is_empty());
+
+        peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+        let init_list =
+            encode_set_signals(&[(IGNITION.id, 0, &[1]), (STOP_START.id, 0, &[0])]).unwrap();
+        peer.push_rx(&wire_reply(2, 21, 2, None, &init_list));
+        session.step(t0, &mut car, &mut dummy_open);
+        assert!(car.is_connected());
+        assert_eq!(car.get(IGNITION), Some(true));
+        assert_eq!(car.get(STOP_START), None);
+
+        // First notification after registerFor is SensorFramework's cached value -> Read (still
+        // unknown at +50 ms).
+        let cached_list = encode_set_signals(&[(STOP_START.id, 0, &[1])]).unwrap();
+        peer.push_rx(&wire_signal(22, &cached_list));
+        session.step(t0 + Duration::from_millis(50), &mut car, &mut dummy_open);
+        assert_eq!(car.get(STOP_START), None);
+
+        // Second notification for STOP_START is a real change -> Push (known immediately).
+        let push_list = encode_set_signals(&[(STOP_START.id, 0, &[1])]).unwrap();
+        peer.push_rx(&wire_signal(23, &push_list));
+        session.step(t0 + Duration::from_millis(55), &mut car, &mut dummy_open);
+        assert_eq!(car.get(STOP_START), Some(StopStart::Off));
+
+        assert!(session.send_button(Switch::StopStart, true, t0 + Duration::from_millis(60)));
+        peer.push_rx(&wire_reply(2, 24, 3, None, &Body::new()));
+        assert_eq!(
+            session.step(t0 + Duration::from_millis(70), &mut car, &mut dummy_open),
+            Some(ButtonAck { pressed: true, ok: true })
+        );
+
+        assert!(session.send_button(Switch::StopStart, false, t0 + Duration::from_millis(210)));
+        peer.close();
+        assert_eq!(
+            session.step(t0 + Duration::from_millis(220), &mut car, &mut dummy_open),
+            Some(ButtonAck { pressed: false, ok: false })
+        );
+        assert!(!car.is_connected());
+        assert_eq!(session.next_deadline(&car), Some(t0 + Duration::from_millis(1220)));
+    }
+
+    #[test]
+    fn next_deadline_does_not_return_past_while_read_is_pending() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION.id]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+
+        // registerFor (serial 1) succeeds, while initial getSignals (serial 2) is still pending.
+        peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+        session.step(t0, &mut car, &mut dummy_open);
+        assert!(car.is_connected());
+        assert!(car.is_ignition_unknown());
+
+        // Even 1.5 s later (past POLL_INTERVAL = 1 s), while getSignals is still pending,
+        // next_deadline must point to the in-flight call's 3 s timeout, NOT a past retry time.
+        let t_mid = t0 + Duration::from_millis(1500);
+        session.step(t_mid, &mut car, &mut dummy_open);
+        let dl = session.next_deadline(&car).unwrap();
+        assert!(dl > t_mid, "expected future call timeout, got {dl:?} <= {t_mid:?}");
+        assert_eq!(dl, t0 + CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn failed_register_for_disconnects_and_backs_off() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION.id, STOP_START.id]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+
+        // Service returns ERROR for registerFor (serial 1).
+        peer.push_rx(&wire_reply(3, 20, 1, Some("org.example.Fail"), &Body::new()));
+        session.step(t0, &mut car, &mut dummy_open);
+        assert!(!car.is_connected());
+        assert_eq!(session.next_deadline(&car), Some(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn failed_initial_get_signals_retries_after_one_second_until_ignition_known() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION.id, STOP_START.id]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+        // Flush initial registerFor + getSignals before testing the retry rate-limit.
+        session.step(t0, &mut car, &mut dummy_open);
+        peer.take_tx();
+
+        // registerFor (serial 1) succeeds, initial getSignals (serial 2) fails with ERROR.
+        peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+        peer.push_rx(&wire_reply(3, 21, 2, Some("org.example.Busy"), &Body::new()));
+        session.step(t0, &mut car, &mut dummy_open);
+        assert!(car.is_connected());
+        assert!(car.is_ignition_unknown());
+        // Before 1 s has elapsed, no retry is sent.
+        session.step(t0 + Duration::from_millis(500), &mut car, &mut dummy_open);
+        assert!(peer.take_tx().is_empty());
+
+        // At +1 s, SensorSession automatically re-issues getSignals (serial 3).
+        session.step(t0 + Duration::from_secs(1), &mut car, &mut dummy_open);
+        session.step(t0 + Duration::from_secs(1), &mut car, &mut dummy_open);
+        assert!(!peer.take_tx().is_empty());
+        let ok_list = encode_set_signals(&[(IGNITION.id, 0, &[1])]).unwrap();
+        peer.push_rx(&wire_reply(2, 22, 3, None, &ok_list));
+        session.step(t0 + Duration::from_secs(1), &mut car, &mut dummy_open);
+        assert_eq!(car.get(IGNITION), Some(true));
+    }
+
+    #[test]
+    fn silent_handshake_times_out_and_backs_off() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION.id]);
+        let sys = MemStream::new();
+        let mut open =
+            |_p: &str, mode: Mode, dl: Instant| Ok(Connection::new(sys.clone(), mode, 0, dl));
+
+        session.step(t0, &mut car, &mut open);
+        // Peer stays completely silent past CALL_TIMEOUT (3 s).
+        session.step(t0 + CALL_TIMEOUT, &mut car, &mut open);
+        assert!(!car.is_connected());
+        assert_eq!(session.next_deadline(&car), Some(t0 + CALL_TIMEOUT + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn session_backs_off_1_2_4_10_10_seconds_when_bus_is_unavailable() {
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session: SensorSession<MemStream> = SensorSession::new(t0, &[IGNITION.id]);
+        let mut fail_open = |_path: &str, _mode: Mode, _dl: Instant| Err(DbusError::Disconnected);
+
+        let mut now = t0;
+        for expected_secs in [1u64, 2, 4, 10, 10] {
+            session.step(now, &mut car, &mut fail_open);
+            assert_eq!(session.next_deadline(&car), Some(now + Duration::from_secs(expected_secs)));
+            now += Duration::from_secs(expected_secs);
+        }
+    }
+
+    #[test]
+    fn parse_sock_address_strips_unix_prefix_and_guid_params() {
+        let mut b = Body::new();
+        b.string("unix:path=/tmp/ovip-SensorServer32,guid=deadbeef").unwrap();
+        let rep = Reply { body: b };
+        assert_eq!(parse_sock_address(&rep).unwrap(), "/tmp/ovip-SensorServer32");
+
+        let mut empty = Body::new();
+        empty.string("unix:path=").unwrap();
+        assert!(parse_sock_address(&Reply { body: empty }).is_err());
+    }
+}
