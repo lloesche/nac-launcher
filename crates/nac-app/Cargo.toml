@@ -8,8 +8,15 @@ publish.workspace = true
 
 [dependencies]
 nac-dbus = { path = "../nac-dbus" }
+nac-draw = { path = "../nac-draw", default-features = false }
 serde = { version = "1", default-features = false, features = ["std"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+
+[target.'cfg(not(target_arch = "arm"))'.dependencies]
+nac-draw = { path = "../nac-draw", default-features = false, features = ["cpu"] }
+
+[target.'cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))'.dependencies]
+nac-draw = { path = "../nac-draw", default-features = false, features = ["top-screen"] }
 
 [dev-dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "std"] }

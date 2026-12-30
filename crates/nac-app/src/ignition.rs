@@ -16,7 +16,7 @@ use nac_dbus::{Connection, Error as DbusError, Mode};
 
 use crate::car::Car;
 use crate::sensor::SensorSession;
-use crate::signal::IGNITION;
+use crate::signal::{IGNITION, IGNITION_ID};
 #[cfg(unix)]
 use crate::sys::current_uid;
 
@@ -30,7 +30,7 @@ struct IgnitionCore<S> {
 #[cfg_attr(not(unix), allow(dead_code))]
 impl<S: Read + Write> IgnitionCore<S> {
     fn new(now: Instant) -> Self {
-        Self { car: Car::new(), session: SensorSession::new(now, &[IGNITION.id]) }
+        Self { car: Car::new(), session: SensorSession::new(now, &[IGNITION_ID]) }
     }
 
     fn step<F>(&mut self, now: Instant, open: &mut F)
@@ -284,14 +284,14 @@ mod tests {
 
         // registerFor (1) succeeds, initial getSignals (2) returns 0 -> still unknown.
         peer.push_rx(&wire_reply(20, 1, &Body::new()));
-        let zero = encode_set_signals(&[(IGNITION.id, 0, &[0])]).unwrap();
+        let zero = encode_set_signals(&[(IGNITION_ID, 0, &[0])]).unwrap();
         peer.push_rx(&wire_reply(21, 2, &zero));
         ig.step(t0, &mut open);
         assert_eq!(ig.state(), None);
         assert_eq!(ig.next_deadline(), Some(t0 + Duration::from_secs(1)));
 
         // First cached notification with 2 (starting) -> Some(true) at once.
-        let crank = encode_set_signals(&[(IGNITION.id, 0, &[2])]).unwrap();
+        let crank = encode_set_signals(&[(IGNITION_ID, 0, &[2])]).unwrap();
         peer.push_rx(&wire_signal(22, &crank));
         ig.step(t0 + Duration::from_millis(50), &mut open);
         assert_eq!(ig.state(), Some(true));

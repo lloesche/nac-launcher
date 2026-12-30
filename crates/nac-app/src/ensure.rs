@@ -263,7 +263,7 @@ mod unix_live {
     use crate::Health;
     use crate::sensor::SensorSession;
     use crate::shutdown::Shutdown;
-    use crate::signal::IGNITION;
+    use crate::signal::IGNITION_ID;
     use crate::sys::{POLLIN, POLLOUT, PollFd, current_uid, poll_fds};
 
     pub(super) fn run_ensure_unix(
@@ -275,7 +275,7 @@ mod unix_live {
         let now = Instant::now();
         let mut car = Car::new();
         let mut session: SensorSession<UnixStream> =
-            SensorSession::new(now, &[IGNITION.id, switch.feedback_signal_id()]);
+            SensorSession::new(now, &[IGNITION_ID, switch.feedback_signal_id()]);
         let shutdown = Shutdown::install();
         let mut machine = EnsureMachine::new(switch, position, now);
 
@@ -306,26 +306,8 @@ mod unix_live {
             };
 
             let now = Instant::now();
-            let mut max_wait =
-                wait_until.saturating_duration_since(now).min(Duration::from_millis(250));
-            if let Some(dl) = session.next_deadline(&car) {
-                max_wait = max_wait.min(dl.saturating_duration_since(now));
-            }
-
-            let mut fds = Vec::with_capacity(2);
-            if let Some((fd, wants_write)) = session.poll_fd() {
-                let events = if wants_write { POLLIN | POLLOUT } else { POLLIN };
-                fds.push(PollFd { fd, events, revents: 0 });
-            }
-            if let Some(wfd) = shutdown.wake_fd() {
-                fds.push(PollFd { fd: wfd, events: POLLIN, revents: 0 });
-            }
-            if !fds.is_empty() {
-                poll_fds(&mut fds, max_wait);
-                shutdown.drain_wake();
-            } else if !max_wait.is_zero() {
-                thread::sleep(max_wait.min(Duration::from_millis(50)));
-            }
+            let capped = wait_until.min(now + Duration::from_millis(250));
+            session.poll_with_shutdown(&car, &shutdown, capped);
         }
     }
 
@@ -571,7 +553,7 @@ mod unix_live {
 mod tests {
     use super::*;
     use crate::car::ValueSource;
-    use crate::signal::IGNITION;
+    use crate::signal::{IGNITION_ID, STOP_START_ID};
 
     struct Sim {
         now: Instant,
@@ -591,10 +573,10 @@ mod tests {
             let now = Instant::now();
             let mut car = Car::new();
             car.on_connected(now);
-            car.apply_signal(IGNITION.id, 0, &[1], ValueSource::Read, now);
+            car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Read, now);
             if let Some(v) = initial {
                 // First notification after registerFor is SensorFramework's cached value -> Read.
-                car.apply_signal(STOP_START.id, 0, &[v], ValueSource::Read, now);
+                car.apply_signal(STOP_START_ID, 0, &[v], ValueSource::Read, now);
             }
             Self {
                 now,
@@ -617,7 +599,7 @@ mod tests {
                         && *v <= 1
                     {
                         *v = 1 - *v;
-                        self.car.apply_signal(STOP_START.id, 0, &[*v], ValueSource::Push, at);
+                        self.car.apply_signal(STOP_START_ID, 0, &[*v], ValueSource::Push, at);
                     }
                 } else {
                     rest.push(at);
@@ -630,11 +612,11 @@ mod tests {
             for _ in 0..5000 {
                 self.deliver_toggles_up_to(self.now);
 
-                if let Some(poll_at) = self.car.next_poll_read_at(STOP_START.id)
+                if let Some(poll_at) = self.car.next_poll_read_at(STOP_START_ID)
                     && self.now >= poll_at
                     && let Some(v) = self.car_state
                 {
-                    self.car.apply_signal(STOP_START.id, 0, &[v], ValueSource::Read, self.now);
+                    self.car.apply_signal(STOP_START_ID, 0, &[v], ValueSource::Read, self.now);
                 }
 
                 match self.machine.step(self.now, &mut self.car, self.shutting_down) {
@@ -648,7 +630,7 @@ mod tests {
                     }
                     EnsureAction::Wait(until) => {
                         let next_toggle = self.pending_toggles.iter().copied().min();
-                        let next_poll = self.car.next_poll_read_at(STOP_START.id);
+                        let next_poll = self.car.next_poll_read_at(STOP_START_ID);
                         let mut target = until;
                         if let Some(t) = next_toggle
                             && t > self.now
@@ -700,7 +682,7 @@ mod tests {
         assert!(matches!(sim.machine.step(sim.now, &mut sim.car, false), EnsureAction::Wait(_)));
         // Car reports real state On (0) as a push.
         sim.car_state = Some(0);
-        sim.car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, sim.now);
+        sim.car.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, sim.now);
         assert_eq!(sim.run(), EnsureOutcome::Done("Stop and Start is off"));
         assert_eq!(sim.presses.iter().filter(|(p, _)| *p).count(), 1);
         assert_eq!(sim.car_state, Some(1));
@@ -750,8 +732,8 @@ mod tests {
         let t0 = Instant::now();
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(IGNITION.id, 0, &[1], ValueSource::Push, t0);
-        car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, t0);
 
         let mut m = EnsureMachine::new(Switch::StopStart, Position::Off, t0);
         assert_eq!(m.step(t0, &mut car, false), EnsureAction::SendButton(true));
@@ -769,8 +751,8 @@ mod tests {
         let t0 = Instant::now();
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(IGNITION.id, 0, &[1], ValueSource::Push, t0);
-        car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, t0);
 
         let mut m = EnsureMachine::new(Switch::StopStart, Position::Off, t0);
         assert_eq!(m.step(t0, &mut car, false), EnsureAction::SendButton(true));
@@ -794,8 +776,8 @@ mod tests {
         let t0 = Instant::now();
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(IGNITION.id, 0, &[1], ValueSource::Push, t0);
-        car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, t0);
 
         let mut m = EnsureMachine::new(Switch::StopStart, Position::Off, t0);
         m.step(t0, &mut car, false);
@@ -822,15 +804,15 @@ mod tests {
         let t0 = Instant::now();
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(IGNITION.id, 0, &[1], ValueSource::Push, t0);
-        car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, t0);
 
         let mut m = EnsureMachine::new(Switch::StopStart, Position::Off, t0);
         assert_eq!(m.step(t0, &mut car, false), EnsureAction::SendButton(true));
         m.on_button_ack(true, true, t0);
 
         let t1 = t0 + Duration::from_millis(50);
-        car.apply_signal(IGNITION.id, 0, &[0], ValueSource::Push, t1);
+        car.apply_signal(IGNITION_ID, 0, &[0], ValueSource::Push, t1);
         // Still waiting for 150 ms hold to finish.
         assert_eq!(m.step(t1, &mut car, false), EnsureAction::Wait(t0 + PRESS_HOLD));
         assert_eq!(m.step(t0 + PRESS_HOLD, &mut car, false), EnsureAction::SendButton(false));
@@ -843,8 +825,8 @@ mod tests {
         // SIGTERM during hold when release never acks: finishes once RELEASE_FLUSH_LIMIT expires.
         let mut car2 = Car::new();
         car2.on_connected(t0);
-        car2.apply_signal(IGNITION.id, 0, &[1], ValueSource::Push, t0);
-        car2.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, t0);
+        car2.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
+        car2.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, t0);
         let mut m2 = EnsureMachine::new(Switch::StopStart, Position::Off, t0);
         assert_eq!(m2.step(t0, &mut car2, false), EnsureAction::SendButton(true));
         m2.on_button_ack(true, true, t0);
@@ -862,8 +844,8 @@ mod tests {
         let t0 = Instant::now();
         let mut car = Car::new();
         car.on_connected(t0);
-        car.apply_signal(IGNITION.id, 0, &[1], ValueSource::Push, t0);
-        car.apply_signal(STOP_START.id, 0, &[0], ValueSource::Push, t0);
+        car.apply_signal(IGNITION_ID, 0, &[1], ValueSource::Push, t0);
+        car.apply_signal(STOP_START_ID, 0, &[0], ValueSource::Push, t0);
 
         let mut m = EnsureMachine::new(Switch::StopStart, Position::Off, t0);
         let t_press = t0 + ENSURE_LIMIT - Duration::from_millis(160);

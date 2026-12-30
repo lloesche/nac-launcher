@@ -7,7 +7,7 @@ use nac_dbus::{Body, Connection, Error as DbusError, Event, Method, Mode, Reply,
 
 use crate::car::{Car, ValueSource};
 use crate::process::log;
-use crate::signal::{IGNITION, Switch};
+use crate::signal::{IGNITION_ID, Switch};
 
 const SENSOR_DEST: &str = "com.contiautomotive.sensor";
 const SENSOR_CONN_PATH: &str = "/com/contiautomotive/sensor";
@@ -111,6 +111,8 @@ enum Stage<S> {
 pub(crate) struct SensorSession<S> {
     stage: Stage<S>,
     subscribed: Vec<i32>,
+    /// Newly requested IDs waiting to be registered on an already-connected peer.
+    pending_subscribe: Vec<i32>,
     /// Subscribed signal IDs whose first `newSignalNotification` after `registerFor` is still due.
     /// `SensorFramework` pushes its cached value on subscribe, so the first notification per ID
     /// counts as a [`ValueSource::Read`], and later ones as [`ValueSource::Push`].
@@ -126,9 +128,25 @@ impl<S: Read + Write> SensorSession<S> {
         Self {
             stage: Stage::Disconnected { retry_at: now },
             subscribed: subscribed.to_vec(),
+            pending_subscribe: Vec::new(),
             first_push_due: Vec::new(),
             reconnect_attempt: 0,
             last_poll_read: None,
+        }
+    }
+
+    /// Adds new `SensorFramework` signal IDs lazily on first use, registering them on an active
+    /// peer connection or on the next connect.
+    #[allow(dead_code)]
+    pub(crate) fn subscribe(&mut self, ids: &[i32]) {
+        for &id in ids {
+            if !self.subscribed.contains(&id) {
+                self.subscribed.push(id);
+                if matches!(self.stage, Stage::Peer { .. }) && !self.pending_subscribe.contains(&id)
+                {
+                    self.pending_subscribe.push(id);
+                }
+            }
         }
     }
 
@@ -145,6 +163,7 @@ impl<S: Read + Write> SensorSession<S> {
         let idx = self.reconnect_attempt.min(RECONNECT_BACKOFF_SECS.len() - 1);
         let delay = Duration::from_secs(RECONNECT_BACKOFF_SECS[idx]);
         self.reconnect_attempt = self.reconnect_attempt.saturating_add(1);
+        self.pending_subscribe.clear();
         self.first_push_due.clear();
         self.last_poll_read = None;
         self.stage = Stage::Disconnected { retry_at: now + delay };
@@ -259,6 +278,7 @@ impl<S: Read + Write> SensorSession<S> {
                                 (Ok(r), Ok(g)) => {
                                     *register_serial = Some(r);
                                     *pending_read = Some(g);
+                                    self.pending_subscribe.clear();
                                     self.first_push_due = self.subscribed.clone();
                                     self.last_poll_read = Some(now);
                                 }
@@ -272,7 +292,9 @@ impl<S: Read + Write> SensorSession<S> {
                                 return self.disconnect(car, now);
                             }
                             self.reconnect_attempt = 0;
-                            car.on_connected(now);
+                            if !car.is_connected() {
+                                car.on_connected(now);
+                            }
                         }
                         Event::Reply { serial, result } if Some(serial) == *pending_read => {
                             *pending_read = None;
@@ -310,9 +332,41 @@ impl<S: Read + Write> SensorSession<S> {
                         _ => {}
                     }
                 }
+                self.maybe_flush_pending_subscriptions(now);
                 self.maybe_poll_reads(car, now);
                 ack
             }
+        }
+    }
+
+    fn maybe_flush_pending_subscriptions(&mut self, now: Instant) {
+        if self.pending_subscribe.is_empty() {
+            return;
+        }
+        let Stage::Peer { peer, register_serial, pending_read, .. } = &mut self.stage else {
+            return;
+        };
+        if !peer.is_ready() || register_serial.is_some() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.pending_subscribe);
+        let Ok(body) = encode_signal_ids(&ids) else {
+            return;
+        };
+        if let Ok(r) = peer.call(sensor_method("registerFor"), &body, now + CALL_TIMEOUT) {
+            *register_serial = Some(r);
+            for &id in &ids {
+                if !self.first_push_due.contains(&id) {
+                    self.first_push_due.push(id);
+                }
+            }
+            if pending_read.is_none()
+                && let Ok(g) = peer.call(sensor_method("getSignals"), &body, now + CALL_TIMEOUT)
+            {
+                *pending_read = Some(g);
+            }
+        } else {
+            self.pending_subscribe = ids;
         }
     }
 
@@ -331,7 +385,7 @@ impl<S: Read + Write> SensorSession<S> {
             self.subscribed
                 .iter()
                 .copied()
-                .filter(|&id| id != IGNITION.id)
+                .filter(|&id| id != IGNITION_ID)
                 .filter_map(|id| car.next_poll_read_at(id))
                 .min()
         };
@@ -356,7 +410,7 @@ impl<S: Read + Write> SensorSession<S> {
                 .iter()
                 .copied()
                 .filter(|&id| {
-                    id != IGNITION.id && car.next_poll_read_at(id).is_some_and(|t| now >= t)
+                    id != IGNITION_ID && car.next_poll_read_at(id).is_some_and(|t| now >= t)
                 })
                 .collect()
         };
@@ -442,6 +496,42 @@ impl<S: Read + Write> SensorSession<S> {
             Stage::Peer { peer, .. } => Some((peer.stream().as_raw_fd(), peer.wants_write())),
         }
     }
+
+    /// Waits until `until`, this session's next internal deadline, socket activity, or shutdown
+    /// wakeup (`poll` ignores negative file descriptors).
+    #[cfg(unix)]
+    pub(crate) fn poll_with_shutdown(
+        &self,
+        car: &Car,
+        shutdown: &crate::shutdown::Shutdown,
+        until: Instant,
+    ) where
+        S: std::os::unix::io::AsRawFd,
+    {
+        use crate::sys::{POLLIN, POLLOUT, PollFd, poll_fds};
+
+        let now = Instant::now();
+        let mut max_wait = until.saturating_duration_since(now);
+        if let Some(dl) = self.next_deadline(car) {
+            max_wait = max_wait.min(dl.saturating_duration_since(now));
+        }
+
+        let (sfd, sevents) = match self.poll_fd() {
+            Some((fd, wants_write)) => (fd, if wants_write { POLLIN | POLLOUT } else { POLLIN }),
+            None => (-1, 0),
+        };
+        let wfd = shutdown.wake_fd().unwrap_or(-1);
+        let mut fds = [
+            PollFd { fd: sfd, events: sevents, revents: 0 },
+            PollFd { fd: wfd, events: POLLIN, revents: 0 },
+        ];
+        if sfd >= 0 || wfd >= 0 {
+            poll_fds(&mut fds, max_wait);
+            shutdown.drain_wake();
+        } else if !max_wait.is_zero() {
+            std::thread::sleep(max_wait);
+        }
+    }
 }
 
 fn apply_notification(
@@ -473,7 +563,7 @@ mod tests {
     use std::io;
     use std::rc::Rc;
 
-    use crate::signal::{IGNITION, STOP_START, StopStart};
+    use crate::signal::{IGNITION, IGNITION_ID, STOP_START, STOP_START_ID, StopStart};
 
     #[derive(Default)]
     struct SharedBuf {
@@ -657,7 +747,7 @@ mod tests {
     fn full_session_lifecycle_connects_pushes_sets_and_reconnects_with_backoff() {
         let t0 = Instant::now();
         let mut car = Car::new();
-        let mut session = SensorSession::new(t0, &[IGNITION.id, STOP_START.id]);
+        let mut session = SensorSession::new(t0, &[IGNITION_ID, STOP_START_ID]);
         let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
         let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
             Err::<Connection<MemStream>, _>(DbusError::Disconnected)
@@ -668,7 +758,7 @@ mod tests {
 
         peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
         let init_list =
-            encode_set_signals(&[(IGNITION.id, 0, &[1]), (STOP_START.id, 0, &[0])]).unwrap();
+            encode_set_signals(&[(IGNITION_ID, 0, &[1]), (STOP_START_ID, 0, &[0])]).unwrap();
         peer.push_rx(&wire_reply(2, 21, 2, None, &init_list));
         session.step(t0, &mut car, &mut dummy_open);
         assert!(car.is_connected());
@@ -677,13 +767,13 @@ mod tests {
 
         // First notification after registerFor is SensorFramework's cached value -> Read (still
         // unknown at +50 ms).
-        let cached_list = encode_set_signals(&[(STOP_START.id, 0, &[1])]).unwrap();
+        let cached_list = encode_set_signals(&[(STOP_START_ID, 0, &[1])]).unwrap();
         peer.push_rx(&wire_signal(22, &cached_list));
         session.step(t0 + Duration::from_millis(50), &mut car, &mut dummy_open);
         assert_eq!(car.get(STOP_START), None);
 
         // Second notification for STOP_START is a real change -> Push (known immediately).
-        let push_list = encode_set_signals(&[(STOP_START.id, 0, &[1])]).unwrap();
+        let push_list = encode_set_signals(&[(STOP_START_ID, 0, &[1])]).unwrap();
         peer.push_rx(&wire_signal(23, &push_list));
         session.step(t0 + Duration::from_millis(55), &mut car, &mut dummy_open);
         assert_eq!(car.get(STOP_START), Some(StopStart::Off));
@@ -709,7 +799,7 @@ mod tests {
     fn next_deadline_does_not_return_past_while_read_is_pending() {
         let t0 = Instant::now();
         let mut car = Car::new();
-        let mut session = SensorSession::new(t0, &[IGNITION.id]);
+        let mut session = SensorSession::new(t0, &[IGNITION_ID]);
         let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
         let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
             Err::<Connection<MemStream>, _>(DbusError::Disconnected)
@@ -734,7 +824,7 @@ mod tests {
     fn failed_register_for_disconnects_and_backs_off() {
         let t0 = Instant::now();
         let mut car = Car::new();
-        let mut session = SensorSession::new(t0, &[IGNITION.id, STOP_START.id]);
+        let mut session = SensorSession::new(t0, &[IGNITION_ID, STOP_START_ID]);
         let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
         let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
             Err::<Connection<MemStream>, _>(DbusError::Disconnected)
@@ -751,7 +841,7 @@ mod tests {
     fn failed_initial_get_signals_retries_after_one_second_until_ignition_known() {
         let t0 = Instant::now();
         let mut car = Car::new();
-        let mut session = SensorSession::new(t0, &[IGNITION.id, STOP_START.id]);
+        let mut session = SensorSession::new(t0, &[IGNITION_ID, STOP_START_ID]);
         let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
         let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
             Err::<Connection<MemStream>, _>(DbusError::Disconnected)
@@ -774,7 +864,7 @@ mod tests {
         session.step(t0 + Duration::from_secs(1), &mut car, &mut dummy_open);
         session.step(t0 + Duration::from_secs(1), &mut car, &mut dummy_open);
         assert!(!peer.take_tx().is_empty());
-        let ok_list = encode_set_signals(&[(IGNITION.id, 0, &[1])]).unwrap();
+        let ok_list = encode_set_signals(&[(IGNITION_ID, 0, &[1])]).unwrap();
         peer.push_rx(&wire_reply(2, 22, 3, None, &ok_list));
         session.step(t0 + Duration::from_secs(1), &mut car, &mut dummy_open);
         assert_eq!(car.get(IGNITION), Some(true));
@@ -784,7 +874,7 @@ mod tests {
     fn silent_handshake_times_out_and_backs_off() {
         let t0 = Instant::now();
         let mut car = Car::new();
-        let mut session = SensorSession::new(t0, &[IGNITION.id]);
+        let mut session = SensorSession::new(t0, &[IGNITION_ID]);
         let sys = MemStream::new();
         let mut open =
             |_p: &str, mode: Mode, dl: Instant| Ok(Connection::new(sys.clone(), mode, 0, dl));
@@ -800,7 +890,7 @@ mod tests {
     fn session_backs_off_1_2_4_10_10_seconds_when_bus_is_unavailable() {
         let t0 = Instant::now();
         let mut car = Car::new();
-        let mut session: SensorSession<MemStream> = SensorSession::new(t0, &[IGNITION.id]);
+        let mut session: SensorSession<MemStream> = SensorSession::new(t0, &[IGNITION_ID]);
         let mut fail_open = |_path: &str, _mode: Mode, _dl: Instant| Err(DbusError::Disconnected);
 
         let mut now = t0;
@@ -809,6 +899,61 @@ mod tests {
             assert_eq!(session.next_deadline(&car), Some(now + Duration::from_secs(expected_secs)));
             now += Duration::from_secs(expected_secs);
         }
+    }
+
+    #[test]
+    fn lazy_subscribe_registers_new_signals_on_live_peer_with_read_first_push_rule() {
+        use crate::signal::{SPEED_KMH, SPEED_KMH_ID};
+
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION_ID]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+
+        // Complete initial registerFor (1) and getSignals (2) with IGNITION = 1.
+        peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+        let init = encode_set_signals(&[(IGNITION_ID, 0, &[1])]).unwrap();
+        peer.push_rx(&wire_reply(2, 21, 2, None, &init));
+        session.step(t0, &mut car, &mut dummy_open);
+        peer.take_tx();
+        assert_eq!(car.get(IGNITION), Some(true));
+
+        // Lazily subscribe to SPEED_KMH on the live peer.
+        session.subscribe(&[SPEED_KMH_ID]);
+        session.step(t0 + Duration::from_millis(10), &mut car, &mut dummy_open);
+        session.step(t0 + Duration::from_millis(10), &mut car, &mut dummy_open);
+        assert!(!peer.take_tx().is_empty(), "expected registerFor/getSignals for lazy signal");
+
+        // Reply to lazy registerFor (3) and getSignals (4).
+        peer.push_rx(&wire_reply(2, 22, 3, None, &Body::new()));
+        let cached = encode_set_signals(&[(SPEED_KMH_ID, 0, &[0x13, 0x88])]).unwrap();
+        peer.push_rx(&wire_reply(2, 23, 4, None, &cached));
+        // First notification after registerFor is cached -> Read (unknown before 5 s).
+        peer.push_rx(&wire_signal(24, &cached));
+        session.step(t0 + Duration::from_millis(20), &mut car, &mut dummy_open);
+        assert_eq!(car.get(SPEED_KMH), None);
+
+        // Second notification is a real change -> Push (known immediately as 50.00 km/h).
+        peer.push_rx(&wire_signal(25, &cached));
+        session.step(t0 + Duration::from_millis(30), &mut car, &mut dummy_open);
+        assert_eq!(car.get(SPEED_KMH), Some(50.0));
+
+        // Lazily subscribing >5 s after connect + ignition on must NOT reset connected_since, so
+        // its initial cached Read is accepted immediately without another 5 s wait.
+        use crate::signal::{RANGE_KM, RANGE_KM_ID};
+        let t_late = t0 + Duration::from_secs(10);
+        session.subscribe(&[RANGE_KM_ID]);
+        session.step(t_late, &mut car, &mut dummy_open);
+        session.step(t_late, &mut car, &mut dummy_open);
+        peer.take_tx();
+        peer.push_rx(&wire_reply(2, 26, 5, None, &Body::new()));
+        let range_list = encode_set_signals(&[(RANGE_KM_ID, 0, &[0x02, 0x1c])]).unwrap();
+        peer.push_rx(&wire_reply(2, 27, 6, None, &range_list));
+        session.step(t_late, &mut car, &mut dummy_open);
+        assert_eq!(car.get(RANGE_KM), Some(540.0));
     }
 
     #[test]

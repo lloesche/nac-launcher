@@ -1,9 +1,13 @@
 //! App library for the Continental NAC head unit.
 //!
 //! Provides the single-threaded event loop, `SensorFramework` car signal table, [`ensure`] for
-//! switch tasks, and [`runtime`] helpers for the launcher.
+//! switch tasks, [`dashboard`] for top-screen dashboards, and [`runtime`] helpers for the
+//! launcher.
 
+#[cfg(any(test, all(target_arch = "arm", target_os = "linux", target_env = "gnu")))]
+mod accel;
 mod car;
+mod dashboard;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod ensure;
 mod ignition;
@@ -18,8 +22,12 @@ mod sys;
 mod systemd;
 
 pub use car::Car;
+#[cfg(not(target_arch = "arm"))]
+pub use dashboard::assert_pictures;
+pub use dashboard::{Dashboard, dashboard, number};
 pub use ensure::ensure;
-pub use signal::{Position, Signal, StopStart, Switch};
+pub use nac_draw::{Align, BadImage, Canvas, Color, Image, Point, Shape, Size, TextStyle};
+pub use signal::{Gear, Position, Signal, StopStart, Switch};
 pub use store::Store;
 
 /// Low-level unit runtime helpers used by `nac-launcher` (not needed by regular apps).

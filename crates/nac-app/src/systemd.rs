@@ -35,6 +35,22 @@ impl Systemd {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            #[cfg(unix)]
+            socket: None,
+            recorded: Some(Vec::new()),
+            last_watchdog: None,
+            last_status: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> &[String] {
+        self.recorded.as_deref().unwrap_or(&[])
+    }
+
     /// Sends `READY=1`.
     pub fn ready(&mut self) {
         self.send("READY=1");

@@ -468,6 +468,7 @@ name = "nac-app"
 version = "0.1.0"
 dependencies = [
  "nac-dbus",
+ "nac-draw",
  "serde",
  "toml",
 ]

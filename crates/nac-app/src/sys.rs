@@ -22,6 +22,7 @@ pub(crate) const POLLIN: i16 = 0x0001;
 pub(crate) const POLLOUT: i16 = 0x0004;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct PollFd {
     pub fd: i32,
     pub events: i16,
@@ -59,7 +60,9 @@ pub(crate) fn current_uid() -> u32 {
 }
 
 pub(crate) fn poll_fds(fds: &mut [PollFd], timeout: Duration) {
-    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // Round non-zero sub-millisecond timeouts up to 1 ms so a 30 fps loop (33.33 ms) never
+    // busy-spins for the remaining fraction of a millisecond.
+    let ms = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
     // SAFETY: `fds` is a valid mutable slice of `PollFd` for the duration of the call.
     let _ = unsafe { poll(fds.as_mut_ptr(), fds.len(), ms) };
 }
@@ -105,3 +108,52 @@ pub(crate) fn drain_fd(fd: RawFd) {
 pub(crate) fn sigterm_received() -> bool {
     SIGTERM_RECEIVED.load(Ordering::SeqCst)
 }
+
+#[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+mod i2c {
+    use std::os::unix::io::RawFd;
+
+    const I2C_RDWR: u32 = 0x0707;
+    const I2C_M_RD: u16 = 0x0001;
+    const MAX_TX: usize = 8;
+
+    #[repr(C)]
+    struct I2cMsg {
+        addr: u16,
+        flags: u16,
+        len: u16,
+        buf: *mut u8,
+    }
+
+    #[repr(C)]
+    struct I2cRdwrIoctlData {
+        msgs: *mut I2cMsg,
+        nmsgs: u32,
+    }
+
+    unsafe extern "C" {
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+    }
+
+    /// Performs an atomic `I2C_RDWR` transfer: a single write when `rx` is empty, or a combined
+    /// write-then-read otherwise. Checks that the kernel executed the exact number of messages.
+    pub(crate) fn i2c_transfer(fd: RawFd, addr: u16, tx: &[u8], rx: &mut [u8]) -> bool {
+        if tx.is_empty() || tx.len() > MAX_TX || rx.len() > u16::MAX as usize {
+            return false;
+        }
+        let mut tx_copy = [0u8; MAX_TX];
+        tx_copy[..tx.len()].copy_from_slice(tx);
+        let nmsgs: u32 = if rx.is_empty() { 1 } else { 2 };
+        let mut msgs = [
+            I2cMsg { addr, flags: 0, len: tx.len() as u16, buf: tx_copy.as_mut_ptr() },
+            I2cMsg { addr, flags: I2C_M_RD, len: rx.len() as u16, buf: rx.as_mut_ptr() },
+        ];
+        let mut data = I2cRdwrIoctlData { msgs: msgs.as_mut_ptr(), nmsgs };
+        // SAFETY: `data` points to `nmsgs` (1 or 2) valid `I2cMsg` entries whose buffers
+        // `tx_copy` and `rx` remain valid and non-overlapping for the duration of `I2C_RDWR`.
+        unsafe { ioctl(fd, I2C_RDWR as usize, &mut data) == nmsgs as i32 }
+    }
+}
+
+#[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+pub(crate) use i2c::i2c_transfer;
