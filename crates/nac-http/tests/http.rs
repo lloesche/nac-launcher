@@ -18,7 +18,7 @@ use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 /// How long a step may take that should be done at once: a busy PC can be slow.
 const PATIENCE: Duration = Duration::from_secs(30);
-/// A time limit that must not be what ends the request in this test.
+/// Longer than any test takes.
 const NEVER: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
@@ -52,6 +52,17 @@ impl Resolver for HangingResolver {
             thread::sleep(Duration::from_millis(20));
         }
         Err(io::Error::new(io::ErrorKind::TimedOut, "released"))
+    }
+}
+
+/// No time limit ends a request, unless the test sets one.
+fn patient() -> Config {
+    Config {
+        dns_timeout: NEVER,
+        connect_timeout: NEVER,
+        idle_timeout: NEVER,
+        total_timeout: NEVER,
+        ..Config::default()
     }
 }
 
@@ -136,10 +147,9 @@ fn hanging_dns_lookup_times_out() {
     let release = Arc::new(AtomicBool::new(false));
     let cfg = Config {
         dns_timeout: Duration::from_millis(120),
-        total_timeout: NEVER,
         resolver: Arc::new(HangingResolver { release: Arc::clone(&release) }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     };
     let client = Client::new(cfg).unwrap();
     let t0 = Instant::now();
@@ -174,10 +184,9 @@ fn slow_answer_times_out() {
 
     let cfg = Config {
         idle_timeout: Duration::from_millis(150),
-        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -223,11 +232,9 @@ fn broken_off_at_any_byte_never_succeeds() {
         });
 
         let cfg = Config {
-            idle_timeout: NEVER,
-            total_timeout: NEVER,
             resolver: Arc::new(StaticResolver { target: addr }),
             clock: Arc::new(FixedClock(1_798_646_400)),
-            ..Config::default()
+            ..patient()
         }
         .with_root_store(pki.roots.clone());
         let client = Client::new(cfg).unwrap();
@@ -281,7 +288,7 @@ fn response_too_large_rejected_for_content_length_and_chunked() {
         max_body_bytes: 16,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -346,7 +353,7 @@ fn redirect_to_another_host_blocked_and_allowed_when_listed() {
         redirect_policy: RedirectPolicy::AllowHosts(vec!["allowed.test".into()]),
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -393,7 +400,7 @@ fn wrong_clock_fails_without_disabling_cert_checks() {
     let unset_cfg = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_420_070_400)), // 2015-01-01
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots.clone());
     let unset_client = Client::new(unset_cfg).unwrap();
@@ -416,7 +423,7 @@ fn wrong_clock_fails_without_disabling_cert_checks() {
     let cfg_2026 = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)), // 2026-12-30
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client_2026 = Client::new(cfg_2026).unwrap();
@@ -475,7 +482,7 @@ fn keep_alive_reuses_single_tls_connection_and_recovers_from_stale_close() {
     let cfg = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -519,11 +526,9 @@ fn cancellation_aborts_in_flight_request() {
     });
 
     let cfg = Config {
-        idle_timeout: NEVER,
-        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -533,11 +538,12 @@ fn cancellation_aborts_in_flight_request() {
         .send(Request::get(format!("https://cancel.test:{}/", addr.port())).cancel(cancel))
         .err()
         .expect("cancelled request must fail");
+    let took = t0.elapsed();
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
 
     assert!(matches!(err, Error::Cancelled), "got {err:?}");
-    assert!(t0.elapsed() < PATIENCE);
+    assert!(took < PATIENCE);
 }
 
 #[test]
@@ -576,7 +582,7 @@ fn chunked_trailers_and_interim_1xx_preserve_keep_alive() {
     let cfg = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -654,7 +660,7 @@ fn pooled_post_and_timeout_are_not_retried_and_303_strips_body_headers() {
         redirect_policy: RedirectPolicy::AllowHosts(Vec::new()),
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -710,10 +716,9 @@ fn pooled_timeout_is_not_retried_and_evicts_host() {
 
     let cfg = Config {
         idle_timeout: Duration::from_secs(1),
-        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -764,7 +769,7 @@ fn non_ascii_in_url_and_redirect_location_never_panics() {
         redirect_policy: RedirectPolicy::Deny,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots.clone());
     let err = Client::new(cfg_deny)
@@ -779,7 +784,7 @@ fn non_ascii_in_url_and_redirect_location_never_panics() {
         redirect_policy: RedirectPolicy::AllowAnyHttps,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let resp = Client::new(cfg_allow)
@@ -817,11 +822,10 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
 
     let cfg_hs = Config {
         connect_timeout: Duration::from_millis(250),
-        idle_timeout: NEVER,
         total_timeout: Duration::from_millis(300),
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots.clone());
     let t0 = Instant::now();
@@ -830,10 +834,11 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
         .send(Request::get(format!("https://drip.test:{}/", addr.port())))
         .err()
         .expect("slow-drip handshake must time out");
+    let took = t0.elapsed();
     stop.store(true, Ordering::Relaxed);
     let _ = srv_hs.join();
     assert!(matches!(err, Error::ConnectTimeout { .. }), "got {err:?}");
-    assert!(t0.elapsed() < PATIENCE);
+    assert!(took < PATIENCE);
 
     // 2. Slow-drip 1 byte at a time during response body -> must hit total_timeout
     let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -861,12 +866,11 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
     });
 
     let cfg_body = Config {
-        idle_timeout: NEVER,
         // Connecting has to fit in, too.
         total_timeout: Duration::from_secs(3),
         resolver: Arc::new(StaticResolver { target: addr2 }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let t1 = Instant::now();
@@ -875,13 +879,14 @@ fn slow_drip_one_byte_at_a_time_hits_deadline_in_handshake_and_body() {
         .send(Request::get(format!("https://drip.test:{}/", addr2.port())))
         .unwrap();
     let err = resp.into_bytes().expect_err("slow-drip body must hit total_timeout");
+    let took = t1.elapsed();
     stop2.store(true, Ordering::Relaxed);
     let _ = srv_body.join();
     assert!(
         matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
         "expected TimedOut, got {err:?}"
     );
-    assert!(t1.elapsed() < PATIENCE);
+    assert!(took < PATIENCE);
 }
 
 #[test]
@@ -926,7 +931,7 @@ fn pool_health_check_drops_dirty_socket_before_post_and_body_error_is_sticky() {
     let cfg = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -969,7 +974,7 @@ fn wrong_hostname_and_unknown_ca_fail_with_tls_error() {
     let cfg_wrong_host = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let err = Client::new(cfg_wrong_host)
@@ -983,7 +988,7 @@ fn wrong_hostname_and_unknown_ca_fail_with_tls_error() {
     let cfg_unknown_ca = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(other_pki.roots);
     let err = Client::new(cfg_unknown_ca)
@@ -1053,7 +1058,7 @@ fn malformed_wire_headers_bad_chunk_size_and_too_many_redirects_fail() {
         redirect_policy: RedirectPolicy::AllowAnyHttps,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -1097,11 +1102,9 @@ fn cancellation_aborts_streaming_body_and_debug_redacts_headers() {
     });
 
     let cfg = Config {
-        idle_timeout: NEVER,
-        total_timeout: NEVER,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -1119,11 +1122,12 @@ fn cancellation_aborts_streaming_body_and_debug_redacts_headers() {
         trigger_flag.store(true, Ordering::Relaxed);
     });
     let err = resp.into_bytes().expect_err("cancelled body read must fail");
+    let took = t0.elapsed();
     stop.store(true, Ordering::Relaxed);
     let _ = trigger.join();
     let _ = srv.join();
     assert!(matches!(err, Error::Cancelled), "got {err:?}");
-    assert!(t0.elapsed() < PATIENCE);
+    assert!(took < PATIENCE);
 }
 
 #[test]
@@ -1169,7 +1173,7 @@ fn leftover_plaintext_inside_rustls_is_evicted_before_reuse() {
     let cfg = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -1212,7 +1216,7 @@ fn empty_chunk_line_extension_only_chunk_and_colonless_trailer_fail() {
     let cfg = Config {
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
@@ -1277,7 +1281,7 @@ fn duration_max_bodyless_post_query_redaction_cross_origin_body_and_non_utf8_hea
         total_timeout: Duration::MAX,
         resolver: Arc::new(StaticResolver { target: addr }),
         clock: Arc::new(FixedClock(1_798_646_400)),
-        ..Config::default()
+        ..patient()
     }
     .with_root_store(pki.roots);
     let client = Client::new(cfg).unwrap();
