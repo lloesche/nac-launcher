@@ -117,7 +117,10 @@ impl Image {
     }
 
     #[cfg(feature = "gles2")]
-    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
+    #[cfg_attr(
+        not(any(all(test, windows), all(target_os = "linux", feature = "top-screen"))),
+        allow(dead_code)
+    )]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

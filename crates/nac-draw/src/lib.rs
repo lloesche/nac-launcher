@@ -9,7 +9,10 @@ mod canvas;
 mod cpu;
 mod font;
 #[cfg(feature = "gles2")]
-#[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
+#[cfg_attr(
+    not(any(all(test, windows), all(target_os = "linux", feature = "top-screen"))),
+    allow(dead_code)
+)]
 mod gles2;
 mod image;
 mod shape;
