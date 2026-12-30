@@ -42,6 +42,7 @@ require-zig:
 
 all: require-zig
 	$(CARGO) build --release --locked -p start-stop-stopper -p nac-launcher --target $(MUSL_TARGET)
+	$(CARGO) build --release --locked -p van-diesel --target $(GNU_TARGET)
 
 installer: require-zig
 	$(CARGO) build --release --locked -p nac-launcher-setup --target $(MUSL_TARGET)

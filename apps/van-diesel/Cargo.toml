@@ -1,0 +1,13 @@
+[package]
+name = "van-diesel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+nac-app = { path = "../../crates/nac-app" }
+
+[lints]
+workspace = true

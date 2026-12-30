@@ -33,14 +33,11 @@ jobs:
         run: make zig
       - name: Check formatting, lints and tests
         run: make check
-      - name: Build unit programs
-        if: ${{ !cancelled() }}
-        run: make
-      - name: Fetch glibc and link an armv7-unknown-linux-gnueabi program
+      - name: Fetch glibc and build unit programs
         if: ${{ !cancelled() }}
         run: |
           make glibc
-          cargo build --release --locked -p start-stop-stopper --target armv7-unknown-linux-gnueabi
+          make
 
   check-windows:
     name: Windows x64
@@ -71,6 +68,8 @@ jobs:
         run: mingw32-make zig
       - name: Check formatting, lints and tests
         run: mingw32-make check
-      - name: Build unit programs
+      - name: Fetch glibc and build unit programs
         if: ${{ !cancelled() }}
-        run: mingw32-make
+        run: |
+          mingw32-make glibc
+          mingw32-make

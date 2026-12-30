@@ -1,0 +1,8 @@
+id = "van-diesel"
+version = "0.1.0"
+name = "Van Diesel"
+icon = "icon.png"
+program = "van-diesel"
+kind = "top"
+on_boot = true
+on_ignition = false
