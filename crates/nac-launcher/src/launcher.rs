@@ -11,9 +11,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{HeaderTone, HitTarget, LAYOUT, Page, RowView, StatusTone, SwitchView};
+use crate::layout::{HitTarget, Page, ViewState};
 use crate::manifest::{AppId, AppKind, AppManifest};
+use crate::settings::{AutostartTrigger, LauncherSettings};
 use crate::units::{ActiveState, MEMORY_LIMIT_BYTES, UnitSnapshot};
+use crate::view::{PageInput, app_allows, build_page};
 
 /// Node state at or above which the unit is ready to autostart apps.
 pub const READY_NODE_STATE: i32 = 5;
@@ -145,7 +147,7 @@ pub enum Action {
     StopWithReason { id: AppId, reason: String, rss_bytes: Option<u64> },
     /// Persist [`Launcher::memory`] to `/run/nac-launcher/state.toml`.
     SaveMemory,
-    /// Persist [`Launcher::switches`] via `Store`.
+    /// Persist [`Launcher::settings`] via `Store`.
     SaveSwitches,
     /// Query `NodeStateManager.GetNodeState`.
     QueryNodeState,
@@ -157,14 +159,6 @@ pub enum Action {
     AllowOutgoing,
     /// Exit the launcher process.
     Exit,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Gesture {
-    start_x: i32,
-    start_y: i32,
-    start_scroll: i32,
-    dragging: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -195,7 +189,7 @@ enum ReloadState {
 /// The launcher core: one plain struct, no I/O, no hidden clock.
 pub struct Launcher {
     apps: Vec<AppManifest>,
-    switches: BTreeMap<AppId, bool>,
+    settings: LauncherSettings,
     units: BTreeMap<AppId, Option<UnitSnapshot>>,
     unit_errors: BTreeSet<AppId>,
     results: BTreeMap<AppId, String>,
@@ -208,8 +202,7 @@ pub struct Launcher {
     firmware_ok: bool,
     store_failed: bool,
     visible: bool,
-    scroll_px: i32,
-    gesture: Option<Gesture>,
+    view: ViewState,
     active_start: Option<ActiveStart>,
     /// Earliest monotonic time at which `nac-firewall.service` may be started (`None` once
     /// dispatched or permanently refused).
@@ -219,18 +212,18 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    /// Creates a new launcher core from loaded manifests, saved switches, recovered RAM memory,
+    /// Creates a new launcher core from loaded manifests, saved settings, recovered RAM memory,
     /// and the startup firmware check result. All unit snapshots start as `None` (unknown).
     pub fn new(
         apps: Vec<AppManifest>,
-        switches: BTreeMap<AppId, bool>,
+        settings: LauncherSettings,
         memory: Memory,
         firmware_ok: bool,
     ) -> Self {
         let units = apps.iter().map(|a| (a.id.clone(), None)).collect();
         Self {
             apps,
-            switches,
+            settings,
             units,
             unit_errors: BTreeSet::new(),
             results: BTreeMap::new(),
@@ -243,8 +236,7 @@ impl Launcher {
             firmware_ok,
             store_failed: false,
             visible: false,
-            scroll_px: 0,
-            gesture: None,
+            view: ViewState::default(),
             active_start: None,
             outgoing: Some(Duration::ZERO),
             shutting_down: false,
@@ -278,9 +270,9 @@ impl Launcher {
         &self.memory
     }
 
-    /// Returns the current user autostart switch map.
-    pub fn switches(&self) -> &BTreeMap<AppId, bool> {
-        &self.switches
+    /// Returns the persistent launcher settings.
+    pub fn settings(&self) -> &LauncherSettings {
+        &self.settings
     }
 
     /// Returns the discovered app manifests.
@@ -350,7 +342,7 @@ impl Launcher {
             Event::Visible(visible) => {
                 self.visible = visible;
                 if !visible {
-                    self.end_gesture();
+                    self.view.reset_to_grid();
                 }
             }
             Event::Unit(id, snap) => {
@@ -486,39 +478,22 @@ impl Launcher {
                 }
             }
             Event::TouchDown { x, y } => {
-                if self.visible && (LAYOUT.list_top..LAYOUT.list_bottom).contains(&y) {
-                    self.gesture = Some(Gesture {
-                        start_x: x,
-                        start_y: y,
-                        start_scroll: self.scroll_px,
-                        dragging: false,
-                    });
+                if self.visible {
+                    self.view.touch_down(x, y);
                 }
             }
             Event::TouchMove { x, y } => {
-                if let Some(ref mut g) = self.gesture {
-                    let dx = (x - g.start_x).abs();
-                    let dy = (y - g.start_y).abs();
-                    if !g.dragging && dx.max(dy) >= LAYOUT.drag_threshold_px {
-                        g.dragging = true;
-                    }
-                    if g.dragging {
-                        let max_scroll = Page::max_scroll(self.apps.len());
-                        self.scroll_px = (g.start_scroll + (g.start_y - y)).clamp(0, max_scroll);
-                    }
-                }
+                self.view.touch_move(x, y, self.apps.len());
             }
-            Event::TouchUp { x, y } => {
-                if let Some(g) = self.gesture.take() {
-                    if g.dragging {
-                        self.snap_scroll();
-                    } else if let Some(target) = self.page().hit_test(x, y) {
-                        self.handle_tap(target, now, &mut actions, &mut memory_dirty);
-                    }
+            Event::TouchUp { .. } => {
+                if let Some((tx, ty)) = self.view.touch_up(self.apps.len())
+                    && let Some(target) = self.page().hit_test(tx, ty)
+                {
+                    self.handle_tap(target, now, &mut actions, &mut memory_dirty);
                 }
             }
             Event::TouchCancel => {
-                self.end_gesture();
+                self.view.touch_cancel(self.apps.len());
             }
             Event::Sigterm => {
                 self.shutting_down = true;
@@ -543,51 +518,18 @@ impl Launcher {
 
     /// Computes the pure [`Page`] view model from the current state and unit snapshots.
     pub fn page(&self) -> Page {
-        let (header_text, header_tone) = if !self.firmware_ok {
-            ("Unsupported firmware version".to_owned(), HeaderTone::Error)
-        } else if self.memory.safe_mode {
-            ("Safe mode: autostart is off".to_owned(), HeaderTone::Warning)
-        } else if self.store_failed {
-            ("Storage full: settings won't be saved".to_owned(), HeaderTone::Warning)
-        } else {
-            ("Applications".to_owned(), HeaderTone::Normal)
-        };
-
-        let mut rows = Vec::with_capacity(self.apps.len());
-        let mut any_autostart = false;
-        for (i, app) in self.apps.iter().enumerate() {
-            let y = LAYOUT.list_top + (i as i32) * LAYOUT.row_height - self.scroll_px;
-            let (status, status_tone) = self.row_status(app);
-            let switch = if app.can_autostart() {
-                any_autostart = true;
-                if self.memory.safe_mode {
-                    Some(SwitchView::Disabled)
-                } else if self.autostart_enabled(app) {
-                    Some(SwitchView::On)
-                } else {
-                    Some(SwitchView::Off)
-                }
-            } else {
-                None
-            };
-            rows.push(RowView {
-                id: app.id.clone(),
-                name: app.name.clone(),
-                status,
-                status_tone,
-                switch,
-                y,
-            });
-        }
-
-        Page {
-            header_text,
-            header_tone,
-            show_autostart_column: any_autostart,
-            rows,
-            scroll_px: self.scroll_px,
-            scrollbar: Page::scrollbar_for(self.apps.len(), self.scroll_px),
-        }
+        build_page(&PageInput {
+            apps: &self.apps,
+            settings: &self.settings,
+            units: &self.units,
+            unit_errors: &self.unit_errors,
+            results: &self.results,
+            queue: &self.memory.queue,
+            firmware_ok: self.firmware_ok,
+            safe_mode: self.memory.safe_mode,
+            store_failed: self.store_failed,
+            view: self.view,
+        })
     }
 
     fn all_units_known(&self) -> bool {
@@ -646,37 +588,35 @@ impl Launcher {
         if !self.boot_ready(now) {
             return;
         }
-
         if !self.memory.booted {
             self.memory.booted = true;
             *memory_dirty = true;
-            if self.firmware_ok && !self.memory.safe_mode {
-                let ids: Vec<AppId> = self
-                    .apps
-                    .iter()
-                    .filter(|a| a.on_boot && self.autostart_enabled(a))
-                    .map(|a| a.id.clone())
-                    .collect();
-                for id in ids {
-                    self.enqueue_unique(id, QueueReason::Boot, memory_dirty);
-                }
-            }
+            self.enqueue_trigger(AutostartTrigger::Boot, QueueReason::Boot, memory_dirty);
         }
-
         if self.ignition == Some(true) && !self.memory.ignition_on {
             self.memory.ignition_on = true;
             *memory_dirty = true;
-            if self.firmware_ok && !self.memory.safe_mode {
-                let ids: Vec<AppId> = self
-                    .apps
-                    .iter()
-                    .filter(|a| a.on_ignition && self.autostart_enabled(a))
-                    .map(|a| a.id.clone())
-                    .collect();
-                for id in ids {
-                    self.enqueue_unique(id, QueueReason::Ignition, memory_dirty);
-                }
-            }
+            self.enqueue_trigger(AutostartTrigger::Ignition, QueueReason::Ignition, memory_dirty);
+        }
+    }
+
+    fn enqueue_trigger(
+        &mut self,
+        trigger: AutostartTrigger,
+        reason: QueueReason,
+        memory_dirty: &mut bool,
+    ) {
+        if !self.firmware_ok || self.memory.safe_mode {
+            return;
+        }
+        let ids: Vec<AppId> = self
+            .apps
+            .iter()
+            .filter(|a| self.autostart_enabled(a, trigger))
+            .map(|a| a.id.clone())
+            .collect();
+        for id in ids {
+            self.enqueue_unique(id, reason, memory_dirty);
         }
     }
 
@@ -809,24 +749,33 @@ impl Launcher {
                     self.advance_queue(now, actions, memory_dirty);
                 }
             }
-            HitTarget::AutostartOff(id) => {
-                if self.memory.safe_mode {
-                    return;
-                }
-                if self.switches.get(&id).copied() != Some(false) {
-                    self.switches.insert(id, false);
-                    actions.push(Action::SaveSwitches);
-                }
+            HitTarget::Switch { id, trigger, enabled } => {
+                self.set_switch(id, trigger, enabled, actions);
             }
-            HitTarget::AutostartOn(id) => {
-                if self.memory.safe_mode {
-                    return;
-                }
-                if self.switches.get(&id).copied() != Some(true) {
-                    self.switches.insert(id, true);
-                    actions.push(Action::SaveSwitches);
-                }
+            HitTarget::ToggleAppInfo => {
+                self.view.toggle_app_info();
             }
+        }
+    }
+
+    fn set_switch(
+        &mut self,
+        id: AppId,
+        trigger: AutostartTrigger,
+        enabled: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.memory.safe_mode {
+            return;
+        }
+        let Some(app) = self.apps.iter().find(|a| a.id == id) else {
+            return;
+        };
+        if !app_allows(app, trigger) {
+            return;
+        }
+        if self.settings.set(id, trigger, enabled) {
+            actions.push(Action::SaveSwitches);
         }
     }
 
@@ -905,76 +854,8 @@ impl Launcher {
         self.units.get(id).and_then(Option::as_ref)
     }
 
-    fn autostart_enabled(&self, app: &AppManifest) -> bool {
-        self.switches.get(&app.id).copied().unwrap_or(false)
-    }
-
-    fn row_status(&self, app: &AppManifest) -> (String, StatusTone) {
-        let queued = self.memory.queue.iter().any(|item| item.id == app.id);
-        let Some(snap) = self.unit(&app.id) else {
-            if self.unit_errors.contains(&app.id) {
-                return ("Couldn't prepare app".to_owned(), StatusTone::Error);
-            }
-            return if queued {
-                ("Starting…".to_owned(), StatusTone::Normal)
-            } else {
-                ("Off".to_owned(), StatusTone::Normal)
-            };
-        };
-        match snap.active_state {
-            ActiveState::Active => {
-                if !snap.status_text.is_empty() {
-                    (snap.status_text.clone(), StatusTone::Running)
-                } else {
-                    ("Running".to_owned(), StatusTone::Running)
-                }
-            }
-            ActiveState::Activating => ("Starting…".to_owned(), StatusTone::Normal),
-            ActiveState::Deactivating => ("Stopping…".to_owned(), StatusTone::Normal),
-            ActiveState::Inactive if snap.has_job || queued => {
-                ("Starting…".to_owned(), StatusTone::Normal)
-            }
-            ActiveState::Failed => {
-                if self.unit_errors.contains(&app.id) {
-                    ("Couldn't prepare app".to_owned(), StatusTone::Error)
-                } else if let Some(result_text) = self.results.get(&app.id) {
-                    (result_text.clone(), StatusTone::Warning)
-                } else if snap.result == "start-limit" {
-                    ("Stopped: crashed too often".to_owned(), StatusTone::Error)
-                } else {
-                    ("Crashed".to_owned(), StatusTone::Error)
-                }
-            }
-            ActiveState::Inactive | ActiveState::Unknown => {
-                if self.unit_errors.contains(&app.id) {
-                    ("Couldn't prepare app".to_owned(), StatusTone::Error)
-                } else if let Some(result_text) = self.results.get(&app.id) {
-                    let tone = if result_text.starts_with("Stopped:") {
-                        StatusTone::Warning
-                    } else {
-                        StatusTone::Normal
-                    };
-                    (result_text.clone(), tone)
-                } else {
-                    ("Off".to_owned(), StatusTone::Normal)
-                }
-            }
-        }
-    }
-
-    fn snap_scroll(&mut self) {
-        let max_scroll = Page::max_scroll(self.apps.len());
-        let snapped =
-            ((self.scroll_px + LAYOUT.row_height / 2) / LAYOUT.row_height) * LAYOUT.row_height;
-        self.scroll_px = snapped.clamp(0, max_scroll);
-    }
-
-    fn end_gesture(&mut self) {
-        if let Some(g) = self.gesture.take()
-            && g.dragging
-        {
-            self.snap_scroll();
-        }
+    fn autostart_enabled(&self, app: &AppManifest, trigger: AutostartTrigger) -> bool {
+        app_allows(app, trigger) && self.settings.get(&app.id, trigger)
     }
 }
 
@@ -983,6 +864,10 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::layout::{
+        APP_INFO_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRowView, PageContent, Screen, StatusTone,
+        SwitchView, TileBadge, TileView,
+    };
 
     fn id(s: &str) -> AppId {
         AppId::parse(s).unwrap()
@@ -1006,14 +891,40 @@ mod tests {
         UnitSnapshot { active_state: state, ..UnitSnapshot::default() }
     }
 
+    fn legacy_settings(ids: &[&str]) -> LauncherSettings {
+        LauncherSettings {
+            autostart: ids.iter().map(|s| (id(s), true)).collect(),
+            ..LauncherSettings::default()
+        }
+    }
+
+    fn grid_tiles(page: &Page) -> &[TileView] {
+        match &page.content {
+            PageContent::Grid(tiles) => tiles,
+            PageContent::AppInfo(_) => panic!("expected Grid page"),
+        }
+    }
+
+    fn info_rows(page: &Page) -> &[InfoRowView] {
+        match &page.content {
+            PageContent::AppInfo(rows) => rows,
+            PageContent::Grid(_) => panic!("expected AppInfo page"),
+        }
+    }
+
+    fn tap(l: &mut Launcher, x: i32, y: i32, t: u64) -> Vec<Action> {
+        l.handle(Event::TouchDown { x, y }, Duration::from_secs(t));
+        l.handle(Event::TouchUp { x, y }, Duration::from_secs(t))
+    }
+
     fn ready_launcher(
         apps: Vec<AppManifest>,
-        switches: BTreeMap<AppId, bool>,
+        settings: LauncherSettings,
         memory: Memory,
         firmware_ok: bool,
     ) -> Launcher {
         let ids: Vec<AppId> = apps.iter().map(|a| a.id.clone()).collect();
-        let mut l = Launcher::new(apps, switches, memory, firmware_ok);
+        let mut l = Launcher::new(apps, settings, memory, firmware_ok);
         l.handle(Event::BusReady(true), Duration::from_secs(1));
         l.handle(Event::ReloadDone(true), Duration::from_secs(1));
         for app_id in ids {
@@ -1035,7 +946,7 @@ mod tests {
             queue: vec![QueueItem { id: id("van-diesel"), reason: QueueReason::Ignition }],
             ..Memory::default()
         };
-        let mut l = Launcher::new(apps, BTreeMap::new(), mem, true);
+        let mut l = Launcher::new(apps, LauncherSettings::default(), mem, true);
         l.handle(Event::BusReady(true), Duration::from_secs(20));
         l.handle(Event::ReloadDone(true), Duration::from_secs(20));
 
@@ -1065,13 +976,16 @@ mod tests {
             app("a-first", AppKind::Task, true, false),
             app("b-second", AppKind::Task, true, false),
         ];
-        let switches = BTreeMap::from([(id("a-first"), true), (id("b-second"), true)]);
+        let switches = legacy_settings(&["a-first", "b-second"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
 
         let a1 = l.handle(Event::NodeState(7), Duration::from_secs(10));
         assert!(a1.contains(&Action::Start(id("a-first"))));
         // Core optimistically marks a-first as Starting… and keeps it in queue until accepted.
-        assert_eq!(l.page().rows[0].status, "Starting…");
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("Starting…".to_owned(), StatusTone::Pending))
+        );
         assert_eq!(l.memory().queue.len(), 2);
 
         // Tick before StartAccepted must not start b-second.
@@ -1096,7 +1010,10 @@ mod tests {
 
         // Bus drops: snapshot stays "Starting…", nothing starts while bus is down.
         l.handle(Event::BusReady(false), Duration::from_secs(13));
-        assert_eq!(l.page().rows[0].status, "Starting…");
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("Starting…".to_owned(), StatusTone::Pending))
+        );
         let a_down = l.handle(
             Event::Unit(id("a-first"), snap(ActiveState::Inactive)),
             Duration::from_secs(13),
@@ -1110,39 +1027,28 @@ mod tests {
 
     #[test]
     fn stale_inactive_poll_in_same_round_as_start_does_not_start_second_dashboard() {
-        // a-task finishes and starts light-foot; a stale Unit(light-foot, Inactive) arrives before
-        // StartAccepted(light-foot), followed by StartAccepted and Tick. van-diesel must NOT start
-        // beside light-foot.
         let apps = vec![
             app("a-task", AppKind::Task, true, false),
             app("light-foot", AppKind::Top, true, false),
             app("van-diesel", AppKind::Top, true, false),
         ];
-        let switches = BTreeMap::from([
-            (id("a-task"), true),
-            (id("light-foot"), true),
-            (id("van-diesel"), true),
-        ]);
+        let switches = legacy_settings(&["a-task", "light-foot", "van-diesel"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
 
         let a0 = l.handle(Event::NodeState(7), Duration::from_secs(10));
         assert!(a0.contains(&Action::Start(id("a-task"))));
         l.handle(Event::StartAccepted(id("a-task")), Duration::from_secs(10));
 
-        // 1. Unit(a-task, Active) finishes a-task and starts light-foot.
         let a1 =
             l.handle(Event::Unit(id("a-task"), snap(ActiveState::Active)), Duration::from_secs(11));
         assert!(a1.contains(&Action::Start(id("light-foot"))));
 
-        // 2. Stale Unit(light-foot, Inactive) arrives before StartAccepted(light-foot).
         let a2 = l.handle(
             Event::Unit(id("light-foot"), snap(ActiveState::Inactive)),
             Duration::from_secs(11),
         );
         assert!(!a2.contains(&Action::Start(id("van-diesel"))));
 
-        // 3. StartAccepted(light-foot), then Tick: light-foot is still Activating, so van-diesel
-        // must NOT start beside it.
         let a3 = l.handle(Event::StartAccepted(id("light-foot")), Duration::from_secs(11));
         assert!(!a3.contains(&Action::Start(id("van-diesel"))));
         let a4 = l.handle(Event::Tick, Duration::from_secs(11));
@@ -1151,35 +1057,31 @@ mod tests {
 
     #[test]
     fn tapping_dashboard_b_while_autostart_a_is_starting_stops_a_and_retries_lost_stop() {
-        // Autostart dashboard A is just starting, driver taps B.
+        // Autostart dashboard A is just starting, driver taps tile 1 (col 1, row 0 = van-diesel).
         let apps = vec![
             app("light-foot", AppKind::Top, true, false),
             app("van-diesel", AppKind::Top, false, false),
         ];
-        let switches = BTreeMap::from([(id("light-foot"), true)]);
+        let switches = legacy_settings(&["light-foot"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
         l.handle(Event::Visible(true), Duration::from_secs(10));
 
         let a1 = l.handle(Event::NodeState(7), Duration::from_secs(10));
         assert!(a1.contains(&Action::Start(id("light-foot"))));
 
-        // Driver taps row 1 (van-diesel) while light-foot is still Activating.
-        l.handle(Event::TouchDown { x: 200, y: 145 }, Duration::from_secs(11));
-        let a_tap = l.handle(Event::TouchUp { x: 200, y: 145 }, Duration::from_secs(11));
+        // Tile 1 sits at x = 16 + 190 = 206..396, y = 45..151.
+        let a_tap = tap(&mut l, 300, 90, 11);
         assert!(a_tap.contains(&Action::Stop(id("light-foot"))));
         assert!(!a_tap.contains(&Action::Start(id("van-diesel"))));
 
-        // Tick 1 s later: StopUnit is NOT spammed while waiting.
         assert!(
             !l.handle(Event::Tick, Duration::from_secs(12))
                 .contains(&Action::Stop(id("light-foot")))
         );
 
-        // If StopUnit was lost and light-foot is still Deactivating after 4 s, Stop is retried.
         let a_retry = l.handle(Event::Tick, Duration::from_secs(15));
         assert!(a_retry.contains(&Action::Stop(id("light-foot"))));
 
-        // Once light-foot becomes Inactive, van-diesel starts.
         let a_go = l.handle(
             Event::Unit(id("light-foot"), snap(ActiveState::Inactive)),
             Duration::from_secs(16),
@@ -1189,54 +1091,42 @@ mod tests {
 
     #[test]
     fn ignition_off_and_on_within_one_poll_and_second_tap_on_starting_app() {
-        // Ignition off during a start chain, then back on before any poll arrives (using the
-        // core's own optimistic Activating/Deactivating states).
         let apps = vec![app("stt", AppKind::Task, false, true)];
-        let switches = BTreeMap::from([(id("stt"), true)]);
+        let switches = legacy_settings(&["stt"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
         l.handle(Event::NodeState(7), Duration::from_secs(10));
 
         let a_start = l.handle(Event::Ignition(Some(true)), Duration::from_secs(11));
         assert!(a_start.contains(&Action::Start(id("stt"))));
 
-        // Ignition turns OFF before any poll arrives -> core knows stt is Activating, emits Stop
-        // and marks it Deactivating.
         let a_off = l.handle(Event::Ignition(Some(false)), Duration::from_secs(11));
         assert!(a_off.contains(&Action::Stop(id("stt"))));
 
-        // Ignition turns back ON before any poll arrives -> core knows stt is Deactivating, calls
-        // Start anyway!
         let a_on = l.handle(Event::Ignition(Some(true)), Duration::from_secs(12));
         assert!(a_on.contains(&Action::Start(id("stt"))));
 
-        // A second tap on a starting app stops it immediately without waiting for a poll.
+        // Tile 0 sits at x = 16..206, y = 45..151.
         l.handle(Event::Visible(true), Duration::from_secs(12));
-        l.handle(Event::TouchDown { x: 200, y: 70 }, Duration::from_secs(13));
-        let a_stop = l.handle(Event::TouchUp { x: 200, y: 70 }, Duration::from_secs(13));
+        let a_stop = tap(&mut l, 100, 90, 13);
         assert!(a_stop.contains(&Action::Stop(id("stt"))));
     }
 
     #[test]
     fn start_is_not_lost_when_bus_drops_during_start_chain() {
-        // Transient StartFailed (refused=false) keeps the item in the queue.
         let apps = vec![app("stt", AppKind::Task, true, false)];
-        let switches = BTreeMap::from([(id("stt"), true)]);
+        let switches = legacy_settings(&["stt"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
 
         let a1 = l.handle(Event::NodeState(7), Duration::from_secs(10));
         assert!(a1.contains(&Action::Start(id("stt"))));
 
-        // Bus drops mid-start chain -> BusReady(false) then transient StartFailed.
-        // State becomes unknown (None) until the next poll confirms whether systemd started it.
         l.handle(Event::BusReady(false), Duration::from_secs(11));
         l.handle(Event::StartFailed { id: id("stt"), refused: false }, Duration::from_secs(11));
         assert_eq!(l.memory().queue.len(), 1);
 
-        // Bus reconnects: nothing starts until poll reports stt's real state.
         let a_wait = l.handle(Event::BusReady(true), Duration::from_secs(12));
         assert!(!a_wait.contains(&Action::Start(id("stt"))));
 
-        // Poll reports Inactive -> stt starts again automatically!
         let a_retry =
             l.handle(Event::Unit(id("stt"), snap(ActiveState::Inactive)), Duration::from_secs(12));
         assert!(a_retry.contains(&Action::Start(id("stt"))));
@@ -1245,21 +1135,19 @@ mod tests {
     #[test]
     fn lost_stop_during_bus_outage_or_oom_is_retried_until_stopped() {
         let apps = vec![app("stt", AppKind::Task, false, true)];
-        let switches = BTreeMap::from([(id("stt"), true)]);
+        let switches = legacy_settings(&["stt"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
         l.handle(Event::NodeState(7), Duration::from_secs(10));
         l.handle(Event::Ignition(Some(true)), Duration::from_secs(11));
         l.handle(Event::StartAccepted(id("stt")), Duration::from_secs(11));
         l.handle(Event::Unit(id("stt"), snap(ActiveState::Active)), Duration::from_secs(12));
 
-        // Bus goes away while ignition turns OFF -> stop is remembered and sent when bus returns.
         l.handle(Event::BusReady(false), Duration::from_secs(13));
         let a_off = l.handle(Event::Ignition(Some(false)), Duration::from_secs(13));
         assert!(!a_off.contains(&Action::Stop(id("stt"))));
         let a_re = l.handle(Event::BusReady(true), Duration::from_secs(14));
         assert!(a_re.contains(&Action::Stop(id("stt"))));
 
-        // If still Active 4 s later, Stop is retried.
         l.handle(Event::Unit(id("stt"), snap(ActiveState::Active)), Duration::from_secs(16));
         let a_retry = l.handle(Event::Tick, Duration::from_secs(18));
         assert!(a_retry.contains(&Action::Stop(id("stt"))));
@@ -1268,7 +1156,7 @@ mod tests {
     #[test]
     fn first_ignition_of_the_day_from_unknown_to_on_starts_ignition_apps_once() {
         let apps = vec![app("stt", AppKind::Task, false, true)];
-        let switches = BTreeMap::from([(id("stt"), true)]);
+        let switches = legacy_settings(&["stt"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
 
         assert!(l.handle(Event::Ignition(Some(true)), Duration::from_secs(5)).is_empty());
@@ -1279,7 +1167,7 @@ mod tests {
 
         let mut restarted = ready_launcher(
             vec![app("stt", AppKind::Task, false, true)],
-            BTreeMap::from([(id("stt"), true)]),
+            legacy_settings(&["stt"]),
             l.memory().clone(),
             true,
         );
@@ -1296,12 +1184,41 @@ mod tests {
     }
 
     #[test]
+    fn split_autostart_switches_control_boot_and_ignition_independently() {
+        let apps = vec![
+            app("both-boot-only", AppKind::Task, true, true),
+            app("both-ign-only", AppKind::Task, true, true),
+        ];
+        let switches = LauncherSettings {
+            on_boot: BTreeMap::from([(id("both-boot-only"), true)]),
+            on_ignition: BTreeMap::from([(id("both-ign-only"), true)]),
+            ..LauncherSettings::default()
+        };
+        let mut l = ready_launcher(apps, switches, Memory::default(), true);
+
+        // On boot: only `both-boot-only` starts.
+        let a_boot = l.handle(Event::NodeState(7), Duration::from_secs(10));
+        assert!(a_boot.contains(&Action::Start(id("both-boot-only"))));
+        assert!(!a_boot.contains(&Action::Start(id("both-ign-only"))));
+        l.handle(Event::StartAccepted(id("both-boot-only")), Duration::from_secs(10));
+        l.handle(
+            Event::Unit(id("both-boot-only"), snap(ActiveState::Inactive)),
+            Duration::from_secs(11),
+        );
+
+        // On ignition: only `both-ign-only` starts.
+        let a_ign = l.handle(Event::Ignition(Some(true)), Duration::from_secs(12));
+        assert!(a_ign.contains(&Action::Start(id("both-ign-only"))));
+        assert!(!a_ign.contains(&Action::Start(id("both-boot-only"))));
+    }
+
+    #[test]
     fn two_dashboards_with_autostart_do_not_replace_running_dashboard() {
         let apps = vec![
             app("light-foot", AppKind::Top, false, true),
             app("van-diesel", AppKind::Top, false, true),
         ];
-        let switches = BTreeMap::from([(id("light-foot"), true), (id("van-diesel"), true)]);
+        let switches = legacy_settings(&["light-foot", "van-diesel"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
         l.handle(Event::NodeState(7), Duration::from_secs(10));
 
@@ -1324,7 +1241,26 @@ mod tests {
             app("stt", AppKind::Task, false, false),
             app("van-diesel", AppKind::Top, false, false),
         ];
-        let mut l = ready_launcher(apps, BTreeMap::new(), Memory::default(), true);
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+
+        // Inactive task that finished cleanly ("Stop and Start is off") shows no badge and no text.
+        l.handle(
+            Event::Results(BTreeMap::from([(id("stt"), "Stop and Start is off".to_owned())])),
+            Duration::from_secs(9),
+        );
+        assert_eq!(grid_tiles(&l.page())[0].badge, TileBadge::None);
+        assert_eq!(grid_tiles(&l.page())[0].status, None);
+
+        // Inactive app stopped with a "Stopped:" reason shows a warning badge and text.
+        l.handle(
+            Event::Results(BTreeMap::from([(id("van-diesel"), OOM_RESULT_TEXT.to_owned())])),
+            Duration::from_secs(9),
+        );
+        assert_eq!(grid_tiles(&l.page())[1].badge, TileBadge::Alert(StatusTone::Warning));
+        assert_eq!(
+            grid_tiles(&l.page())[1].status,
+            Some((OOM_RESULT_TEXT.to_owned(), StatusTone::Warning))
+        );
 
         l.handle(Event::Unit(id("stt"), snap(ActiveState::Failed)), Duration::from_secs(10));
         l.handle(
@@ -1334,8 +1270,10 @@ mod tests {
             )])),
             Duration::from_secs(10),
         );
-        assert_eq!(l.page().rows[0].status, "The car didn't switch it off");
-        assert_eq!(l.page().rows[0].status_tone, StatusTone::Warning);
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("The car didn't switch it off".to_owned(), StatusTone::Warning))
+        );
 
         let over_mem = UnitSnapshot {
             active_state: ActiveState::Active,
@@ -1356,7 +1294,7 @@ mod tests {
     #[test]
     fn node_state_polled_every_second_and_three_minute_fallback_from_boot() {
         let apps = vec![app("boot-app", AppKind::Task, true, false)];
-        let switches = BTreeMap::from([(id("boot-app"), true)]);
+        let switches = legacy_settings(&["boot-app"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
 
         assert!(l.handle(Event::Tick, Duration::from_secs(10)).contains(&Action::QueryNodeState));
@@ -1375,14 +1313,15 @@ mod tests {
     #[test]
     fn sigterm_leaves_apps_running_while_unit_shutdown_stops_them() {
         let apps = vec![app("van-diesel", AppKind::Top, false, false)];
-        let mut l1 = ready_launcher(apps.clone(), BTreeMap::new(), Memory::default(), true);
+        let mut l1 =
+            ready_launcher(apps.clone(), LauncherSettings::default(), Memory::default(), true);
         l1.handle(
             Event::Unit(id("van-diesel"), snap(ActiveState::Active)),
             Duration::from_secs(10),
         );
         assert_eq!(l1.handle(Event::Sigterm, Duration::from_secs(11)), vec![Action::Exit]);
 
-        let mut l2 = ready_launcher(apps, BTreeMap::new(), Memory::default(), true);
+        let mut l2 = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
         l2.handle(
             Event::Unit(id("van-diesel"), snap(ActiveState::Active)),
             Duration::from_secs(10),
@@ -1396,7 +1335,7 @@ mod tests {
     #[test]
     fn fourth_start_in_ten_minutes_enters_sticky_safe_mode_and_preserves_switches() {
         let apps = vec![app("stt", AppKind::Task, true, true)];
-        let switches = BTreeMap::from([(id("stt"), true)]);
+        let switches = legacy_settings(&["stt"]);
         let mut mem = Memory::default();
 
         for secs in [10u64, 20, 30, 40] {
@@ -1407,22 +1346,30 @@ mod tests {
         assert!(mem.safe_mode);
 
         let mut l = ready_launcher(apps, switches, mem, true);
+        l.handle(Event::Visible(true), Duration::from_secs(50));
         assert!(
             !l.handle(Event::NodeState(7), Duration::from_secs(50))
                 .contains(&Action::Start(id("stt")))
         );
 
-        let page = l.page();
-        assert_eq!(page.header_text, "Safe mode: autostart is off");
-        assert_eq!(page.header_tone, HeaderTone::Warning);
-        assert_eq!(page.rows[0].switch, Some(SwitchView::Disabled));
-        assert_eq!(l.switches().get(&id("stt")), Some(&true));
+        let grid = l.page();
+        assert_eq!(grid.header_text, "Safe mode: autostart is off");
+        assert_eq!(grid.header_tone, HeaderTone::Warning);
+
+        // Open "App info" -> both switches are muted/disabled, stored preference preserved.
+        tap(&mut l, 700, 400, 51);
+        let info = l.page();
+        assert_eq!(info.screen(), Screen::AppInfo);
+        assert_eq!(info_rows(&info)[0].on_boot, Some(SwitchView::Disabled { enabled: true }));
+        assert_eq!(info_rows(&info)[0].on_ignition, Some(SwitchView::Disabled { enabled: true }));
+        assert!(l.settings().get(&id("stt"), AutostartTrigger::Boot));
+        assert!(l.settings().get(&id("stt"), AutostartTrigger::Ignition));
     }
 
     #[test]
     fn header_priority_wrong_firmware_over_safe_mode_over_storage_and_blocks_starts() {
         let apps = vec![app("stt", AppKind::Task, true, false)];
-        let switches = BTreeMap::from([(id("stt"), true)]);
+        let switches = legacy_settings(&["stt"]);
         let mem = Memory { safe_mode: true, ..Memory::default() };
         let mut l = ready_launcher(apps, switches, mem, false);
         l.handle(Event::StoreFailed(true), Duration::from_secs(10));
@@ -1431,26 +1378,29 @@ mod tests {
         assert_eq!(l.page().header_text, "Unsupported firmware version");
         assert_eq!(l.page().header_tone, HeaderTone::Error);
 
-        l.handle(Event::TouchDown { x: 200, y: 60 }, Duration::from_secs(11));
-        let a = l.handle(Event::TouchUp { x: 200, y: 60 }, Duration::from_secs(11));
+        let a = tap(&mut l, 100, 90, 11);
         assert!(!a.iter().any(|act| matches!(act, Action::Start(_))));
     }
 
     #[test]
-    fn hiding_page_cancels_active_gesture_without_rescanning() {
+    fn hiding_page_cancels_active_gesture_and_returns_to_grid() {
         let apps = vec![app("stt", AppKind::Task, false, false)];
-        let mut l = ready_launcher(apps, BTreeMap::new(), Memory::default(), true);
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
         assert!(l.handle(Event::Visible(true), Duration::from_secs(10)).is_empty());
 
-        l.handle(Event::TouchDown { x: 200, y: 60 }, Duration::from_secs(11));
+        tap(&mut l, 700, 400, 11);
+        assert_eq!(l.page().screen(), Screen::AppInfo);
+
+        l.handle(Event::TouchDown { x: 200, y: 80 }, Duration::from_secs(11));
         l.handle(Event::Visible(false), Duration::from_secs(12));
-        assert!(l.handle(Event::TouchUp { x: 200, y: 60 }, Duration::from_secs(13)).is_empty());
+        assert_eq!(l.page().screen(), Screen::Grid);
+        assert!(l.handle(Event::TouchUp { x: 200, y: 80 }, Duration::from_secs(13)).is_empty());
     }
 
     #[test]
     fn start_limit_failure_shows_message_and_manual_tap_starts_again() {
         let apps = vec![app("van-diesel", AppKind::Top, false, false)];
-        let mut l = ready_launcher(apps, BTreeMap::new(), Memory::default(), true);
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
         l.handle(Event::Visible(true), Duration::from_secs(10));
         l.handle(
             Event::Unit(
@@ -1463,27 +1413,139 @@ mod tests {
             ),
             Duration::from_secs(10),
         );
-        assert_eq!(l.page().rows[0].status, "Stopped: crashed too often");
-        assert_eq!(l.page().rows[0].status_tone, StatusTone::Error);
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("Stopped: crashed too often".to_owned(), StatusTone::Warning))
+        );
 
-        l.handle(Event::TouchDown { x: 200, y: 60 }, Duration::from_secs(11));
-        let a = l.handle(Event::TouchUp { x: 200, y: 60 }, Duration::from_secs(11));
+        let a = tap(&mut l, 100, 90, 11);
         assert!(a.contains(&Action::Start(id("van-diesel"))));
     }
 
     #[test]
-    fn scroll_drag_cancels_tap_and_snaps_to_row_boundary() {
+    fn grid_and_app_info_scroll_drag_cancels_tap_and_snaps_to_row_boundary() {
+        // 9 apps -> 3 grid rows (2 visible, 1 row of scroll = 160 px) and 9 info rows (3 visible).
         let apps: Vec<AppManifest> =
-            (0..6).map(|i| app(&format!("app-{i}"), AppKind::Task, false, false)).collect();
-        let mut l = ready_launcher(apps, BTreeMap::new(), Memory::default(), true);
+            (0..9).map(|i| app(&format!("app-{i}"), AppKind::Task, false, false)).collect();
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
         l.handle(Event::Visible(true), Duration::from_secs(10));
 
-        l.handle(Event::TouchDown { x: 200, y: 200 }, Duration::from_secs(11));
-        l.handle(Event::TouchMove { x: 200, y: 145 }, Duration::from_secs(11));
-        assert!(l.handle(Event::TouchUp { x: 200, y: 145 }, Duration::from_secs(11)).is_empty());
-        assert_eq!(l.page().scroll_px, 80);
+        l.handle(Event::TouchDown { x: 200, y: 260 }, Duration::from_secs(11));
+        l.handle(Event::TouchMove { x: 200, y: 140 }, Duration::from_secs(11));
+        assert!(l.handle(Event::TouchUp { x: 200, y: 140 }, Duration::from_secs(11)).is_empty());
+        assert_eq!(l.page().scroll_px, GRID_LAYOUT.row_height);
         let sb = l.page().scrollbar.unwrap();
-        assert_eq!((sb.first_visible, sb.last_visible, sb.total), (2, 5, 6));
+        assert_eq!((sb.first_visible, sb.last_visible, sb.total), (4, 9, 9));
+
+        // Open "App info": scroll resets to 0, then dragging snaps to 102 px row boundaries.
+        tap(&mut l, 700, 400, 12);
+        assert_eq!(l.page().screen(), Screen::AppInfo);
+        assert_eq!(l.page().scroll_px, 0);
+        l.handle(Event::TouchDown { x: 200, y: 200 }, Duration::from_secs(13));
+        l.handle(Event::TouchMove { x: 200, y: 120 }, Duration::from_secs(13));
+        assert!(l.handle(Event::TouchUp { x: 200, y: 120 }, Duration::from_secs(13)).is_empty());
+        assert_eq!(l.page().scroll_px, APP_INFO_LAYOUT.row_height);
+        let sb2 = l.page().scrollbar.unwrap();
+        assert_eq!((sb2.first_visible, sb2.last_visible, sb2.total), (2, 4, 9));
+    }
+
+    #[test]
+    fn app_info_navigation_switches_and_back_arrow_corner() {
+        let apps = vec![
+            app("both", AppKind::Task, true, true),
+            app("boot-only", AppKind::Task, true, false),
+            app("ign-only", AppKind::Task, false, true),
+            app("neither", AppKind::Top, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+        assert_eq!(l.page().screen(), Screen::Grid);
+
+        // Reserved bottom-left back-arrow corner ignores touch input.
+        assert!(tap(&mut l, 40, 400, 10).is_empty());
+        assert_eq!(l.page().screen(), Screen::Grid);
+
+        // Tap bottom-right "App info" -> enters AppInfo.
+        assert!(tap(&mut l, 700, 400, 11).is_empty());
+        let page = l.page();
+        assert_eq!(page.screen(), Screen::AppInfo);
+        let rows = info_rows(&page);
+        assert_eq!(rows[0].on_boot, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[0].on_ignition, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[1].on_boot, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[1].on_ignition, None);
+        assert_eq!(rows[2].on_boot, None);
+        assert_eq!(rows[2].on_ignition, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[3].on_boot, None);
+        assert_eq!(rows[3].on_ignition, None);
+
+        let half = APP_INFO_LAYOUT.switch_half_width;
+        // Toggle "On boot" ON for row 0 (both): y = 60 + 50 = 110.
+        assert_eq!(
+            tap(&mut l, APP_INFO_LAYOUT.boot_switch_x + half + 20, 110, 12),
+            vec![Action::SaveSwitches]
+        );
+        assert!(l.settings().get(&id("both"), AutostartTrigger::Boot));
+        assert!(!l.settings().get(&id("both"), AutostartTrigger::Ignition));
+
+        // Toggle "On ignition" ON for row 0 (both): y = 110.
+        assert_eq!(
+            tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 110, 13),
+            vec![Action::SaveSwitches]
+        );
+        assert!(l.settings().get(&id("both"), AutostartTrigger::Boot));
+        assert!(l.settings().get(&id("both"), AutostartTrigger::Ignition));
+
+        // Tapping empty ignition slot on row 1 (boot-only, y = 162 + 50 = 212) does nothing.
+        assert!(tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 212, 14).is_empty());
+
+        // Second tap on bottom-right corner ("Apps") returns to Grid.
+        assert!(tap(&mut l, 700, 400, 15).is_empty());
+        assert_eq!(l.page().screen(), Screen::Grid);
+
+        // A tap counts where the finger went down (y = 363 in grid body), not where it lifts
+        // (y = 367 in the "App info" footer corner).
+        l.handle(Event::TouchDown { x: 700, y: 363 }, Duration::from_secs(18));
+        l.handle(Event::TouchUp { x: 700, y: 367 }, Duration::from_secs(18));
+        assert_eq!(l.page().screen(), Screen::Grid);
+    }
+
+    #[test]
+    fn downgrade_and_upgrade_preserve_user_on_boot_choice_and_offscreen_row_is_not_hit() {
+        let apps_v2 = vec![
+            app("my-app", AppKind::Task, true, true),
+            app("other", AppKind::Task, true, false),
+        ];
+        let mut settings = LauncherSettings::default();
+        settings.set(id("my-app"), AutostartTrigger::Boot, true);
+
+        // Downgrade my-app to v1 where on_boot is not supported, toggle another app, and save.
+        let apps_v1 = vec![
+            app("my-app", AppKind::Task, false, true),
+            app("other", AppKind::Task, true, false),
+        ];
+        let mut l_v1 = ready_launcher(apps_v1, settings, Memory::default(), true);
+        l_v1.handle(Event::Visible(true), Duration::from_secs(10));
+        tap(&mut l_v1, 700, 400, 11);
+        let half = APP_INFO_LAYOUT.switch_half_width;
+        assert_eq!(
+            tap(&mut l_v1, APP_INFO_LAYOUT.boot_switch_x + half + 20, 212, 12),
+            vec![Action::SaveSwitches]
+        );
+        let saved = l_v1.settings().clone();
+
+        // Upgrade back to v2: my-app's saved "On boot" choice is still ON.
+        let l_v2 = ready_launcher(apps_v2, saved, Memory::default(), true);
+        assert!(l_v2.settings().get(&id("my-app"), AutostartTrigger::Boot));
+
+        // On a 3×2 grid with 7 apps at scroll_px = 0, row 2 (app-06) starts at y = 365 and must
+        // not be hit at y = 364 (hits app-03) or y = 365 (footer).
+        let seven: Vec<AppManifest> =
+            (0..7).map(|i| app(&format!("app-{i:02}"), AppKind::Task, false, false)).collect();
+        let l7 = ready_launcher(seven, LauncherSettings::default(), Memory::default(), true);
+        let page = l7.page();
+        assert_eq!(page.hit_test(100, 364), Some(HitTarget::App(id("app-03"))));
+        assert_eq!(page.hit_test(100, 365), None);
     }
 
     #[test]
@@ -1493,8 +1555,7 @@ mod tests {
             app("b-next", AppKind::Task, true, false),
             app("c-third", AppKind::Task, true, false),
         ];
-        let switches =
-            BTreeMap::from([(id("a-slow"), true), (id("b-next"), true), (id("c-third"), true)]);
+        let switches = legacy_settings(&["a-slow", "b-next", "c-third"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
 
         let a1 = l.handle(Event::NodeState(7), Duration::from_secs(10));
@@ -1516,48 +1577,27 @@ mod tests {
     fn safe_mode_prunes_starts_older_than_ten_minutes() {
         let mut mem = Memory::default();
         for secs in [10u64, 20, 30] {
-            let mut l = Launcher::new(Vec::new(), BTreeMap::new(), mem, true);
+            let mut l = Launcher::new(Vec::new(), LauncherSettings::default(), mem, true);
             l.record_start(Duration::from_secs(secs));
             mem = l.memory().clone();
         }
         assert!(!mem.safe_mode);
-        let mut l = Launcher::new(Vec::new(), BTreeMap::new(), mem, true);
+        let mut l = Launcher::new(Vec::new(), LauncherSettings::default(), mem, true);
         l.record_start(Duration::from_secs(700));
         assert!(!l.memory().safe_mode);
         assert_eq!(l.memory().starts, vec![700]);
     }
 
     #[test]
-    fn autostart_switch_taps_toggle_preference_and_safe_mode_ignores_them() {
-        let apps = vec![app("stt", AppKind::Task, false, true)];
-        let mut l = ready_launcher(apps, BTreeMap::new(), Memory::default(), true);
-        l.handle(Event::Visible(true), Duration::from_secs(10));
-
-        l.handle(Event::TouchDown { x: 700, y: 70 }, Duration::from_secs(11));
-        assert_eq!(
-            l.handle(Event::TouchUp { x: 700, y: 70 }, Duration::from_secs(11)),
-            vec![Action::SaveSwitches]
-        );
-        assert_eq!(l.switches().get(&id("stt")), Some(&true));
-
-        l.handle(Event::TouchDown { x: 620, y: 70 }, Duration::from_secs(12));
-        assert_eq!(
-            l.handle(Event::TouchUp { x: 620, y: 70 }, Duration::from_secs(12)),
-            vec![Action::SaveSwitches]
-        );
-        assert_eq!(l.switches().get(&id("stt")), Some(&false));
-    }
-
-    #[test]
-    fn empty_page_and_four_row_page_hide_scrollbar() {
-        let empty = Launcher::new(Vec::new(), BTreeMap::new(), Memory::default(), true);
-        assert!(empty.page().rows.is_empty());
+    fn empty_page_and_six_app_grid_hide_scrollbar() {
+        let empty = Launcher::new(Vec::new(), LauncherSettings::default(), Memory::default(), true);
+        assert!(grid_tiles(&empty.page()).is_empty());
         assert!(empty.page().scrollbar.is_none());
 
-        let four: Vec<AppManifest> =
-            (0..4).map(|i| app(&format!("app-{i}"), AppKind::Task, false, false)).collect();
-        let l4 = Launcher::new(four, BTreeMap::new(), Memory::default(), true);
-        assert!(l4.page().scrollbar.is_none());
+        let six: Vec<AppManifest> =
+            (0..6).map(|i| app(&format!("app-{i}"), AppKind::Task, false, false)).collect();
+        let l6 = Launcher::new(six, LauncherSettings::default(), Memory::default(), true);
+        assert!(l6.page().scrollbar.is_none());
     }
 
     #[test]
@@ -1594,22 +1634,19 @@ mod tests {
     #[test]
     fn startup_reload_waits_for_boot_retries_with_backoff_and_survives_bus_loss_or_crash() {
         let apps = vec![app("boot-app", AppKind::Task, true, false)];
-        let switches = BTreeMap::from([(id("boot-app"), true)]);
+        let switches = legacy_settings(&["boot-app"]);
         let mut l = Launcher::new(apps.clone(), switches.clone(), Memory::default(), true);
         l.handle(Event::BusReady(true), Duration::from_secs(1));
         l.handle(Event::Unit(id("boot-app"), snap(ActiveState::Inactive)), Duration::from_secs(1));
 
-        // Before unit has booted (NodeState < 5): no Reload and no Start yet.
         assert!(
             !l.handle(Event::NodeState(3), Duration::from_secs(5)).contains(&Action::ReloadSystemd)
         );
 
-        // Unit reaches NodeState 5: ReloadSystemd is emitted, Start waits for ReloadDone(true).
         let a_boot = l.handle(Event::NodeState(5), Duration::from_secs(10));
         assert!(a_boot.contains(&Action::ReloadSystemd));
         assert!(!a_boot.contains(&Action::Start(id("boot-app"))));
 
-        // Reload fails -> waits 1 s before retry 1, then 2 s before retry 2.
         l.handle(Event::ReloadDone(false), Duration::from_secs(10));
         assert!(!l.handle(Event::Tick, Duration::from_secs(10)).contains(&Action::ReloadSystemd));
         assert!(l.handle(Event::Tick, Duration::from_secs(11)).contains(&Action::ReloadSystemd));
@@ -1618,14 +1655,11 @@ mod tests {
         assert!(!l.handle(Event::Tick, Duration::from_secs(12)).contains(&Action::ReloadSystemd));
         assert!(l.handle(Event::Tick, Duration::from_secs(13)).contains(&Action::ReloadSystemd));
 
-        // Bus drops while Reload is in flight -> retries immediately when bus returns.
         l.handle(Event::BusReady(false), Duration::from_secs(14));
         let a_bus = l.handle(Event::BusReady(true), Duration::from_secs(15));
         assert!(a_bus.contains(&Action::ReloadSystemd));
         assert!(!a_bus.contains(&Action::Start(id("boot-app"))));
 
-        // Crash before ReloadDone: a restarted launcher with recovered Memory still reloads once
-        // before starting anything!
         let mut restarted = Launcher::new(apps, switches, l.memory().clone(), true);
         restarted.handle(Event::BusReady(true), Duration::from_secs(20));
         restarted.handle(
@@ -1636,7 +1670,6 @@ mod tests {
         assert!(a_re.contains(&Action::ReloadSystemd));
         assert!(!a_re.contains(&Action::Start(id("boot-app"))));
 
-        // Once Reload succeeds, queued boot-app starts immediately.
         let a_go = restarted.handle(Event::ReloadDone(true), Duration::from_secs(22));
         assert!(a_go.contains(&Action::Start(id("boot-app"))));
     }
@@ -1644,28 +1677,26 @@ mod tests {
     #[test]
     fn startup_reload_gives_up_after_max_failures_and_lets_starts_proceed() {
         let apps = vec![app("boot-app", AppKind::Task, true, false)];
-        let switches = BTreeMap::from([(id("boot-app"), true)]);
+        let switches = legacy_settings(&["boot-app"]);
         let mut l = Launcher::new(apps, switches, Memory::default(), true);
         l.handle(Event::BusReady(true), Duration::from_secs(1));
         l.handle(Event::Unit(id("boot-app"), snap(ActiveState::Inactive)), Duration::from_secs(1));
 
-        // Attempt 1 at t=10 -> fail (wait 1 s).
         assert!(
             l.handle(Event::NodeState(5), Duration::from_secs(10)).contains(&Action::ReloadSystemd)
         );
-        // While queued and waiting for reload, row shows "Starting…".
-        assert_eq!(l.page().rows[0].status, "Starting…");
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("Starting…".to_owned(), StatusTone::Pending))
+        );
         assert!(l.handle(Event::ReloadDone(false), Duration::from_secs(10)).is_empty());
 
-        // Attempt 2 at t=11 -> fail (wait 2 s).
         assert!(l.handle(Event::Tick, Duration::from_secs(11)).contains(&Action::ReloadSystemd));
         assert!(l.handle(Event::ReloadDone(false), Duration::from_secs(11)).is_empty());
 
-        // Attempt 3 at t=13 -> fail (wait 4 s).
         assert!(l.handle(Event::Tick, Duration::from_secs(13)).contains(&Action::ReloadSystemd));
         assert!(l.handle(Event::ReloadDone(false), Duration::from_secs(13)).is_empty());
 
-        // Attempt 4 at t=17 -> fail: gives up and lets boot-app start!
         assert!(l.handle(Event::Tick, Duration::from_secs(17)).contains(&Action::ReloadSystemd));
         let gave_up = l.handle(Event::ReloadDone(false), Duration::from_secs(17));
         assert!(gave_up.contains(&Action::ReloadGaveUp));
@@ -1673,36 +1704,32 @@ mod tests {
     }
 
     #[test]
-    fn unwriteable_unit_file_shows_in_app_row_blocks_start_but_allows_stop() {
+    fn unwriteable_unit_file_shows_in_app_tile_blocks_start_but_allows_stop() {
         let apps = vec![app("van-diesel", AppKind::Top, true, false)];
-        let switches = BTreeMap::from([(id("van-diesel"), true)]);
+        let switches = legacy_settings(&["van-diesel"]);
         let mut l = ready_launcher(apps, switches, Memory::default(), true);
         l.set_unit_errors(BTreeSet::from([id("van-diesel")]));
         l.handle(Event::Visible(true), Duration::from_secs(10));
 
-        assert_eq!(l.page().rows[0].status, "Couldn't prepare app");
-        assert_eq!(l.page().rows[0].status_tone, StatusTone::Error);
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("Couldn't prepare app".to_owned(), StatusTone::Warning))
+        );
 
         let a = l.handle(Event::NodeState(7), Duration::from_secs(10));
         assert!(!a.contains(&Action::Start(id("van-diesel"))));
 
-        // Tapping a stopped broken app must not touch the queue or dirty memory.
-        l.handle(Event::TouchDown { x: 200, y: 70 }, Duration::from_secs(11));
-        assert!(l.handle(Event::TouchUp { x: 200, y: 70 }, Duration::from_secs(11)).is_empty());
+        assert!(tap(&mut l, 100, 90, 11).is_empty());
         assert!(l.memory().queue.is_empty());
 
-        // If the broken-unit app is already running, tapping it MUST still stop it!
         l.handle(Event::Unit(id("van-diesel"), snap(ActiveState::Active)), Duration::from_secs(12));
-        l.handle(Event::TouchDown { x: 200, y: 70 }, Duration::from_secs(13));
-        assert!(
-            l.handle(Event::TouchUp { x: 200, y: 70 }, Duration::from_secs(13))
-                .contains(&Action::Stop(id("van-diesel")))
-        );
+        assert!(tap(&mut l, 100, 90, 13).contains(&Action::Stop(id("van-diesel"))));
     }
 
     #[test]
     fn outgoing_firewall_opens_once_node_state_reaches_five_and_not_before() {
-        let mut l = ready_launcher(Vec::new(), BTreeMap::new(), Memory::default(), true);
+        let mut l =
+            ready_launcher(Vec::new(), LauncherSettings::default(), Memory::default(), true);
         assert!(
             !l.handle(Event::NodeState(3), Duration::from_secs(10))
                 .contains(&Action::AllowOutgoing)
@@ -1720,7 +1747,7 @@ mod tests {
 
     #[test]
     fn outgoing_firewall_opens_on_boot_fallback_and_retries_transient_failure() {
-        let mut l = Launcher::new(Vec::new(), BTreeMap::new(), Memory::default(), true);
+        let mut l = Launcher::new(Vec::new(), LauncherSettings::default(), Memory::default(), true);
         // Bus becoming ready at or past the 3-minute boot fallback triggers ReloadSystemd first,
         // then ReloadDone emits AllowOutgoing.
         assert!(
@@ -1749,7 +1776,8 @@ mod tests {
 
     #[test]
     fn outgoing_firewall_skipped_on_unsupported_firmware_but_runs_in_safe_mode() {
-        let mut bad_fw = ready_launcher(Vec::new(), BTreeMap::new(), Memory::default(), false);
+        let mut bad_fw =
+            ready_launcher(Vec::new(), LauncherSettings::default(), Memory::default(), false);
         assert!(
             !bad_fw
                 .handle(Event::NodeState(7), Duration::from_secs(10))
@@ -1757,7 +1785,7 @@ mod tests {
         );
 
         let safe_mem = Memory { safe_mode: true, ..Memory::default() };
-        let mut safe = ready_launcher(Vec::new(), BTreeMap::new(), safe_mem, true);
+        let mut safe = ready_launcher(Vec::new(), LauncherSettings::default(), safe_mem, true);
         assert!(
             safe.handle(Event::NodeState(5), Duration::from_secs(10))
                 .contains(&Action::AllowOutgoing)

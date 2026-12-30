@@ -1,4 +1,4 @@
-//! Golden-picture tests for the `800×425` launcher page (`empty`, `apps`, and `safe`).
+//! Golden-picture tests for the `800×425` launcher pages (icon grid and `"App info"`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use nac_draw::{Image, Picture, assert_picture};
 use nac_launcher::launcher::{Event, Launcher, Memory, OOM_RESULT_TEXT};
 use nac_launcher::manifest::{AppId, AppKind, AppManifest, AppVersion};
 use nac_launcher::render::draw_page;
+use nac_launcher::settings::LauncherSettings;
 use nac_launcher::units::{ActiveState, UnitSnapshot};
 
 fn golden_base(name: &str) -> PathBuf {
@@ -17,45 +18,49 @@ fn golden_base(name: &str) -> PathBuf {
 fn sample_app(
     id: &str,
     name: &str,
+    version: &str,
     kind: AppKind,
     on_boot: bool,
     on_ignition: bool,
 ) -> AppManifest {
     AppManifest {
         id: AppId::parse(id).unwrap(),
-        version: AppVersion::parse("0.1.0").unwrap(),
+        version: AppVersion::parse(version).unwrap(),
         name: name.to_owned(),
         icon: None,
         program: id.to_owned(),
         kind,
         on_boot,
         on_ignition,
-        dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{id}-0.1.0.app")),
+        dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{id}-{version}.app")),
     }
+}
+
+fn open_app_info(launcher: &mut Launcher) {
+    launcher.handle(Event::Visible(true), Duration::from_secs(10));
+    launcher.handle(Event::TouchDown { x: 700, y: 400 }, Duration::from_secs(11));
+    launcher.handle(Event::TouchUp { x: 700, y: 400 }, Duration::from_secs(11));
 }
 
 #[test]
 fn empty_page_matches_reference_picture() {
-    let launcher = Launcher::new(Vec::new(), BTreeMap::new(), Memory::default(), true);
+    let launcher = Launcher::new(Vec::new(), LauncherSettings::default(), Memory::default(), true);
     let mut picture = Picture::new();
     draw_page(&launcher.page(), &BTreeMap::new(), &mut picture);
     assert_picture(&picture, golden_base("empty"));
 }
 
 #[test]
-fn apps_page_matches_reference_picture() {
+fn apps_grid_matches_reference_picture() {
     let apps = vec![
-        sample_app("start-stop-stopper", "Start/Stop Stopper", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", AppKind::Top, false, true),
-        sample_app("light-foot", "Light Foot", AppKind::Top, false, true),
+        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.2.0", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, true),
+        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, true, true),
+        sample_app("drive-in", "Drive-In", "0.1.0", AppKind::Top, false, false),
+        sample_app("network", "Network", "0.1.0", AppKind::Task, true, false),
+        sample_app("trip-book", "Trip Book", "1.0.0", AppKind::Top, true, false),
     ];
-    let switches = BTreeMap::from([
-        (AppId::parse("start-stop-stopper").unwrap(), true),
-        (AppId::parse("van-diesel").unwrap(), false),
-        (AppId::parse("light-foot").unwrap(), true),
-    ]);
-
-    let mut launcher = Launcher::new(apps, switches, Memory::default(), true);
+    let mut launcher = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
     launcher.handle(
         Event::Unit(
             AppId::parse("start-stop-stopper").unwrap(),
@@ -64,42 +69,139 @@ fn apps_page_matches_reference_picture() {
         Duration::from_secs(10),
     );
     launcher.handle(
+        Event::Unit(
+            AppId::parse("van-diesel").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Activating, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("network").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Inactive, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    launcher.handle(
         Event::Results(BTreeMap::from([(
-            AppId::parse("light-foot").unwrap(),
+            AppId::parse("network").unwrap(),
             OOM_RESULT_TEXT.to_owned(),
         )])),
         Duration::from_secs(10),
     );
 
+    let icons = sample_icons();
     let mut picture = Picture::new();
-    draw_page(&launcher.page(), &BTreeMap::new(), &mut picture);
+    draw_page(&launcher.page(), &icons, &mut picture);
     assert_picture(&picture, golden_base("apps"));
 }
 
 #[test]
 fn safe_mode_page_matches_reference_picture() {
     let apps = vec![
-        sample_app("start-stop-stopper", "Start/Stop Stopper", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", AppKind::Top, false, true),
-        sample_app("light-foot", "Light Foot", AppKind::Top, false, true),
+        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.2.0", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, true),
+        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, true, true),
     ];
-    let switches = BTreeMap::from([
-        (AppId::parse("start-stop-stopper").unwrap(), true),
-        (AppId::parse("van-diesel").unwrap(), false),
-        (AppId::parse("light-foot").unwrap(), true),
-    ]);
+    let settings = LauncherSettings {
+        on_boot: BTreeMap::from([(AppId::parse("light-foot").unwrap(), true)]),
+        on_ignition: BTreeMap::from([
+            (AppId::parse("start-stop-stopper").unwrap(), true),
+            (AppId::parse("light-foot").unwrap(), true),
+        ]),
+        ..LauncherSettings::default()
+    };
     let safe_mem = Memory { safe_mode: true, ..Memory::default() };
-    let mut safe = Launcher::new(apps, switches, safe_mem, true);
-    safe.handle(
-        Event::Results(BTreeMap::from([(
-            AppId::parse("light-foot").unwrap(),
-            OOM_RESULT_TEXT.to_owned(),
-        )])),
+    let mut safe = Launcher::new(apps, settings, safe_mem, true);
+    open_app_info(&mut safe);
+    let mut picture = Picture::new();
+    draw_page(&safe.page(), &sample_icons(), &mut picture);
+    assert_picture(&picture, golden_base("safe"));
+}
+
+#[test]
+fn app_info_page_matches_reference_picture() {
+    let apps = vec![
+        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.2.0", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, true, true),
+        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, true, false),
+        sample_app("trip-meter", "Trip Meter", "1.0.0", AppKind::Top, false, false),
+    ];
+    let settings = LauncherSettings {
+        on_boot: BTreeMap::from([(AppId::parse("light-foot").unwrap(), true)]),
+        on_ignition: BTreeMap::from([
+            (AppId::parse("start-stop-stopper").unwrap(), true),
+            (AppId::parse("van-diesel").unwrap(), true),
+        ]),
+        ..LauncherSettings::default()
+    };
+    let mut launcher = Launcher::new(apps, settings, Memory::default(), true);
+    open_app_info(&mut launcher);
+    let mut picture = Picture::new();
+    draw_page(&launcher.page(), &sample_icons(), &mut picture);
+    assert_picture(&picture, golden_base("app-info"));
+}
+
+#[test]
+fn scrolled_grid_with_icons_matches_reference_picture() {
+    let apps: Vec<AppManifest> = (0..9)
+        .map(|i| {
+            let id = format!("app-{i:02}");
+            let name = format!("App {i:02}");
+            sample_app(&id, &name, "0.1.0", AppKind::Top, i % 2 == 0, i % 3 != 0)
+        })
+        .collect();
+
+    let mut launcher = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+    launcher.handle(Event::Visible(true), Duration::from_secs(10));
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("app-03").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Deactivating, ..UnitSnapshot::default() },
+        ),
         Duration::from_secs(10),
     );
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("app-07").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    // Scroll down one full grid row (160 px) so items 4-9 of 9 are visible.
+    launcher.handle(Event::TouchDown { x: 300, y: 280 }, Duration::from_secs(11));
+    launcher.handle(Event::TouchMove { x: 300, y: 120 }, Duration::from_secs(11));
+    launcher.handle(Event::TouchUp { x: 300, y: 120 }, Duration::from_secs(11));
+    let icons = BTreeMap::from([
+        (AppId::parse("app-03").unwrap(), synthetic_icon([0x1E, 0x3A, 0x5F], [0x4E, 0xC9, 0xB0])),
+        (AppId::parse("app-04").unwrap(), synthetic_icon([0x3B, 0x26, 0x48], [0xF0, 0xA8, 0x48])),
+        (AppId::parse("app-05").unwrap(), synthetic_icon([0x1C, 0x46, 0x34], [0x88, 0xE0, 0x6A])),
+        (AppId::parse("app-06").unwrap(), synthetic_icon([0x4A, 0x2A, 0x22], [0xE8, 0x6B, 0x5B])),
+    ]);
     let mut picture = Picture::new();
-    draw_page(&safe.page(), &BTreeMap::new(), &mut picture);
-    assert_picture(&picture, golden_base("safe"));
+    draw_page(&launcher.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("scrolled"));
+}
+
+fn sample_icons() -> BTreeMap<AppId, Image> {
+    BTreeMap::from([
+        (
+            AppId::parse("start-stop-stopper").unwrap(),
+            synthetic_icon([0x1E, 0x3A, 0x5F], [0x4E, 0xC9, 0xB0]),
+        ),
+        (
+            AppId::parse("van-diesel").unwrap(),
+            synthetic_icon([0x3B, 0x26, 0x48], [0xF0, 0xA8, 0x48]),
+        ),
+        (
+            AppId::parse("light-foot").unwrap(),
+            synthetic_icon([0x1C, 0x46, 0x34], [0x88, 0xE0, 0x6A]),
+        ),
+        (
+            AppId::parse("trip-meter").unwrap(),
+            synthetic_icon([0x4A, 0x2A, 0x22], [0xE8, 0x6B, 0x5B]),
+        ),
+    ])
 }
 
 fn synthetic_icon(bg: [u8; 3], badge: [u8; 3]) -> Image {
@@ -171,65 +273,4 @@ fn encode_uncompressed_rgba_png(w: u32, h: u32, raw_scanlines: &[u8]) -> Vec<u8>
     push_chunk(&mut png, b"IDAT", &zlib);
     push_chunk(&mut png, b"IEND", &[]);
     png
-}
-
-#[test]
-fn scrolled_page_with_icons_matches_reference_picture() {
-    let apps = vec![
-        sample_app("start-stop-stopper", "Start/Stop Stopper", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", AppKind::Top, false, true),
-        sample_app("light-foot", "Light Foot", AppKind::Top, false, true),
-        sample_app("trip-meter", "Trip Meter", AppKind::Top, true, false),
-        sample_app("battery-watch", "Battery Watch", AppKind::Task, true, false),
-        sample_app("park-timer", "Park Timer", AppKind::Task, false, true),
-    ];
-    let switches = BTreeMap::from([
-        (AppId::parse("start-stop-stopper").unwrap(), true),
-        (AppId::parse("van-diesel").unwrap(), false),
-        (AppId::parse("light-foot").unwrap(), true),
-        (AppId::parse("trip-meter").unwrap(), true),
-    ]);
-
-    let mut launcher = Launcher::new(apps, switches, Memory::default(), true);
-    launcher.handle(
-        Event::Unit(AppId::parse("start-stop-stopper").unwrap(), UnitSnapshot::default()),
-        Duration::from_secs(10),
-    );
-    launcher.handle(
-        Event::Unit(
-            AppId::parse("van-diesel").unwrap(),
-            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
-        ),
-        Duration::from_secs(10),
-    );
-    launcher.handle(
-        Event::Results(BTreeMap::from([(
-            AppId::parse("start-stop-stopper").unwrap(),
-            "Stop and Start is off".to_owned(),
-        )])),
-        Duration::from_secs(10),
-    );
-
-    let icons = BTreeMap::from([
-        (
-            AppId::parse("start-stop-stopper").unwrap(),
-            synthetic_icon([0x1E, 0x3A, 0x5F], [0x4E, 0xC9, 0xB0]),
-        ),
-        (
-            AppId::parse("van-diesel").unwrap(),
-            synthetic_icon([0x3B, 0x26, 0x48], [0xF0, 0xA8, 0x48]),
-        ),
-        (
-            AppId::parse("light-foot").unwrap(),
-            synthetic_icon([0x1C, 0x46, 0x34], [0x88, 0xE0, 0x6A]),
-        ),
-        (
-            AppId::parse("trip-meter").unwrap(),
-            synthetic_icon([0x4A, 0x2A, 0x22], [0xE8, 0x6B, 0x5B]),
-        ),
-    ]);
-
-    let mut picture = Picture::new();
-    draw_page(&launcher.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("scrolled"));
 }

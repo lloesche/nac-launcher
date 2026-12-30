@@ -99,8 +99,8 @@ All times are from the monotonic clock. The unit sets its wall clock some time a
 
 ### Health
 
-An app is `Ok` or `Degraded(text)`. Both keep it running; the text goes to systemd as `STATUS=`, and the
-launcher shows it. Lost connections are reported this way by the library, before anything the app says.
+An app is `Ok` or `Degraded(text)`. Both keep it running; the text goes to systemd as `STATUS=`.
+Lost connections are reported this way by the library, before anything the app says.
 A missing service or signal is never a reason to exit: a restart doesn't bring it back. A panic ends the
 process with an exit code instead of a signal, systemd starts it again, and the panic's text is kept in
 `/run/nac-launcher/<id>.panic`.
@@ -185,8 +185,8 @@ instrument cluster's wish (CAN `0x2D7`):
 | a pop-up | the library hides the app, so that the navigation can show its turn |
 | nothing (all other views) | the app is hidden and doesn't draw |
 
-A hidden app keeps running and is updated as always. The launcher's row says so: "Running. Choose
-Navigation on the display to see it". The navigation's map stays alive behind the app and is back when
+A hidden app keeps running and is updated as always; its tile on the launcher's grid stays marked as
+running. The navigation's map stays alive behind the app and is back when
 it ends.
 
 Only one client may draw at a time, the one with the lowest number in `/etc/windowmanager.conf`. The
@@ -205,7 +205,8 @@ loop stops answering the watchdog, and systemd starts the app again.
 `Store` keeps one plain TOML file per app in `/mnt/mmc_ovip_rw/settings/<id>.toml` (mode `0600`,
 for root only), keyed by the app's `id` (passed by the launcher in `NAC_APP_ID`), so settings
 survive every update and revert. The launcher's own settings live in `settings/launcher.toml` with
-autostart switches under `[autostart]`. If `NAC_APP_ID` is not set (e.g. a binary started by hand),
+per-app `app-id = bool` entries under `[on_boot]` and `[on_ignition]` (the older `[autostart]` table
+is kept untouched for older launchers and used as a fallback). If `NAC_APP_ID` is not set (e.g. a binary started by hand),
 `Store` logs that and keeps settings in memory only. Unknown keys are ignored and missing keys take
 their defaults so an older version can read what a newer one wrote. Writes go to a new temporary
 file (removing any leftover first), flushed, renamed over the old one, and the folder flushed.
@@ -243,8 +244,16 @@ launcher that was started again goes on exactly like one that has just been star
    those that still wait are dropped, and running tasks are stopped. The next app starts when the one
    before is ready or has ended, or after 20 seconds. One that is running isn't started again; one that
    is just stopping is.
-5. **The page.** One row per app: icon, name, what it is doing, and a switch for autostart if the app
-   can. A tap on the row starts the app, or stops it if it is starting or running.
+5. **The pages.** The main page is a scrollable icon grid (three columns, two visible rows) with
+   the app's name underneath. A running app is marked on its icon with a mint dot and a mint bar
+   under the name; a small subtitle and matching badge appear only for `"Starting…"`, `"Stopping…"`,
+   or an error. A tap on a tile starts the app, or stops it if it is starting or running. At the
+   bottom right sits `"App info"`, which opens a scrollable list (three visible rows) showing each
+   app's name, installed version, and `"On boot"` / `"On ignition"` switches (only where `app.toml`
+   allows them), leaving the right side open for future update and revert controls. In safe mode,
+   switches keep their saved rule positions in muted colours and ignore taps while the safe-mode
+   banner appears in the footer. The bottom-right corner (`"Apps"` with a grid icon) returns to the
+   grid. The bottom-left corner stays clear for the unit's back arrow.
 6. **One dashboard at a time.** A tap on another one stops the first, and the new one waits in the queue
    until the first is gone. Autostart never replaces a dashboard that is running: what the driver chose
    stays.
@@ -348,7 +357,7 @@ all. The button is grey then, and the unit is otherwise as always.
 
 | What | Then |
 |---|---|
-| an app crashes or hangs | started again, five times in ten minutes at most; then its row says so |
+| an app crashes or hangs | started again, five times in ten minutes at most; then its tile says so |
 | the launcher crashes or hangs | started again; the apps run on |
 | it starts for the fourth time in ten minutes | safe mode until the next boot: no autostart |
 | the compositor is late or gone | the portal is answered as always; the window comes when it can |

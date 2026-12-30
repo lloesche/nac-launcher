@@ -260,11 +260,6 @@ pub struct AppManifest {
 }
 
 impl AppManifest {
-    /// Returns `true` if the app supports autostart (either on boot or on ignition).
-    pub fn can_autostart(&self) -> bool {
-        self.on_boot || self.on_ignition
-    }
-
     /// Returns the full path to the app's executable inside its folder.
     pub fn program_path(&self) -> PathBuf {
         self.dir.join(&self.program)

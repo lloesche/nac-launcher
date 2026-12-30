@@ -10,5 +10,7 @@ pub mod layout;
 pub mod manifest;
 pub mod portal;
 pub mod render;
+pub mod settings;
 pub mod units;
+pub mod view;
 pub mod window;

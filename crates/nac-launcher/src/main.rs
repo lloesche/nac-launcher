@@ -57,28 +57,18 @@ mod unix_main {
     use nac_launcher::manifest::{AppId, AppManifest, load_checked_icon_png, scan_apps};
     use nac_launcher::portal::PAGE_WINDOW_PATH;
     use nac_launcher::render::draw_page;
+    use nac_launcher::settings::LauncherSettings;
     use nac_launcher::units::{
         DEFAULT_LAUNCHER_BIN, OS_RELEASE_PATH, RUNTIME_DIR, SYSTEMD_RUN_DIR, check_firmware,
         orphan_unit_ids, parse_uptime_secs, remove_unit_file, sync_unit_files, write_result,
     };
     use nac_launcher::window::TouchEvent;
     use nac_launcher::window::unix::Window;
-    use serde::{Deserialize, Serialize};
 
     const APPS_DIR: &str = "/mnt/mmc_ovip_rw/apps";
     /// Longest sleep when idle so `/run/prohibit_service_start` is noticed within 500 ms.
     const MAX_IDLE_SLEEP: Duration = Duration::from_millis(500);
     const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_millis(500);
-
-    /// Persistent settings stored in `/mnt/mmc_ovip_rw/settings/launcher.toml`.
-    ///
-    /// Switches live under `[autostart]` so future top-level keys remain readable by older
-    /// launchers.
-    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-    #[serde(default)]
-    struct LauncherSettings {
-        autostart: BTreeMap<AppId, bool>,
-    }
 
     struct Shell<'a> {
         bus: &'a mut BusClient,
@@ -129,8 +119,8 @@ mod unix_main {
                         }
                         Action::SaveMemory => save_memory(self.state_path, launcher.memory()),
                         Action::SaveSwitches => {
-                            let updated = launcher.switches().clone();
-                            self.settings_store.change(|s| s.autostart = updated);
+                            let updated = launcher.settings().clone();
+                            self.settings_store.change(|s| *s = updated);
                         }
                         Action::QueryNodeState => self.bus.query_node_state(now),
                         Action::ReloadSystemd => self.bus.reload_systemd(now),
@@ -210,8 +200,7 @@ mod unix_main {
         let mut settings_store: Store<LauncherSettings> = Store::open_path(settings_path);
         let firmware_ok = check_firmware(Path::new(OS_RELEASE_PATH));
 
-        let mut launcher =
-            Launcher::new(apps, settings_store.get().autostart.clone(), memory, firmware_ok);
+        let mut launcher = Launcher::new(apps, settings_store.get().clone(), memory, firmware_ok);
         launcher.set_unit_errors(unit_errors);
         let uptime_now = boot_offset + start_instant.elapsed();
         for act in launcher.record_start(uptime_now) {
