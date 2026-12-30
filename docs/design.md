@@ -124,6 +124,9 @@ The ignition is signal 334 (0 off, 1 on, 2 starting). 1 and 2 count at once, as 
 them. 0 counts when it is reported as a change, or when it is still 0 five seconds after connecting: a
 car that is on would have sent its state by then.
 
+While the unit goes to sleep or wakes up, the service can lose a change of the ignition. So we also read
+it: every second while it is off or unknown, and every ten seconds while it is on.
+
 All signals stand in one table: name, number, how the bytes become a value, and whether the meaning is
 confirmed in a car or only read from the firmware. The connection is opened again after 1, 2, 4 and then
 every 10 seconds. The service is vital to the unit, which restarts itself when it crashes: what we send

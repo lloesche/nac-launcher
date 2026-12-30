@@ -18,6 +18,9 @@ const SENSOR_SRV_IFACE: &str = "com.contiautomotive.sensor.ISensorServer";
 const CALL_TIMEOUT: Duration = Duration::from_secs(3);
 const RECONNECT_BACKOFF_SECS: &[u64] = &[1, 2, 4, 10];
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the ignition is read again while it is on. A change is pushed, but the service can lose
+/// a push while the unit goes to sleep or wakes up; without this, we would keep the old state for good.
+const IGNITION_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 fn sensor_method(member: &str) -> Method<'_> {
     Method { destination: "", path: SENSOR_SRV_PATH, interface: SENSOR_SRV_IFACE, member }
@@ -379,21 +382,22 @@ impl<S: Read + Write> SensorSession<S> {
         if !car.is_connected() || self.subscribed.is_empty() {
             return None;
         }
-        let earliest = if car.is_ignition_unknown() {
-            Some(self.last_poll_read.map_or_else(Instant::now, |t| t + POLL_INTERVAL))
-        } else {
-            self.subscribed
-                .iter()
-                .copied()
-                .filter(|&id| id != IGNITION_ID)
-                .filter_map(|id| car.next_poll_read_at(id))
-                .min()
+        // Every read contains the ignition, so the last one is also the ignition's last one.
+        let Some(last) = self.last_poll_read else {
+            return Some(Instant::now());
         };
-        let due = earliest?;
-        Some(match self.last_poll_read {
-            Some(last) => due.max(last + POLL_INTERVAL),
-            None => due,
-        })
+        let retry = last + POLL_INTERVAL;
+        if !car.is_ignition_on() {
+            return Some(retry);
+        }
+        let others = self
+            .subscribed
+            .iter()
+            .filter(|&&id| id != IGNITION_ID)
+            .filter_map(|&id| car.next_poll_read_at(id))
+            .min();
+        let check = last + IGNITION_CHECK_INTERVAL;
+        Some(others.map_or(check, |due| due.max(retry).min(check)))
     }
 
     fn maybe_poll_reads(&mut self, car: &Car, now: Instant) {
@@ -403,20 +407,16 @@ impl<S: Read + Write> SensorSession<S> {
         if now < due {
             return;
         }
-        let ids: Vec<i32> = if car.is_ignition_unknown() {
-            self.subscribed.clone()
-        } else {
-            self.subscribed
-                .iter()
-                .copied()
-                .filter(|&id| {
-                    id != IGNITION_ID && car.next_poll_read_at(id).is_some_and(|t| now >= t)
-                })
-                .collect()
-        };
-        if ids.is_empty() {
-            return;
-        }
+        let ids: Vec<i32> = self
+            .subscribed
+            .iter()
+            .copied()
+            .filter(|&id| {
+                id == IGNITION_ID
+                    || car.is_ignition_unknown()
+                    || car.next_poll_read_at(id).is_some_and(|t| now >= t)
+            })
+            .collect();
         let Stage::Peer { peer, pending_read, .. } = &mut self.stage else {
             return;
         };
@@ -818,6 +818,39 @@ mod tests {
         let dl = session.next_deadline(&car).unwrap();
         assert!(dl > t_mid, "expected future call timeout, got {dl:?} <= {t_mid:?}");
         assert_eq!(dl, t0 + CALL_TIMEOUT);
+    }
+
+    #[test]
+    fn an_ignition_change_whose_push_was_lost_is_found_by_reading() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION_ID]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+        let ignition = |value| encode_set_signals(&[(IGNITION_ID, 0, &[value])]).unwrap();
+
+        // registerFor (serial 1) and the first getSignals (serial 2): the ignition is on.
+        peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+        peer.push_rx(&wire_reply(2, 21, 2, None, &ignition(1)));
+        session.step(t0, &mut car, &mut dummy_open);
+        assert!(car.is_ignition_on());
+
+        // It goes off, and nobody tells us. The next look (serial 3) is ten seconds later.
+        assert_eq!(session.next_read_at(&car), Some(at(10)));
+        session.step(at(10), &mut car, &mut dummy_open);
+        peer.push_rx(&wire_reply(2, 22, 3, None, &ignition(0)));
+        session.step(at(10), &mut car, &mut dummy_open);
+        assert!(car.is_ignition_off());
+
+        // It goes on again, and that is lost, too: a second later we know (serial 4).
+        assert_eq!(session.next_read_at(&car), Some(at(11)));
+        session.step(at(11), &mut car, &mut dummy_open);
+        peer.push_rx(&wire_reply(2, 23, 4, None, &ignition(1)));
+        session.step(at(11), &mut car, &mut dummy_open);
+        assert!(car.is_ignition_on());
     }
 
     #[test]
