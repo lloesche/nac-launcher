@@ -8,7 +8,8 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
         Some("--version" | "-V") => {
             println!("nac-launcher {}", env!("NAC_VERSION"));
             return ExitCode::SUCCESS;
@@ -30,6 +31,7 @@ fn main() -> ExitCode {
             }
             return ExitCode::SUCCESS;
         }
+        Some("--update") => return run_update_cli(&args[2..]),
         _ => {}
     }
 
@@ -44,6 +46,121 @@ fn main() -> ExitCode {
         nac_app::runtime::log(format_args!("nac-launcher runs on the Linux head unit"));
         ExitCode::SUCCESS
     }
+}
+
+fn run_update_cli(args: &[String]) -> ExitCode {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use nac_launcher::update::installer::UnitInstaller;
+    use nac_launcher::update::worker::{
+        WorkerConfig, WorkerOutcome, parse_update_args, run_worker,
+    };
+
+    let op = match parse_update_args(args) {
+        Ok(op) => op,
+        Err(err) => {
+            nac_app::runtime::log(format_args!("nac-launcher: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    #[cfg(unix)]
+    let watcher = {
+        let cancel_bg = Arc::clone(&cancel);
+        let done_bg = Arc::clone(&done);
+        let shutdown = nac_app::runtime::Shutdown::install();
+        std::thread::spawn(move || {
+            while !done_bg.load(Ordering::Relaxed) {
+                if shutdown.prohibit_exists() || shutdown.sigterm_received() {
+                    cancel_bg.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
+    };
+
+    let launcher_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned))
+        .unwrap_or_else(|| nac_launcher::units::DEFAULT_LAUNCHER_BIN.to_owned());
+    #[cfg_attr(not(feature = "test-update-override"), allow(unused_mut))]
+    let mut cfg = WorkerConfig::default();
+    #[cfg(feature = "test-update-override")]
+    if let Err(err) = apply_test_update_override(&mut cfg) {
+        nac_app::runtime::log(format_args!("nac-launcher: test-update override failed: {err}"));
+        return ExitCode::FAILURE;
+    }
+    let mut installer = UnitInstaller::for_unit(launcher_bin);
+    let outcome = run_worker(&cfg, op, cancel, &mut installer);
+    done.store(true, Ordering::Relaxed);
+
+    #[cfg(unix)]
+    let _ = watcher.join();
+
+    match outcome {
+        WorkerOutcome::AlreadyRunning | WorkerOutcome::Done(_) => ExitCode::SUCCESS,
+        WorkerOutcome::Failed(msg) => {
+            nac_app::runtime::log(format_args!("nac-launcher: update failed: {msg}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "test-update-override")]
+fn apply_test_update_override(
+    cfg: &mut nac_launcher::update::worker::WorkerConfig,
+) -> Result<(), String> {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct TestOverride {
+        manifest_url: String,
+        release_download_base: String,
+        public_key_hex: String,
+        ca_der_path: String,
+        #[serde(default)]
+        allowed_redirect_hosts: Vec<String>,
+    }
+
+    let path = cfg.runtime_dir.join("test-update.toml");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("read {}: {err}", path.display())),
+    };
+    let parsed: TestOverride =
+        toml::from_str(&raw).map_err(|err| format!("parse {}: {err}", path.display()))?;
+    if parsed.public_key_hex.len() != 64 {
+        return Err("public_key_hex must be 64 hex characters".to_owned());
+    }
+    let mut key = [0u8; 32];
+    for (idx, chunk) in parsed.public_key_hex.as_bytes().chunks_exact(2).enumerate() {
+        let hex = std::str::from_utf8(chunk).map_err(|_| "invalid hex".to_owned())?;
+        key[idx] = u8::from_str_radix(hex, 16).map_err(|_| "invalid hex".to_owned())?;
+    }
+    let ca_der = std::fs::read(&parsed.ca_der_path)
+        .map_err(|err| format!("read CA {}: {err}", parsed.ca_der_path))?;
+
+    cfg.manifest_url = parsed.manifest_url;
+    cfg.release_download_base = parsed.release_download_base;
+    cfg.public_key = key;
+    cfg.http = cfg
+        .http
+        .clone()
+        .with_der_root_cert(ca_der)
+        .map_err(|err| format!("load CA {}: {err}", parsed.ca_der_path))?;
+    cfg.http.redirect_policy =
+        nac_http::RedirectPolicy::AllowHosts(if parsed.allowed_redirect_hosts.is_empty() {
+            vec!["127.0.0.1".to_owned()]
+        } else {
+            parsed.allowed_redirect_hosts
+        });
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -70,10 +187,15 @@ mod unix_main {
     use nac_launcher::settings::LauncherSettings;
     use nac_launcher::units::{
         DEFAULT_LAUNCHER_BIN, OS_RELEASE_PATH, RUNTIME_DIR, SYSTEMD_RUN_DIR, check_firmware,
-        orphan_unit_ids, parse_uptime_secs, remove_unit_file, sync_unit_files, write_result,
+        orphan_unit_ids, parse_uptime_secs, remove_unit_file, sync_unit_files,
+        sync_unit_files_checked, write_result,
     };
+    use nac_launcher::update::installer::{APPS_DIR, scan_update_inventory};
+    use nac_launcher::update::status::{
+        UpdateLock, read_cached_manifest, read_status, remove_status,
+    };
+    use nac_launcher::update::write_update_template_unit;
 
-    const APPS_DIR: &str = "/mnt/mmc_ovip_rw/apps";
     /// Longest sleep when idle so `/run/prohibit_service_start` is noticed within 500 ms.
     const MAX_IDLE_SLEEP: Duration = Duration::from_millis(500);
     const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_millis(500);
@@ -85,6 +207,9 @@ mod unix_main {
         handover: &'a mut HandoverServer,
         state_path: &'a Path,
         runtime_dir: &'a Path,
+        systemd_dir: &'a Path,
+        launcher_bin: &'a str,
+        icons: &'a mut BTreeMap<AppId, Image>,
     }
 
     fn apply_surface_cmd(window: &mut Window, cmd: SurfaceCmd) {
@@ -183,6 +308,45 @@ mod unix_main {
                                 }
                             }
                         }
+                        Action::StartUpdate(op) => {
+                            remove_status(self.runtime_dir);
+                            if self.bus.start_update(&op, now).failed_refused().is_some() {
+                                follow_up.extend(launcher.handle(Event::UpdateStartFailed, uptime));
+                            }
+                        }
+                        Action::ReloadUpdateManifest => {
+                            let manifest = read_cached_manifest(self.runtime_dir);
+                            follow_up.extend(
+                                launcher.handle(Event::UpdateManifestLoaded(manifest), uptime),
+                            );
+                        }
+                        Action::ReloadApps => {
+                            let apps_dir = Path::new(APPS_DIR);
+                            let mut log_fn = |a: std::fmt::Arguments<'_>| {
+                                log(format_args!("nac-launcher: {a}"));
+                            };
+                            if let Some(scan) = nac_apps::scan_apps_readonly(apps_dir, &mut log_fn)
+                            {
+                                let (backups, bundled_ids) =
+                                    scan_update_inventory(&scan.apps, &scan.backups);
+                                let (unit_errors, units_changed) = sync_unit_files_checked(
+                                    self.systemd_dir,
+                                    &scan.apps,
+                                    self.launcher_bin,
+                                );
+                                *self.icons = load_icons(&scan.apps);
+                                launcher.set_unit_errors(unit_errors);
+                                follow_up.extend(launcher.handle(
+                                    Event::AppsReloaded {
+                                        apps: scan.apps,
+                                        backups,
+                                        bundled_ids,
+                                        units_changed,
+                                    },
+                                    uptime,
+                                ));
+                            }
+                        }
                         Action::Exit => should_exit = true,
                     }
                 }
@@ -221,9 +385,11 @@ mod unix_main {
         let state_path = runtime_dir.join("state.toml");
         let memory = load_memory(&state_path);
 
-        let scan = scan_apps(Path::new(APPS_DIR));
+        let apps_dir = Path::new(APPS_DIR);
+        let scan = scan_apps(apps_dir);
         let apps = scan.apps;
-        let icons = load_icons(&apps);
+        let (backups, bundled_ids) = scan_update_inventory(&apps, &scan.backups);
+        let mut icons = load_icons(&apps);
         let launcher_bin = std::env::current_exe()
             .ok()
             .and_then(|p| p.to_str().map(str::to_owned))
@@ -238,6 +404,12 @@ mod unix_main {
                 nac_launcher::firewall::FIREWALL_UNIT_NAME
             ));
         }
+        if let Err(err) = write_update_template_unit(&systemd_dir, &launcher_bin) {
+            log(format_args!(
+                "nac-launcher: write {} failed: {err}",
+                nac_launcher::update::UPDATE_TEMPLATE_UNIT
+            ));
+        }
         // Only treat missing apps as orphans if the apps scan was complete (lock held, no read
         // errors, no skipped folders); delete unit files only after systemd accepts StopUnit.
         let mut orphan_units =
@@ -249,7 +421,11 @@ mod unix_main {
 
         let mut launcher = Launcher::new(apps, settings_store.get().clone(), memory, firmware_ok);
         launcher.set_unit_errors(unit_errors);
+        launcher.set_update_inventory(backups, bundled_ids);
         let uptime_now = boot_offset + start_instant.elapsed();
+        if let Some(manifest) = read_cached_manifest(&runtime_dir) {
+            let _ = launcher.handle(Event::UpdateManifestLoaded(Some(manifest)), uptime_now);
+        }
         for act in launcher.record_start(uptime_now) {
             if matches!(act, Action::SaveMemory) {
                 save_memory(&state_path, launcher.memory());
@@ -283,6 +459,9 @@ mod unix_main {
                     handover: &mut handover,
                     state_path: &state_path,
                     runtime_dir: &runtime_dir,
+                    systemd_dir: &systemd_dir,
+                    launcher_bin: &launcher_bin,
+                    icons: &mut icons,
                 };
 
                 if shutdown.prohibit_exists() {
@@ -375,6 +554,16 @@ mod unix_main {
                     let results = read_all_results(&runtime_dir, launcher.apps());
                     should_exit |=
                         shell.dispatch(&mut launcher, Event::Results(results), now, uptime);
+                    let active = UpdateLock::is_held(&runtime_dir);
+                    let status = read_status(&runtime_dir);
+                    if active || status.is_some() || launcher.is_update_busy() {
+                        should_exit |= shell.dispatch(
+                            &mut launcher,
+                            Event::UpdatePoll { active, status },
+                            now,
+                            uptime,
+                        );
+                    }
                 }
             }
 

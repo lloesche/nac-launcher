@@ -180,23 +180,37 @@ pub fn write_unit_file(
 }
 
 /// Writes unit files for all `apps` into `systemd_dir`, returning the ids whose unit files could
+/// not be written and whether any unit file was created or changed.
+pub fn sync_unit_files_checked(
+    systemd_dir: &Path,
+    apps: &[AppManifest],
+    launcher_bin: &str,
+) -> (BTreeSet<AppId>, bool) {
+    let mut errors = BTreeSet::new();
+    let mut changed = false;
+    for app in apps {
+        match write_unit_file(systemd_dir, app, launcher_bin) {
+            Ok(wrote) => changed |= wrote,
+            Err(err) => {
+                nac_app::runtime::log(format_args!(
+                    "nac-launcher: write unit for {} failed: {err}",
+                    app.id
+                ));
+                errors.insert(app.id.clone());
+            }
+        }
+    }
+    (errors, changed)
+}
+
+/// Writes unit files for all `apps` into `systemd_dir`, returning the ids whose unit files could
 /// not be written so the launcher can surface them in each app's row.
 pub fn sync_unit_files(
     systemd_dir: &Path,
     apps: &[AppManifest],
     launcher_bin: &str,
 ) -> BTreeSet<AppId> {
-    let mut errors = BTreeSet::new();
-    for app in apps {
-        if let Err(err) = write_unit_file(systemd_dir, app, launcher_bin) {
-            nac_app::runtime::log(format_args!(
-                "nac-launcher: write unit for {} failed: {err}",
-                app.id
-            ));
-            errors.insert(app.id.clone());
-        }
-    }
-    errors
+    sync_unit_files_checked(systemd_dir, apps, launcher_bin).0
 }
 
 /// Finds `nac-app-<id>.service` unit files in `systemd_dir` that have no matching live app.

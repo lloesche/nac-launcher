@@ -11,11 +11,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{HitTarget, Page, ViewState};
-use crate::manifest::{AppId, AppKind, AppManifest};
+use crate::layout::{HitTarget, Page, Screen, ViewState};
+use crate::manifest::{AppId, AppKind, AppManifest, AppVersion};
 use crate::settings::{AutostartTrigger, LauncherSettings};
 use crate::units::{ActiveState, MEMORY_LIMIT_BYTES, UnitSnapshot};
-use crate::view::{PageInput, app_allows, build_page};
+use crate::update::UpdateState;
+use crate::update::manifest::UpdateManifest;
+use crate::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
+use crate::view::{PageInput, app_allows, app_info_row_count, build_page};
 
 /// Node state at or above which the unit is ready to autostart apps.
 pub const READY_NODE_STATE: i32 = 5;
@@ -135,6 +138,20 @@ pub enum Event {
     TouchCancel,
     /// A `kind = "window"` app failed to release the touchscreen in time; stop it with retries.
     StopHungWindow(AppId),
+    /// Fresh poll of the update worker (`nac-update@*.service`) and `/run/nac-launcher/update-status.toml`.
+    UpdatePoll { active: bool, status: Option<UpdateStatus> },
+    /// Starting `nac-update@*.service` via systemd failed on the bus.
+    UpdateStartFailed,
+    /// Verified manifest loaded from `/run/nac-launcher/update-manifest.toml`.
+    UpdateManifestLoaded(Option<UpdateManifest>),
+    /// Fresh scan of `apps/` (live `.app`, `.bak` versions, and `.bundled` markers) after an app
+    /// install, update, or revert.
+    AppsReloaded {
+        apps: Vec<AppManifest>,
+        backups: BTreeMap<AppId, AppVersion>,
+        bundled_ids: BTreeSet<AppId>,
+        units_changed: bool,
+    },
     /// `SIGTERM`: exit the launcher and leave all running apps alone.
     Sigterm,
     /// Unit shutdown (`/run/prohibit_service_start` or portal `sgnShutDown`): stop apps and exit.
@@ -165,6 +182,12 @@ pub enum Action {
     /// Hand the touchscreen window to a `kind = "window"` app (immediately if already connected,
     /// or as soon as it connects after starting).
     ShowWindow(AppId),
+    /// Start `nac-update@<instance>.service` for a single update or revert operation.
+    StartUpdate(UpdateOp),
+    /// Reload `/run/nac-launcher/update-manifest.toml` after a completed check.
+    ReloadUpdateManifest,
+    /// Re-scan `apps/` and refresh systemd unit files without restarting the launcher.
+    ReloadApps,
     /// Exit the launcher process.
     Exit,
 }
@@ -217,6 +240,7 @@ pub struct Launcher {
     outgoing: Option<Duration>,
     shutting_down: bool,
     memory: Memory,
+    updates: UpdateState,
 }
 
 impl Launcher {
@@ -249,7 +273,28 @@ impl Launcher {
             outgoing: Some(Duration::ZERO),
             shutting_down: false,
             memory,
+            updates: UpdateState::default(),
         }
+    }
+
+    /// Sets the launcher's displayed version on the `"App info"` page.
+    pub fn set_launcher_version(&mut self, version: AppVersion) {
+        self.updates.launcher_version = version;
+    }
+
+    /// Sets the locally discovered `.bak` versions and `.bundled` app ids for `"App info"`.
+    pub fn set_update_inventory(
+        &mut self,
+        backups: BTreeMap<AppId, AppVersion>,
+        bundled_ids: BTreeSet<AppId>,
+    ) {
+        self.updates.backups = backups;
+        self.updates.bundled_ids = bundled_ids;
+    }
+
+    /// Returns `true` while an update or revert worker operation is active.
+    pub const fn is_update_busy(&self) -> bool {
+        self.updates.is_busy()
     }
 
     /// Counts this launcher start before creating the window or drawing the first picture.
@@ -296,6 +341,7 @@ impl Launcher {
     /// Returns how often the shell should poll systemd for unit snapshots.
     pub fn unit_poll_interval(&self) -> Duration {
         if self.visible
+            || self.updates.is_busy()
             || self.reload != ReloadState::Done
             || !self.all_units_known()
             || !self.memory.queue.is_empty()
@@ -492,17 +538,57 @@ impl Launcher {
                 self.view.touch_down(x, y);
             }
             Event::TouchMove { x, y } => {
-                self.view.touch_move(x, y, self.apps.len());
+                let count = self.page_item_count();
+                self.view.touch_move(x, y, count);
             }
             Event::TouchUp { .. } => {
-                if let Some((tx, ty)) = self.view.touch_up(self.apps.len())
+                let count = self.page_item_count();
+                if let Some((tx, ty)) = self.view.touch_up(count)
                     && let Some(target) = self.page().hit_test(tx, ty)
                 {
                     self.handle_tap(target, now, &mut actions, &mut memory_dirty);
                 }
             }
             Event::TouchCancel => {
-                self.view.touch_cancel(self.apps.len());
+                let count = self.page_item_count();
+                self.view.touch_cancel(count);
+            }
+            Event::UpdatePoll { active, status } => {
+                let ended = self.updates.apply_poll(active, status, now);
+                if ended {
+                    // Mark all unit states unknown so the queue cannot act on stale states (e.g.
+                    // starting a second dashboard while the worker just restarted one); it will
+                    // advance automatically once fresh `Event::Unit` snapshots arrive.
+                    for slot in self.units.values_mut() {
+                        *slot = None;
+                    }
+                    actions.push(Action::ReloadUpdateManifest);
+                    actions.push(Action::ReloadApps);
+                } else if !self.updates.is_exchanging() {
+                    self.advance_queue(now, &mut actions, &mut memory_dirty);
+                }
+            }
+            Event::UpdateStartFailed => {
+                self.updates.start_failed();
+                self.advance_queue(now, &mut actions, &mut memory_dirty);
+            }
+            Event::UpdateManifestLoaded(manifest) => {
+                self.updates.manifest = manifest;
+            }
+            Event::AppsReloaded { apps, backups, bundled_ids, units_changed } => {
+                let mut next_units = BTreeMap::new();
+                for app in &apps {
+                    let existing = self.units.remove(&app.id).flatten();
+                    next_units.insert(app.id.clone(), existing);
+                }
+                self.apps = apps;
+                self.units = next_units;
+                self.updates.backups = backups;
+                self.updates.bundled_ids = bundled_ids;
+                if units_changed {
+                    self.reload = ReloadState::Pending;
+                    self.maybe_reload_systemd(now, &mut actions);
+                }
             }
             Event::StopHungWindow(id) => {
                 self.request_stop(
@@ -547,7 +633,15 @@ impl Launcher {
             safe_mode: self.memory.safe_mode,
             store_failed: self.store_failed,
             view: self.view,
+            updates: self.updates.view_input(),
         })
+    }
+
+    fn page_item_count(&self) -> usize {
+        match self.view.screen() {
+            Screen::Grid => self.apps.len(),
+            Screen::AppInfo => app_info_row_count(&self.apps, self.updates.manifest.as_ref()),
+        }
     }
 
     fn all_units_known(&self) -> bool {
@@ -651,6 +745,7 @@ impl Launcher {
             || !self.firmware_ok
             || !self.bus_ready
             || self.reload != ReloadState::Done
+            || self.updates.is_exchanging()
         {
             return;
         }
@@ -800,6 +895,40 @@ impl Launcher {
             HitTarget::ToggleAppInfo => {
                 self.view.toggle_app_info();
             }
+            HitTarget::CheckUpdates => {
+                self.start_update_op(UpdateOp::Check, UpdatePhase::Checking, None, now, actions);
+            }
+            HitTarget::UpdateApp(id) | HitTarget::InstallApp(id) => {
+                self.start_update_op(
+                    UpdateOp::App(id),
+                    UpdatePhase::Downloading,
+                    Some(0),
+                    now,
+                    actions,
+                );
+            }
+            HitTarget::RevertApp(id) => {
+                self.start_update_op(
+                    UpdateOp::Revert(id),
+                    UpdatePhase::Reverting,
+                    None,
+                    now,
+                    actions,
+                );
+            }
+        }
+    }
+
+    fn start_update_op(
+        &mut self,
+        op: UpdateOp,
+        initial_phase: UpdatePhase,
+        percent: Option<u8>,
+        now: Duration,
+        actions: &mut Vec<Action>,
+    ) {
+        if self.updates.begin(op.clone(), initial_phase, percent, now) {
+            actions.push(Action::StartUpdate(op));
         }
     }
 
@@ -952,7 +1081,7 @@ mod tests {
 
     fn info_rows(page: &Page) -> &[InfoRowView] {
         match &page.content {
-            PageContent::AppInfo(rows) => rows,
+            PageContent::AppInfo(info) => &info.rows,
             PageContent::Grid(_) => panic!("expected AppInfo page"),
         }
     }
@@ -1401,12 +1530,13 @@ mod tests {
         assert_eq!(grid.header_text, "Safe mode: autostart is off");
         assert_eq!(grid.header_tone, HeaderTone::Warning);
 
-        // Open "App info" -> both switches are muted/disabled, stored preference preserved.
+        // Open "App info" -> row 0 is Launcher; row 1 (stt) has muted/disabled switches.
         tap(&mut l, 700, 400, 51);
         let info = l.page();
         assert_eq!(info.screen(), Screen::AppInfo);
-        assert_eq!(info_rows(&info)[0].on_boot, Some(SwitchView::Disabled { enabled: true }));
-        assert_eq!(info_rows(&info)[0].on_ignition, Some(SwitchView::Disabled { enabled: true }));
+        assert_eq!(info_rows(&info)[0].name, "Launcher");
+        assert_eq!(info_rows(&info)[1].on_boot, Some(SwitchView::Disabled { enabled: true }));
+        assert_eq!(info_rows(&info)[1].on_ignition, Some(SwitchView::Disabled { enabled: true }));
         assert!(l.settings().get(&id("stt"), AutostartTrigger::Boot));
         assert!(l.settings().get(&id("stt"), AutostartTrigger::Ignition));
     }
@@ -1482,7 +1612,7 @@ mod tests {
         let sb = l.page().scrollbar.unwrap();
         assert_eq!((sb.first_visible, sb.last_visible, sb.total), (4, 9, 9));
 
-        // Open "App info": scroll resets to 0, then dragging snaps to 102 px row boundaries.
+        // Open "App info": Launcher + 9 apps = 10 rows; scroll resets to 0, dragging snaps to 102 px.
         tap(&mut l, 700, 400, 12);
         assert_eq!(l.page().screen(), Screen::AppInfo);
         assert_eq!(l.page().scroll_px, 0);
@@ -1491,7 +1621,7 @@ mod tests {
         assert!(l.handle(Event::TouchUp { x: 200, y: 120 }, Duration::from_secs(13)).is_empty());
         assert_eq!(l.page().scroll_px, APP_INFO_LAYOUT.row_height);
         let sb2 = l.page().scrollbar.unwrap();
-        assert_eq!((sb2.first_visible, sb2.last_visible, sb2.total), (2, 4, 9));
+        assert_eq!((sb2.first_visible, sb2.last_visible, sb2.total), (2, 4, 10));
     }
 
     #[test]
@@ -1510,39 +1640,42 @@ mod tests {
         assert!(tap(&mut l, 40, 400, 10).is_empty());
         assert_eq!(l.page().screen(), Screen::Grid);
 
-        // Tap bottom-right "App info" -> enters AppInfo.
+        // Tap bottom-right "App info" -> enters AppInfo (row 0 is Launcher).
         assert!(tap(&mut l, 700, 400, 11).is_empty());
         let page = l.page();
         assert_eq!(page.screen(), Screen::AppInfo);
         let rows = info_rows(&page);
-        assert_eq!(rows[0].on_boot, Some(SwitchView::Active { enabled: false }));
-        assert_eq!(rows[0].on_ignition, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[0].name, "Launcher");
+        assert_eq!(rows[0].on_boot, None);
+        assert_eq!(rows[0].on_ignition, None);
         assert_eq!(rows[1].on_boot, Some(SwitchView::Active { enabled: false }));
-        assert_eq!(rows[1].on_ignition, None);
-        assert_eq!(rows[2].on_boot, None);
-        assert_eq!(rows[2].on_ignition, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[1].on_ignition, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[2].on_boot, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[2].on_ignition, None);
         assert_eq!(rows[3].on_boot, None);
-        assert_eq!(rows[3].on_ignition, None);
+        assert_eq!(rows[3].on_ignition, Some(SwitchView::Active { enabled: false }));
+        assert_eq!(rows[4].on_boot, None);
+        assert_eq!(rows[4].on_ignition, None);
 
         let half = APP_INFO_LAYOUT.switch_half_width;
-        // Toggle "On boot" ON for row 0 (both): y = 60 + 50 = 110.
+        // Toggle "On boot" ON for row 1 (both): y = 60 + 102 + 50 = 212.
         assert_eq!(
-            tap(&mut l, APP_INFO_LAYOUT.boot_switch_x + half + 20, 110, 12),
+            tap(&mut l, APP_INFO_LAYOUT.boot_switch_x + half + 20, 212, 12),
             vec![Action::SaveSwitches]
         );
         assert!(l.settings().get(&id("both"), AutostartTrigger::Boot));
         assert!(!l.settings().get(&id("both"), AutostartTrigger::Ignition));
 
-        // Toggle "On ignition" ON for row 0 (both): y = 110.
+        // Toggle "On ignition" ON for row 1 (both): y = 212.
         assert_eq!(
-            tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 110, 13),
+            tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 212, 13),
             vec![Action::SaveSwitches]
         );
         assert!(l.settings().get(&id("both"), AutostartTrigger::Boot));
         assert!(l.settings().get(&id("both"), AutostartTrigger::Ignition));
 
-        // Tapping empty ignition slot on row 1 (boot-only, y = 162 + 50 = 212) does nothing.
-        assert!(tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 212, 14).is_empty());
+        // Tapping empty ignition slot on row 2 (boot-only, y = 60 + 204 + 50 = 314) does nothing.
+        assert!(tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 314, 14).is_empty());
 
         // Second tap on bottom-right corner ("Apps") returns to Grid.
         assert!(tap(&mut l, 700, 400, 15).is_empty());
@@ -1553,6 +1686,50 @@ mod tests {
         l.handle(Event::TouchDown { x: 700, y: 363 }, Duration::from_secs(18));
         l.handle(Event::TouchUp { x: 700, y: 367 }, Duration::from_secs(18));
         assert_eq!(l.page().screen(), Screen::Grid);
+    }
+
+    #[test]
+    fn app_info_offline_revert_and_manual_update_check_flow() {
+        let apps = vec![
+            app("van-diesel", AppKind::Top, true, true),
+            app("custom-app", AppKind::Task, true, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
+        l.set_update_inventory(
+            BTreeMap::from([(id("van-diesel"), AppVersion::parse("0.1.0").unwrap())]),
+            BTreeSet::from([id("van-diesel")]),
+        );
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+        tap(&mut l, 700, 400, 11);
+
+        // Before any check: offline Revert on row 1 (van-diesel, y = 60 + 102 + 50 = 212) works!
+        let rev_acts = tap(&mut l, 725, 212, 12);
+        assert_eq!(rev_acts, vec![Action::StartUpdate(UpdateOp::Revert(id("van-diesel")))]);
+        assert!(l.is_update_busy());
+
+        // While busy, tapping "Check for updates" ([531..800, 0..60]) is ignored.
+        assert!(tap(&mut l, 678, 30, 13).is_empty());
+
+        // Completion emits both ReloadUpdateManifest and ReloadApps.
+        let done_acts = l.handle(
+            Event::UpdatePoll {
+                active: false,
+                status: Some(UpdateStatus {
+                    op: UpdateOp::Revert(id("van-diesel")),
+                    phase: UpdatePhase::Done,
+                    percent: None,
+                    message: "Reverted to 0.1.0".to_owned(),
+                }),
+            },
+            Duration::from_secs(14),
+        );
+        assert_eq!(done_acts, vec![Action::ReloadUpdateManifest, Action::ReloadApps]);
+        assert!(!l.is_update_busy());
+
+        // Now tapping "Check for updates" starts UpdateOp::Check.
+        let check_acts = tap(&mut l, 678, 30, 15);
+        assert_eq!(check_acts, vec![Action::StartUpdate(UpdateOp::Check)]);
     }
 
     #[test]
@@ -1573,8 +1750,9 @@ mod tests {
         l_v1.handle(Event::Visible(true), Duration::from_secs(10));
         tap(&mut l_v1, 700, 400, 11);
         let half = APP_INFO_LAYOUT.switch_half_width;
+        // Row 0 is Launcher, row 1 is my-app, row 2 is other (y = 60 + 204 + 50 = 314).
         assert_eq!(
-            tap(&mut l_v1, APP_INFO_LAYOUT.boot_switch_x + half + 20, 212, 12),
+            tap(&mut l_v1, APP_INFO_LAYOUT.boot_switch_x + half + 20, 314, 12),
             vec![Action::SaveSwitches]
         );
         let saved = l_v1.settings().clone();
@@ -1887,5 +2065,131 @@ mod tests {
         assert!(l.is_visible());
         assert!(acts.contains(&Action::Start(id("win-a"))));
         assert!(acts.contains(&Action::ShowWindow(id("win-a"))));
+    }
+
+    #[test]
+    fn queued_app_waits_only_during_exchange_and_for_fresh_unit_states_after() {
+        let apps = vec![app("stt", AppKind::Task, false, true)];
+        let switches = legacy_settings(&["stt"]);
+        let mut l = ready_launcher(apps, switches, Memory::default(), true);
+        l.handle(Event::NodeState(7), Duration::from_secs(10));
+
+        // During a slow download (not yet exchanging folders), app starts are NOT blocked.
+        l.handle(
+            Event::UpdatePoll {
+                active: true,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::App(id("stt")),
+                    phase: crate::update::status::UpdatePhase::Downloading,
+                    percent: Some(25),
+                    message: String::new(),
+                }),
+            },
+            Duration::from_secs(11),
+        );
+        let a_dl = l.handle(Event::Ignition(Some(true)), Duration::from_secs(12));
+        assert!(a_dl.contains(&Action::Start(id("stt"))));
+        l.handle(Event::StartAccepted(id("stt")), Duration::from_secs(12));
+        l.handle(Event::Unit(id("stt"), snap(ActiveState::Inactive)), Duration::from_secs(13));
+        l.handle(Event::Ignition(Some(false)), Duration::from_secs(14));
+
+        // Once the worker enters `Installing` (exchanging folders), queued starts wait.
+        l.handle(
+            Event::UpdatePoll {
+                active: true,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::App(id("stt")),
+                    phase: crate::update::status::UpdatePhase::Installing,
+                    percent: None,
+                    message: "Installing".to_owned(),
+                }),
+            },
+            Duration::from_secs(15),
+        );
+        let a_during = l.handle(Event::Ignition(Some(true)), Duration::from_secs(16));
+        assert!(!a_during.contains(&Action::Start(id("stt"))));
+
+        // Worker finishes -> ReloadApps & ReloadUpdateManifest fire, all unit states become
+        // unknown, and `Start` is NOT emitted yet on stale states.
+        let a_done = l.handle(
+            Event::UpdatePoll {
+                active: false,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::App(id("stt")),
+                    phase: crate::update::status::UpdatePhase::Done,
+                    percent: None,
+                    message: "Updated.".to_owned(),
+                }),
+            },
+            Duration::from_secs(17),
+        );
+        assert!(a_done.contains(&Action::ReloadApps));
+        assert!(!a_done.contains(&Action::Start(id("stt"))));
+
+        // Once a fresh unit state arrives from systemd, the queued app starts safely.
+        let a_fresh =
+            l.handle(Event::Unit(id("stt"), snap(ActiveState::Inactive)), Duration::from_secs(18));
+        assert!(a_fresh.contains(&Action::Start(id("stt"))));
+    }
+
+    #[test]
+    fn worker_killed_after_rename_triggers_systemd_reload_only_when_unit_changed() {
+        let apps = vec![app("van-diesel", AppKind::Top, false, false)];
+        let mut l =
+            ready_launcher(apps.clone(), LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::NodeState(7), Duration::from_secs(10));
+
+        // Worker was installing, then died without writing Done/Error after renaming the folder
+        // (and before calling daemon-reload).
+        l.handle(
+            Event::UpdatePoll {
+                active: true,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::App(id("van-diesel")),
+                    phase: crate::update::status::UpdatePhase::Installing,
+                    percent: None,
+                    message: String::new(),
+                }),
+            },
+            Duration::from_secs(11),
+        );
+        let a_killed = l.handle(
+            Event::UpdatePoll {
+                active: false,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::App(id("van-diesel")),
+                    phase: crate::update::status::UpdatePhase::Installing,
+                    percent: None,
+                    message: String::new(),
+                }),
+            },
+            Duration::from_secs(12),
+        );
+        assert!(a_killed.contains(&Action::ReloadApps));
+
+        // ReloadApps writes a changed unit file -> launcher triggers its own ReloadSystemd.
+        let a_reload = l.handle(
+            Event::AppsReloaded {
+                apps: apps.clone(),
+                backups: BTreeMap::new(),
+                bundled_ids: BTreeSet::new(),
+                units_changed: true,
+            },
+            Duration::from_secs(13),
+        );
+        assert!(a_reload.contains(&Action::ReloadSystemd));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(14));
+
+        // When no unit file changed, ReloadSystemd is NOT triggered.
+        let a_same = l.handle(
+            Event::AppsReloaded {
+                apps,
+                backups: BTreeMap::new(),
+                bundled_ids: BTreeSet::new(),
+                units_changed: false,
+            },
+            Duration::from_secs(15),
+        );
+        assert!(!a_same.contains(&Action::ReloadSystemd));
     }
 }

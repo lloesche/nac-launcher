@@ -79,6 +79,8 @@ pub mod unix {
     use crate::manifest::{AppId, AppManifest};
     use crate::portal::{PORTAL_BUS_NAME, portal_response};
     use crate::units::{UnitSnapshot, clear_result, parse_statm_rss_bytes, unit_name};
+    use crate::update::status::UpdateOp;
+    use crate::update::update_unit_instance;
 
     const CALL_TIMEOUT: Duration = Duration::from_secs(3);
     const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -117,6 +119,7 @@ pub mod unix {
     enum StartTarget {
         App(AppId),
         Firewall,
+        Update(String),
     }
 
     impl StartTarget {
@@ -124,6 +127,7 @@ pub mod unix {
             match self {
                 Self::App(id) => unit_name(id),
                 Self::Firewall => FIREWALL_UNIT_NAME.to_owned(),
+                Self::Update(unit) => unit.clone(),
             }
         }
 
@@ -131,6 +135,7 @@ pub mod unix {
             match self {
                 Self::App(id) => LauncherEvent::StartFailed { id, refused },
                 Self::Firewall => LauncherEvent::OutgoingFailed { refused },
+                Self::Update(_) => LauncherEvent::UpdateStartFailed,
             }
         }
     }
@@ -346,6 +351,19 @@ pub mod unix {
                 return StartDispatch::Started;
             }
             self.begin_start_chain(StartTarget::Firewall, now)
+        }
+
+        /// Starts `nac-update@<instance>.service` for one update or revert operation.
+        pub fn start_update(&mut self, op: &UpdateOp, now: Instant) -> StartDispatch {
+            let unit = update_unit_instance(op);
+            if self
+                .pending
+                .values()
+                .any(|p| matches!(p.start_target(), Some(StartTarget::Update(_))))
+            {
+                return StartDispatch::Started;
+            }
+            self.begin_start_chain(StartTarget::Update(unit), now)
         }
 
         fn begin_start_chain(&mut self, target: StartTarget, now: Instant) -> StartDispatch {

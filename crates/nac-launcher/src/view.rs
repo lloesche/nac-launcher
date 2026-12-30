@@ -4,12 +4,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::launcher::QueueItem;
 use crate::layout::{
-    APP_INFO_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRowView, Page, PageContent, Screen, StatusTone,
-    SwitchView, TileBadge, TileView, ViewState,
+    APP_INFO_LAYOUT, AppInfoPageView, FooterNotice, GRID_LAYOUT, HeaderTone, InfoRevertView,
+    InfoRowAction, InfoRowTarget, InfoRowView, Page, PageContent, Screen, StatusTone, SwitchView,
+    TileBadge, TileView, ViewState,
 };
-use crate::manifest::{AppId, AppManifest};
+use crate::manifest::{AppId, AppManifest, AppVersion};
 use crate::settings::{AutostartTrigger, LauncherSettings};
 use crate::units::{ActiveState, UnitSnapshot};
+use crate::update::manifest::{AppPackage, UpdateManifest};
+use crate::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
+
+/// Update-related snapshot passed into [`build_page`] for the `"App info"` right-hand columns.
+pub struct UpdateViewInput<'a> {
+    pub launcher_version: AppVersion,
+    pub backups: &'a BTreeMap<AppId, AppVersion>,
+    pub bundled_ids: &'a BTreeSet<AppId>,
+    pub manifest: Option<&'a UpdateManifest>,
+    pub status: Option<&'a UpdateStatus>,
+    pub busy: bool,
+}
 
 /// Snapshot of launcher state needed to project the active [`Page`].
 pub struct PageInput<'a> {
@@ -23,6 +36,7 @@ pub struct PageInput<'a> {
     pub safe_mode: bool,
     pub store_failed: bool,
     pub view: ViewState,
+    pub updates: UpdateViewInput<'a>,
 }
 
 /// Returns whether `app`'s manifest permits autostart for `trigger`.
@@ -31,6 +45,14 @@ pub const fn app_allows(app: &AppManifest, trigger: AutostartTrigger) -> bool {
         AutostartTrigger::Boot => app.on_boot,
         AutostartTrigger::Ignition => app.on_ignition,
     }
+}
+
+/// Returns the total number of rows shown on the `"App info"` page (Launcher + installed apps +
+/// uninstalled bundled apps in `manifest`). Shared by both layout projection and scroll clamping.
+pub fn app_info_row_count(apps: &[AppManifest], manifest: Option<&UpdateManifest>) -> usize {
+    let uninstalled = manifest
+        .map_or(0, |m| m.apps.iter().filter(|p| !apps.iter().any(|a| a.id == p.id)).count());
+    1 + apps.len() + uninstalled
 }
 
 /// Builds the pure [`Page`] view model from `input`.
@@ -51,7 +73,7 @@ pub fn build_page(input: &PageInput<'_>) -> Page {
         (title.to_owned(), HeaderTone::Normal)
     };
 
-    let content = match screen {
+    let (content, total_items) = match screen {
         Screen::Grid => {
             let mut tiles = Vec::with_capacity(input.apps.len());
             for (i, app) in input.apps.iter().enumerate() {
@@ -69,25 +91,13 @@ pub fn build_page(input: &PageInput<'_>) -> Page {
                     y,
                 });
             }
-            PageContent::Grid(tiles)
+            let total = tiles.len();
+            (PageContent::Grid(tiles), total)
         }
         Screen::AppInfo => {
-            let mut rows = Vec::with_capacity(input.apps.len());
-            for (i, app) in input.apps.iter().enumerate() {
-                let y =
-                    APP_INFO_LAYOUT.origin_y + (i as i32) * APP_INFO_LAYOUT.row_height - scroll_px;
-                let on_boot = switch_view(input, app, AutostartTrigger::Boot);
-                let on_ignition = switch_view(input, app, AutostartTrigger::Ignition);
-                rows.push(InfoRowView {
-                    id: app.id.clone(),
-                    name: app.name.clone(),
-                    version: app.version.to_string(),
-                    on_boot,
-                    on_ignition,
-                    y,
-                });
-            }
-            PageContent::AppInfo(rows)
+            let info = build_app_info(input, scroll_px);
+            let total = info.rows.len();
+            (PageContent::AppInfo(info), total)
         }
     };
 
@@ -96,8 +106,169 @@ pub fn build_page(input: &PageInput<'_>) -> Page {
         header_tone,
         content,
         scroll_px,
-        scrollbar: screen.scrollbar_for(input.apps.len(), scroll_px),
+        scrollbar: screen.scrollbar_for(total_items, scroll_px),
     }
+}
+
+fn build_app_info(input: &PageInput<'_>, scroll_px: i32) -> AppInfoPageView {
+    let upd = &input.updates;
+    let checking_now = upd.busy && upd.status.as_ref().is_some_and(|s| s.op == UpdateOp::Check);
+    let footer_notice = upd.status.and_then(|s| match s.phase {
+        UpdatePhase::Error => Some(FooterNotice {
+            text: if s.message.is_empty() {
+                "Update failed.".to_owned()
+            } else {
+                s.message.clone()
+            },
+            is_error: true,
+        }),
+        UpdatePhase::Done if !s.message.is_empty() => {
+            Some(FooterNotice { text: s.message.clone(), is_error: false })
+        }
+        _ => None,
+    });
+
+    let mut rows = Vec::with_capacity(1 + input.apps.len() + 4);
+    let mut row_idx = 0i32;
+
+    // Row 0: Launcher.
+    let y0 = APP_INFO_LAYOUT.origin_y + row_idx * APP_INFO_LAYOUT.row_height - scroll_px;
+    rows.push(launcher_info_row(upd, y0));
+    row_idx += 1;
+
+    // Installed apps.
+    for app in input.apps {
+        let y = APP_INFO_LAYOUT.origin_y + row_idx * APP_INFO_LAYOUT.row_height - scroll_px;
+        rows.push(installed_app_info_row(input, app, y));
+        row_idx += 1;
+    }
+
+    // Uninstalled bundled apps listed in the checked manifest.
+    if let Some(manifest) = upd.manifest {
+        for pkg in &manifest.apps {
+            if !input.apps.iter().any(|a| a.id == pkg.id) {
+                let y = APP_INFO_LAYOUT.origin_y + row_idx * APP_INFO_LAYOUT.row_height - scroll_px;
+                rows.push(uninstalled_app_info_row(upd, pkg, y));
+                row_idx += 1;
+            }
+        }
+    }
+
+    AppInfoPageView {
+        check_label: if checking_now {
+            "Checking\u{2026}".to_owned()
+        } else {
+            "Check for updates".to_owned()
+        },
+        check_enabled: !upd.busy,
+        busy: upd.busy,
+        footer_notice,
+        rows,
+    }
+}
+
+fn launcher_info_row(upd: &UpdateViewInput<'_>, y: i32) -> InfoRowView {
+    // Launcher self-updates follow in a separate branch; show the installed version only.
+    InfoRowView {
+        target: InfoRowTarget::Launcher,
+        name: "Launcher".to_owned(),
+        version: upd.launcher_version.to_string(),
+        on_boot: None,
+        on_ignition: None,
+        action: InfoRowAction::Blank,
+        action_enabled: false,
+        revert: None,
+        y,
+    }
+}
+
+fn installed_app_info_row(input: &PageInput<'_>, app: &AppManifest, y: i32) -> InfoRowView {
+    let upd = &input.updates;
+    let on_boot = switch_view(input, app, AutostartTrigger::Boot);
+    let on_ignition = switch_view(input, app, AutostartTrigger::Ignition);
+
+    let (action, action_enabled, revert) = if !upd.bundled_ids.contains(&app.id) {
+        // Unmanaged (third-party) apps show their version and switches, leaving the update/revert
+        // column blank.
+        (InfoRowAction::Blank, false, None)
+    } else if let Some(prog) = active_progress(upd, &UpdateOp::App(app.id.clone()))
+        .or_else(|| active_progress(upd, &UpdateOp::Revert(app.id.clone())))
+    {
+        (prog, false, None)
+    } else {
+        let (action, enabled) = if let Some(pkg) = upd.manifest.and_then(|m| m.app(&app.id)) {
+            if pkg.version > app.version {
+                if upd.launcher_version < pkg.min_launcher_version {
+                    (InfoRowAction::NeedsLauncher(pkg.min_launcher_version.to_string()), false)
+                } else {
+                    (InfoRowAction::UpdateTo(pkg.version.to_string()), !upd.busy)
+                }
+            } else {
+                (InfoRowAction::UpToDate, false)
+            }
+        } else {
+            (InfoRowAction::Blank, false)
+        };
+        let revert = upd
+            .backups
+            .get(&app.id)
+            .map(|bak| InfoRevertView { version: bak.to_string(), enabled: !upd.busy });
+        (action, enabled, revert)
+    };
+
+    InfoRowView {
+        target: InfoRowTarget::App(app.id.clone()),
+        name: app.name.clone(),
+        version: app.version.to_string(),
+        on_boot,
+        on_ignition,
+        action,
+        action_enabled,
+        revert,
+        y,
+    }
+}
+
+fn uninstalled_app_info_row(upd: &UpdateViewInput<'_>, pkg: &AppPackage, y: i32) -> InfoRowView {
+    let op_app = UpdateOp::App(pkg.id.clone());
+    let (action, action_enabled) = if let Some(prog) = active_progress(upd, &op_app) {
+        (prog, false)
+    } else if upd.launcher_version < pkg.min_launcher_version {
+        (InfoRowAction::NeedsLauncher(pkg.min_launcher_version.to_string()), false)
+    } else {
+        (InfoRowAction::Install, !upd.busy)
+    };
+
+    InfoRowView {
+        target: InfoRowTarget::App(pkg.id.clone()),
+        name: pkg.name.clone(),
+        version: "\u{2013}".to_owned(),
+        on_boot: None,
+        on_ignition: None,
+        action,
+        action_enabled,
+        revert: None,
+        y,
+    }
+}
+
+fn active_progress(upd: &UpdateViewInput<'_>, op: &UpdateOp) -> Option<InfoRowAction> {
+    if !upd.busy {
+        return None;
+    }
+    let st = upd.status?;
+    if &st.op != op || st.phase.is_terminal() {
+        return None;
+    }
+    let label = match st.phase {
+        UpdatePhase::Checking => "Checking",
+        UpdatePhase::Downloading => "Downloading",
+        UpdatePhase::Verifying => "Verifying",
+        UpdatePhase::Installing => "Installing",
+        UpdatePhase::Reverting => "Reverting",
+        UpdatePhase::Done | UpdatePhase::Error => return None,
+    };
+    Some(InfoRowAction::Progress { label: label.to_owned(), percent: st.percent })
 }
 
 fn switch_view(

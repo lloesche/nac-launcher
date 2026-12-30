@@ -396,10 +396,19 @@ fn open_lock_file(apps_dir: &Path) -> io::Result<File> {
 pub struct Scan {
     /// Winning live `.app` manifests, sorted by [`AppId`].
     pub apps: Vec<AppManifest>,
+    /// Highest `.bak` version for each live app that has a backup folder.
+    pub backups: BTreeMap<AppId, AppVersion>,
     /// `true` only when the apps lock was acquired, the directory was read without errors, and no
     /// folder was skipped. Callers must not treat missing apps as orphans when `complete` is
     /// `false`.
     pub complete: bool,
+}
+
+/// Outcome of [`scan_apps_readonly`]: live `.app` manifests and `.bak` versions from one scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlyScan {
+    pub apps: Vec<AppManifest>,
+    pub backups: BTreeMap<AppId, AppVersion>,
 }
 
 /// Internal filesystem mutation seam so unit tests can simulate real power cuts and delete
@@ -770,11 +779,12 @@ fn scan_apps_with(
     let Some(DiscoveredSlots { apps: mut apps_by_id, baks: mut baks_by_id, complete: read_ok }) =
         read_slots(apps_dir, log)
     else {
-        return Scan { apps: Vec::new(), complete: false };
+        return Scan { apps: Vec::new(), backups: BTreeMap::new(), complete: false };
     };
 
     let can_tidy = lock.is_some();
     let mut live = Vec::with_capacity(apps_by_id.len());
+    let mut backups = BTreeMap::new();
 
     for (id, cands) in &mut apps_by_id {
         cands.sort_by(Candidate::cmp_desc);
@@ -782,10 +792,22 @@ fn scan_apps_with(
         let Some(winner) = iter.next() else {
             continue;
         };
-        if can_tidy {
-            let losers: Vec<Candidate> = iter.collect();
-            let baks = baks_by_id.remove(id).unwrap_or_default();
+        let losers: Vec<Candidate> = iter.collect();
+        let mut baks = baks_by_id.remove(id).unwrap_or_default();
+        baks.sort_by(Candidate::cmp_desc);
+        let bak_ver = if can_tidy && !losers.is_empty() {
+            let demoted_ver = losers[0].manifest.version;
             settle(ops, apps_dir, losers, baks, log);
+            Some(demoted_ver)
+        } else {
+            let existing = baks.first().map(|c| c.manifest.version);
+            if can_tidy {
+                settle(ops, apps_dir, losers, baks, log);
+            }
+            existing
+        };
+        if let Some(ver) = bak_ver {
+            backups.insert(id.clone(), ver);
         }
         live.push(winner.manifest);
     }
@@ -797,7 +819,31 @@ fn scan_apps_with(
     }
 
     drop(lock);
-    Scan { apps: live, complete: can_tidy && read_ok }
+    Scan { apps: live, backups, complete: can_tidy && read_ok }
+}
+
+/// Scans `apps_dir` read-only without acquiring [`AppsLock`] or modifying any folders, returning
+/// `None` if `apps_dir` cannot be read so callers can preserve existing UI state on failure.
+pub fn scan_apps_readonly(
+    apps_dir: &Path,
+    log: &mut dyn FnMut(fmt::Arguments<'_>),
+) -> Option<ReadOnlyScan> {
+    let mut slots = read_slots(apps_dir, log)?;
+    let mut live = Vec::with_capacity(slots.apps.len());
+    let mut backups = BTreeMap::new();
+    for (id, cands) in &mut slots.apps {
+        cands.sort_by(Candidate::cmp_desc);
+        if let Some(winner) = cands.drain(..).next() {
+            if let Some(mut baks) = slots.baks.remove(id) {
+                baks.sort_by(Candidate::cmp_desc);
+                if let Some(bak) = baks.first() {
+                    backups.insert(id.clone(), bak.manifest.version);
+                }
+            }
+            live.push(winner.manifest);
+        }
+    }
+    Some(ReadOnlyScan { apps: live, backups })
 }
 
 /// Returns the backup [`AppManifest`] for `id` in `apps_dir`, if a `.bak` folder exists.

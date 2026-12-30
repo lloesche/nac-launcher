@@ -120,6 +120,34 @@ pub struct AppInfoLayout {
     pub action_divider_x: i32,
     pub action_divider_y_offset: i32,
     pub action_divider_height: i32,
+    pub check_btn_x: i32,
+    pub check_divider_y: i32,
+    pub check_divider_height: i32,
+    pub check_icon_cx: f32,
+    pub check_icon_cy: f32,
+    pub check_text_center_x: i32,
+    pub check_text_baseline: f32,
+    pub check_text_font_size: f32,
+    pub action_x: i32,
+    pub action_width: i32,
+    pub action_top_offset: i32,
+    pub action_height: i32,
+    pub action_radius: f32,
+    pub action_center_x: i32,
+    pub revert_x: i32,
+    pub revert_width: i32,
+    pub revert_top_offset: i32,
+    pub revert_height: i32,
+    pub revert_center_x: i32,
+    pub revert_icon_y_offset: i32,
+    pub revert_version_baseline_offset: i32,
+    pub progress_x: i32,
+    pub progress_width: i32,
+    pub progress_label_baseline_offset: i32,
+    pub progress_pct_x: i32,
+    pub progress_bar_y_offset: i32,
+    pub progress_bar_height: i32,
+    pub progress_bar_radius: f32,
     pub separator_x: i32,
     pub separator_width: i32,
     pub separator_max_y: i32,
@@ -227,6 +255,34 @@ pub const APP_INFO_LAYOUT: AppInfoLayout = AppInfoLayout {
     action_divider_x: 528,
     action_divider_y_offset: 22,
     action_divider_height: 58,
+    check_btn_x: 531,
+    check_divider_y: 11,
+    check_divider_height: 38,
+    check_icon_cx: 562.0,
+    check_icon_cy: 30.0,
+    check_text_center_x: 678,
+    check_text_baseline: 38.0,
+    check_text_font_size: 22.0,
+    action_x: 543,
+    action_width: 129,
+    action_top_offset: 15,
+    action_height: 72,
+    action_radius: 8.0,
+    action_center_x: 608,
+    revert_x: 678,
+    revert_width: 96,
+    revert_top_offset: 15,
+    revert_height: 72,
+    revert_center_x: 725,
+    revert_icon_y_offset: 42,
+    revert_version_baseline_offset: 74,
+    progress_x: 548,
+    progress_width: 216,
+    progress_label_baseline_offset: 44,
+    progress_pct_x: 764,
+    progress_bar_y_offset: 61,
+    progress_bar_height: 6,
+    progress_bar_radius: 3.0,
     separator_x: 16,
     separator_width: 760,
     separator_max_y: 364,
@@ -372,15 +428,18 @@ impl ViewState {
         self.scroll_px = 0;
     }
 
-    /// Begins a touch gesture if `(x, y)` is in an interactive region (scrollable body or
-    /// bottom-right `"App info"` target; never the header, the reserved bottom-left back-arrow
-    /// corner, or the non-interactive footer middle).
+    /// Begins a touch gesture if `(x, y)` is in an interactive region (scrollable body,
+    /// `"Check for updates"` header target on `AppInfo`, or bottom-right `"App info"` target;
+    /// never the reserved bottom-left back-arrow corner or non-interactive footer middle).
     pub fn touch_down(&mut self, x: i32, y: i32) {
         let list_top = self.screen.metrics().header_height;
         let in_body = (list_top..LAYOUT.list_bottom).contains(&y);
         let in_app_info =
             (LAYOUT.list_bottom..LAYOUT.height).contains(&y) && x >= LAYOUT.app_info_start_x;
-        if (0..LAYOUT.width).contains(&x) && (in_body || in_app_info) {
+        let in_check_updates = self.screen == Screen::AppInfo
+            && (0..APP_INFO_LAYOUT.header_height).contains(&y)
+            && x >= APP_INFO_LAYOUT.check_btn_x;
+        if (0..LAYOUT.width).contains(&x) && (in_body || in_app_info || in_check_updates) {
             self.gesture = Some(Gesture {
                 start_x: x,
                 start_y: y,
@@ -392,13 +451,14 @@ impl ViewState {
 
     /// Updates an active touch gesture, scrolling the body once drag exceeds the threshold.
     pub fn touch_move(&mut self, x: i32, y: i32, app_count: usize) {
+        let list_top = self.screen.metrics().header_height;
         if let Some(ref mut g) = self.gesture {
             let dx = (x - g.start_x).abs();
             let dy = (y - g.start_y).abs();
             if !g.dragging && dx.max(dy) >= LAYOUT.drag_threshold_px {
                 g.dragging = true;
             }
-            if g.dragging && g.start_y < LAYOUT.list_bottom {
+            if g.dragging && (list_top..LAYOUT.list_bottom).contains(&g.start_y) {
                 let max_scroll = self.screen.max_scroll(app_count);
                 self.scroll_px = (g.start_scroll + (g.start_y - y)).clamp(0, max_scroll);
             }
@@ -407,9 +467,10 @@ impl ViewState {
 
     /// Completes a touch gesture. A tap counts where the finger went down, not where it lifts.
     pub fn touch_up(&mut self, app_count: usize) -> Option<(i32, i32)> {
+        let list_top = self.screen.metrics().header_height;
         let g = self.gesture.take()?;
         if g.dragging {
-            if g.start_y < LAYOUT.list_bottom {
+            if (list_top..LAYOUT.list_bottom).contains(&g.start_y) {
                 self.snap_scroll(app_count);
             }
             return None;
@@ -419,9 +480,10 @@ impl ViewState {
 
     /// Cancels any active gesture, snapping scroll if a body drag was in progress.
     pub fn touch_cancel(&mut self, app_count: usize) {
+        let list_top = self.screen.metrics().header_height;
         if let Some(g) = self.gesture.take()
             && g.dragging
-            && g.start_y < LAYOUT.list_bottom
+            && (list_top..LAYOUT.list_bottom).contains(&g.start_y)
         {
             self.snap_scroll(app_count);
         }
@@ -507,16 +569,69 @@ pub struct TileView {
     pub y: i32,
 }
 
+/// Target represented by one row on the `"App info"` page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoRowTarget {
+    Launcher,
+    App(AppId),
+}
+
+/// Right-hand primary action or progress cell on an `"App info"` row (`08-app-info`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InfoRowAction {
+    /// Blank before checking, or for third-party unmanaged apps.
+    Blank,
+    /// Installed version matches or exceeds the checked manifest.
+    UpToDate,
+    /// Actionable update button (`"Update to"` + version).
+    UpdateTo(String),
+    /// Actionable install button for an uninstalled bundled app.
+    Install,
+    /// Inactive status when the update requires a newer launcher version.
+    NeedsLauncher(String),
+    /// Active operation progress replacing both the primary and revert cells.
+    Progress { label: String, percent: Option<u8> },
+}
+
+/// Local backup revert button on an `"App info"` row (`[678, y+15, 96, 72]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InfoRevertView {
+    pub version: String,
+    pub enabled: bool,
+}
+
 /// One row on the `"App info"` page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoRowView {
-    pub id: AppId,
+    pub target: InfoRowTarget,
     pub name: String,
     pub version: String,
     pub on_boot: Option<SwitchView>,
     pub on_ignition: Option<SwitchView>,
+    pub action: InfoRowAction,
+    pub action_enabled: bool,
+    pub revert: Option<InfoRevertView>,
     /// Top y coordinate of this row in page coordinates (after scroll).
     pub y: i32,
+}
+
+/// Footer status line on the `"App info"` page (either a calm informational notice such as
+/// `"No updates published yet."` or an amber error sentence).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FooterNotice {
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// Full `"App info"` page content including the header `"Check for updates"` button and optional
+/// footer notice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppInfoPageView {
+    pub check_label: String,
+    pub check_enabled: bool,
+    pub busy: bool,
+    pub footer_notice: Option<FooterNotice>,
+    pub rows: Vec<InfoRowView>,
 }
 
 /// Scrollbar geometry (present only when content exceeds the visible rows).
@@ -537,13 +652,17 @@ pub enum HitTarget {
     App(AppId),
     Switch { id: AppId, trigger: AutostartTrigger, enabled: bool },
     ToggleAppInfo,
+    CheckUpdates,
+    UpdateApp(AppId),
+    InstallApp(AppId),
+    RevertApp(AppId),
 }
 
 /// Page-specific content inside [`Page`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageContent {
     Grid(Vec<TileView>),
-    AppInfo(Vec<InfoRowView>),
+    AppInfo(AppInfoPageView),
 }
 
 /// Pure view model of the active launcher page, ready to render with `nac-draw` and hit-test.
@@ -567,15 +686,22 @@ impl Page {
 
     /// Hit-tests `(x, y)` in page coordinates.
     ///
-    /// Never matches the header, the reserved bottom-left native back-arrow corner (`x < 80` in
-    /// the footer), or disabled switches in safe mode.
+    /// Never matches the reserved bottom-left native back-arrow corner (`x < 80` in the footer),
+    /// disabled switches in safe mode, or disabled update/revert buttons while busy.
     pub fn hit_test(&self, x: i32, y: i32) -> Option<HitTarget> {
         if !(0..LAYOUT.width).contains(&x) || !(0..LAYOUT.height).contains(&y) {
             return None;
         }
-        // Bottom-right "App info" toggle corner ([610, 365, 190, 60]).
+        // Bottom-right "App info" / "Apps" toggle corner ([610, 365, 190, 60]).
         if y >= LAYOUT.list_bottom && x >= LAYOUT.app_info_start_x {
             return Some(HitTarget::ToggleAppInfo);
+        }
+        // Top-right "Check for updates" button on App info ([531, 0, 269, 60]).
+        if let PageContent::AppInfo(info) = &self.content
+            && y < APP_INFO_LAYOUT.header_height
+            && x >= APP_INFO_LAYOUT.check_btn_x
+        {
+            return info.check_enabled.then_some(HitTarget::CheckUpdates);
         }
         let list_top = self.screen().metrics().header_height;
         if !(list_top..LAYOUT.list_bottom).contains(&y) {
@@ -592,28 +718,57 @@ impl Page {
                 }
                 None
             }
-            PageContent::AppInfo(rows) => {
-                for row in rows {
+            PageContent::AppInfo(info) => {
+                for row in &info.rows {
                     let sw_top = row.y + APP_INFO_LAYOUT.switch_top_offset;
                     if !(sw_top..sw_top + APP_INFO_LAYOUT.switch_height).contains(&y) {
                         continue;
                     }
-                    return hit_switch(
-                        x,
-                        APP_INFO_LAYOUT.boot_switch_x,
-                        row.on_boot,
-                        &row.id,
-                        AutostartTrigger::Boot,
-                    )
-                    .or_else(|| {
-                        hit_switch(
+                    if let InfoRowTarget::App(ref id) = row.target
+                        && let Some(hit) = hit_switch(
                             x,
-                            APP_INFO_LAYOUT.ignition_switch_x,
-                            row.on_ignition,
-                            &row.id,
-                            AutostartTrigger::Ignition,
+                            APP_INFO_LAYOUT.boot_switch_x,
+                            row.on_boot,
+                            id,
+                            AutostartTrigger::Boot,
                         )
-                    });
+                        .or_else(|| {
+                            hit_switch(
+                                x,
+                                APP_INFO_LAYOUT.ignition_switch_x,
+                                row.on_ignition,
+                                id,
+                                AutostartTrigger::Ignition,
+                            )
+                        })
+                    {
+                        return Some(hit);
+                    }
+                    // Primary update/install cell ([543, y+15, 129, 72]).
+                    if row.action_enabled
+                        && (APP_INFO_LAYOUT.action_x
+                            ..APP_INFO_LAYOUT.action_x + APP_INFO_LAYOUT.action_width)
+                            .contains(&x)
+                    {
+                        return match (&row.target, &row.action) {
+                            (InfoRowTarget::App(id), InfoRowAction::UpdateTo(_)) => {
+                                Some(HitTarget::UpdateApp(id.clone()))
+                            }
+                            (InfoRowTarget::App(id), InfoRowAction::Install) => {
+                                Some(HitTarget::InstallApp(id.clone()))
+                            }
+                            _ => None,
+                        };
+                    }
+                    // Local backup revert cell ([678, y+15, 96, 72]).
+                    if let (InfoRowTarget::App(id), Some(rev)) = (&row.target, &row.revert)
+                        && rev.enabled
+                        && (APP_INFO_LAYOUT.revert_x
+                            ..APP_INFO_LAYOUT.revert_x + APP_INFO_LAYOUT.revert_width)
+                            .contains(&x)
+                    {
+                        return Some(HitTarget::RevertApp(id.clone()));
+                    }
                 }
                 None
             }

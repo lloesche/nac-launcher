@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use nac_draw::{Align, Canvas, Color, Image, Picture, Shape, TextStyle};
 
 use crate::layout::{
-    APP_INFO_LAYOUT, EMPTY_STATE_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRowView, LAYOUT, Page,
-    PageContent, Screen, SwitchView, TileBadge, TileView, palette,
+    APP_INFO_LAYOUT, EMPTY_STATE_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRevertView, InfoRowAction,
+    InfoRowView, LAYOUT, Page, PageContent, Screen, SwitchView, TileBadge, TileView, palette,
 };
 use crate::manifest::AppId;
 
@@ -41,17 +41,17 @@ pub fn draw_page(page: &Page, icons: &BTreeMap<AppId, Image>, picture: &mut Pict
                     }
                 }
             }
-            PageContent::AppInfo(rows) => {
-                if rows.is_empty() {
+            PageContent::AppInfo(info) => {
+                if info.rows.is_empty() {
                     draw_empty_state(canvas);
                 } else {
-                    for row in rows {
+                    for row in &info.rows {
                         if row.y + APP_INFO_LAYOUT.row_height <= list_top
                             || row.y >= LAYOUT.list_bottom
                         {
                             continue;
                         }
-                        draw_info_row(canvas, row);
+                        draw_info_row(canvas, row, info.busy);
                     }
                 }
             }
@@ -143,8 +143,44 @@ fn draw_header(canvas: &mut Canvas, page: &Page) {
                 ),
                 &col_style,
             );
+            if let PageContent::AppInfo(info) = &page.content {
+                draw_check_updates_button(canvas, &info.check_label, info.check_enabled);
+            }
         }
     }
+}
+
+fn draw_check_updates_button(canvas: &mut Canvas, label: &str, enabled: bool) {
+    let a = APP_INFO_LAYOUT;
+    canvas.fill(
+        Shape::rectangle(
+            (a.check_btn_x as f32, a.check_divider_y as f32),
+            (1.0, a.check_divider_height as f32),
+            0.0,
+        ),
+        Color::rgb(palette::RULE),
+    );
+    let col = Color::rgb(if enabled { palette::BLUE } else { palette::SECONDARY });
+    draw_refresh_icon(canvas, a.check_icon_cx, a.check_icon_cy, col);
+    let style = TextStyle::new(a.check_text_font_size, col).align(Align::Center).on_baseline();
+    canvas.text(label, (a.check_text_center_x as f32, a.check_text_baseline), &style);
+}
+
+fn draw_refresh_icon(canvas: &mut Canvas, cx: f32, cy: f32, col: Color) {
+    let r = 9.0;
+    // Upper and lower circular arcs with small arrowheads.
+    canvas.stroke(Shape::arc((cx, cy), r, 210.0, 120.0), 2.0, col);
+    canvas.stroke(Shape::arc((cx, cy), r, 30.0, 120.0), 2.0, col);
+    canvas.stroke(
+        Shape::line(&[(cx + 4.5, cy - 8.5), (cx + 8.5, cy - 4.5), (cx + 3.5, cy - 4.0)]),
+        2.0,
+        col,
+    );
+    canvas.stroke(
+        Shape::line(&[(cx - 4.5, cy + 8.5), (cx - 8.5, cy + 4.5), (cx - 3.5, cy + 4.0)]),
+        2.0,
+        col,
+    );
 }
 
 fn draw_footer(canvas: &mut Canvas, page: &Page) {
@@ -183,15 +219,20 @@ fn draw_footer(canvas: &mut Canvas, page: &Page) {
             draw_footer_corner_button(canvas, "App info", draw_info_icon);
         }
         Screen::AppInfo => {
-            // Warning / safe-mode message replaces the footer count on "App info" (08-app-info/safe).
-            if page.header_tone != HeaderTone::Normal {
-                let style = TextStyle::new(
-                    LAYOUT.page_count_font_size,
-                    Color::rgb(page.header_tone.color()),
-                )
-                .align(Align::Center)
-                .on_baseline();
-                let msg = ellipsize(&page.header_text, &style, 500.0);
+            let footer_notice: Option<(&str, u32)> = if page.header_tone != HeaderTone::Normal {
+                Some((page.header_text.as_str(), page.header_tone.color()))
+            } else if let PageContent::AppInfo(info) = &page.content {
+                info.footer_notice.as_ref().map(|n| {
+                    (n.text.as_str(), if n.is_error { palette::AMBER } else { palette::SECONDARY })
+                })
+            } else {
+                None
+            };
+            if let Some((text, color)) = footer_notice {
+                let style = TextStyle::new(LAYOUT.page_count_font_size, Color::rgb(color))
+                    .align(Align::Center)
+                    .on_baseline();
+                let msg = ellipsize(text, &style, 500.0);
                 canvas.text(&msg, (345.0, APP_INFO_LAYOUT.footer_baseline as f32), &style);
             } else if let Some(sb) = page.scrollbar {
                 let count =
@@ -370,7 +411,7 @@ fn draw_tile_badge(canvas: &mut Canvas, tile_cx: f32, tile_y: i32, badge: TileBa
     }
 }
 
-fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView) {
+fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView, busy: bool) {
     let y = row.y as f32;
     let max_w = APP_INFO_LAYOUT.text_max_width as f32;
 
@@ -400,7 +441,7 @@ fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView) {
         draw_switch_pair(canvas, y, APP_INFO_LAYOUT.ignition_switch_x, sw);
     }
 
-    // Subtle vertical divider separating switches from the reserved right-hand update/revert columns.
+    // Subtle vertical divider separating switches from the right-hand update/revert columns.
     canvas.fill(
         Shape::rectangle(
             (
@@ -413,6 +454,8 @@ fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView) {
         Color::rgb(palette::RULE),
     );
 
+    draw_info_row_actions(canvas, y, &row.action, row.action_enabled, row.revert.as_ref(), busy);
+
     let sep_y = (row.y + APP_INFO_LAYOUT.row_height - 1).min(APP_INFO_LAYOUT.separator_max_y);
     canvas.fill(
         Shape::rectangle(
@@ -421,6 +464,149 @@ fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView) {
             0.0,
         ),
         Color::rgb(palette::SEPARATOR),
+    );
+}
+
+fn draw_info_row_actions(
+    canvas: &mut Canvas,
+    row_y: f32,
+    action: &InfoRowAction,
+    action_enabled: bool,
+    revert: Option<&InfoRevertView>,
+    busy: bool,
+) {
+    let a = APP_INFO_LAYOUT;
+    match action {
+        InfoRowAction::Blank => {}
+        InfoRowAction::UpToDate => {
+            let col = Color::rgb(if busy { palette::MUTED_LABEL } else { palette::SECONDARY });
+            let style = TextStyle::new(20.0, col).align(Align::Center).on_baseline();
+            canvas.text("Up to date", (a.action_center_x as f32, row_y + 58.0), &style);
+        }
+        InfoRowAction::UpdateTo(ver) => {
+            draw_action_button_bg(canvas, row_y, action_enabled);
+            let alpha = if action_enabled { 1.0 } else { 0.45 };
+            let top_style = TextStyle::new(21.0, Color::rgb(palette::BLUE).alpha(alpha))
+                .align(Align::Center)
+                .on_baseline();
+            let ver_style = TextStyle::new(20.0, Color::rgb(palette::PRIMARY).alpha(alpha))
+                .align(Align::Center)
+                .on_baseline();
+            canvas.text("Update to", (a.action_center_x as f32, row_y + 45.0), &top_style);
+            let trimmed = ellipsize(ver, &ver_style, (a.action_width - 12) as f32);
+            canvas.text(&trimmed, (a.action_center_x as f32, row_y + 72.0), &ver_style);
+        }
+        InfoRowAction::Install => {
+            draw_action_button_bg(canvas, row_y, action_enabled);
+            let alpha = if action_enabled { 1.0 } else { 0.45 };
+            let style = TextStyle::new(22.0, Color::rgb(palette::BLUE).alpha(alpha))
+                .align(Align::Center)
+                .on_baseline();
+            canvas.text("Install", (a.action_center_x as f32, row_y + 59.0), &style);
+        }
+        InfoRowAction::NeedsLauncher(min_ver) => {
+            let col = Color::rgb(if busy { palette::MUTED_LABEL } else { palette::AMBER });
+            let style = TextStyle::new(18.0, col).align(Align::Center).on_baseline();
+            canvas.text("Needs launcher", (a.action_center_x as f32, row_y + 45.0), &style);
+            let trimmed = ellipsize(min_ver, &style, (a.action_width - 8) as f32);
+            canvas.text(&trimmed, (a.action_center_x as f32, row_y + 70.0), &style);
+        }
+        InfoRowAction::Progress { label, percent } => {
+            let lbl_style =
+                TextStyle::new(20.0, Color::rgb(palette::BLUE)).align(Align::Left).on_baseline();
+            let base_y = row_y + a.progress_label_baseline_offset as f32;
+            canvas.text(label, (a.progress_x as f32, base_y), &lbl_style);
+            if let Some(pct) = *percent {
+                let pct_style = TextStyle::new(20.0, Color::rgb(palette::PRIMARY))
+                    .align(Align::Right)
+                    .on_baseline();
+                canvas.text(
+                    &format!("{}%", pct.min(100)),
+                    (a.progress_pct_x as f32, base_y),
+                    &pct_style,
+                );
+
+                let bar_y = row_y + a.progress_bar_y_offset as f32;
+                let bar_w = a.progress_width as f32;
+                let bar_h = a.progress_bar_height as f32;
+                canvas.fill(
+                    Shape::rectangle(
+                        (a.progress_x as f32, bar_y),
+                        (bar_w, bar_h),
+                        a.progress_bar_radius,
+                    ),
+                    Color::rgb(palette::RULE),
+                );
+                let fill_w = (bar_w * (pct.min(100) as f32) / 100.0).max(0.0);
+                if fill_w > 0.0 {
+                    canvas.fill(
+                        Shape::rectangle(
+                            (a.progress_x as f32, bar_y),
+                            (fill_w, bar_h),
+                            a.progress_bar_radius,
+                        ),
+                        Color::rgb(palette::BLUE),
+                    );
+                }
+            }
+            return;
+        }
+    }
+
+    if let Some(rev) = revert {
+        let col = if rev.enabled {
+            Color::rgb(palette::SECONDARY)
+        } else {
+            Color::rgb(palette::MUTED_LABEL)
+        };
+        draw_revert_icon(
+            canvas,
+            a.revert_center_x as f32,
+            row_y + a.revert_icon_y_offset as f32,
+            col,
+        );
+        let style = TextStyle::new(20.0, col).align(Align::Center).on_baseline();
+        let trimmed = ellipsize(&rev.version, &style, (a.revert_width - 8) as f32);
+        canvas.text(
+            &trimmed,
+            (a.revert_center_x as f32, row_y + a.revert_version_baseline_offset as f32),
+            &style,
+        );
+    }
+}
+
+fn draw_action_button_bg(canvas: &mut Canvas, row_y: f32, enabled: bool) {
+    let a = APP_INFO_LAYOUT;
+    let bg = Color::rgb(palette::HEADER_BG).alpha(if enabled { 1.0 } else { 0.5 });
+    canvas.fill(
+        Shape::rectangle(
+            (a.action_x as f32, row_y + a.action_top_offset as f32),
+            (a.action_width as f32, a.action_height as f32),
+            a.action_radius,
+        ),
+        bg,
+    );
+}
+
+fn draw_revert_icon(canvas: &mut Canvas, cx: f32, cy: f32, col: Color) {
+    // Curved undo arrow matching 08-app-info.
+    canvas.stroke(
+        Shape::line(&[
+            (cx - 8.0, cy - 3.0),
+            (cx + 3.0, cy - 3.0),
+            (cx + 7.5, cy - 0.5),
+            (cx + 8.0, cy + 3.0),
+            (cx + 6.0, cy + 6.5),
+            (cx + 2.0, cy + 8.0),
+            (cx - 4.0, cy + 8.0),
+        ]),
+        2.0,
+        col,
+    );
+    canvas.stroke(
+        Shape::line(&[(cx - 3.5, cy - 8.0), (cx - 8.5, cy - 3.0), (cx - 3.5, cy + 2.0)]),
+        2.0,
+        col,
     );
 }
 

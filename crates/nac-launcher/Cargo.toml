@@ -6,17 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Opt-in test hook allowing `nac-launcher --update` to read a throwaway test server and public key
+# from `/run/nac-launcher/test-update.toml`. Never enabled in production builds.
+test-update-override = []
+
 [dependencies]
 nac-app = { path = "../nac-app" }
 nac-apps = { path = "../nac-apps" }
 nac-dbus = { path = "../nac-dbus" }
 nac-draw = { path = "../nac-draw" }
+nac-http = { path = "../nac-http" }
+ring = { version = "0.17", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
 
 [dev-dependencies]
 nac-launcher-setup = { path = "../nac-launcher-setup" }
 nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [lints]
 workspace = true

@@ -75,8 +75,7 @@ launcher (an install may be in progress).
 - **Going back (revert).** The launcher stops the app, renames `.bak` to a free `.app` folder, and
   then renames the previous `.app` to `.bak`. If power fails in between, the higher version still
   wins on the next start, so nothing happened and the driver can try again. Running the same swap
-  a second time goes forward again. *(The on-screen Updates page that triggers updates and revert is
-  not built yet; the layout, locking, recovery, and swap helpers live in `crates/nac-apps`.)*
+  a second time goes forward again.
 
 A third kind, `kind = "window"`, is a long-running app with an 800×425 window on the touchscreen.
 It lives on while its window is closed. The launcher and `nac-app` share one Wayland client and
@@ -254,12 +253,27 @@ launcher that was started again goes on exactly like one that has just been star
    under the name; a small subtitle and matching badge appear only for `"Starting…"`, `"Stopping…"`,
    or an error. A tap on a tile starts the app, or stops it if it is starting or running (for a
    `window` app, tapping while running opens its window without restarting it). At the
-   bottom right sits `"App info"`, which opens a scrollable list (three visible rows) showing each
-   app's name, installed version, and `"On boot"` / `"On ignition"` switches (only where `app.toml`
-   allows them), leaving the right side open for future update and revert controls. In safe mode,
-   switches keep their saved rule positions in muted colours and ignore taps while the safe-mode
-   banner appears in the footer. The bottom-right corner (`"Apps"` with a grid icon) returns to the
-   grid. The bottom-left corner stays clear for the unit's back arrow.
+   bottom right sits `"App info"`, which opens a scrollable list (three visible rows, with
+   `Launcher` first) showing each app's name, installed version, `"On boot"` / `"On ignition"`
+   switches (only where `app.toml` allows them), and the update / revert controls on the right:
+   - `"Check for updates"` at the top right fetches `https://nacapps.opensourcery.eu/update.toml`
+     (zero redirects, Ed25519 signature verified over raw bytes before parsing, older releases
+     refused). Nothing touches the network until tapped; before a check, status cells stay blank.
+   - Bundled apps offer `"Update to <ver>"`, `"Install"`, `"Up to date"`, or an inactive
+     `"Needs launcher <min>"`. Unmanaged apps show their version and switches only.
+   - Any bundled app with a local `.bak` folder shows its revert button immediately — offline and
+     before any check.
+   - All network and folder-swap work runs outside the launcher's main loop in a systemd template
+     unit (`nac-update@.service`, written once at startup so triggering it needs no `Reload`).
+     Downloads stay in RAM (32 MiB cap), are verified by exact size and SHA-256, and unpack into
+     `.stg` before stopping the app, swapping via `nac-apps`, reloading systemd only if the unit
+     file changed, and restarting the app if it was running. One operation runs at a time; leaving
+     `"App info"` does not cancel it, and the launcher's start queue waits only while an app
+     folder is being exchanged (installing or reverting), never while checking or downloading.
+   - In safe mode, switches keep their saved rule positions in muted colours and ignore taps while
+     the safe-mode banner appears in the footer; updates and reverts remain available. The
+     bottom-right corner (`"Apps"` with a grid icon) returns to the grid, and the bottom-left
+     corner stays clear for the unit's back arrow.
 6. **One dashboard at a time.** A tap on another one stops the first, and the new one waits in the queue
    until the first is gone. Autostart never replaces a dashboard that is running: what the driver chose
    stays.

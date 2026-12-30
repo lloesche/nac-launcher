@@ -1,6 +1,6 @@
 //! Golden-picture tests for the `800×425` launcher pages (icon grid and `"App info"`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -10,6 +10,10 @@ use nac_launcher::manifest::{AppId, AppKind, AppManifest, AppVersion};
 use nac_launcher::render::draw_page;
 use nac_launcher::settings::LauncherSettings;
 use nac_launcher::units::{ActiveState, UnitSnapshot};
+use nac_launcher::update::manifest::{
+    AppPackage, LauncherPackage, MANIFEST_SCHEMA, UpdateManifest,
+};
+use nac_launcher::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
 
 fn golden_base(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("golden").join(name)
@@ -54,8 +58,8 @@ fn empty_page_matches_reference_picture() {
 fn apps_grid_matches_reference_picture() {
     let apps = vec![
         sample_app("start-stop-stopper", "Start/Stop Stopper", "0.2.0", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, true),
-        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, true, true),
+        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, false),
+        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, false, false),
         sample_app("drive-in", "Drive-In", "0.1.0", AppKind::Top, false, false),
         sample_app("network", "Network", "0.1.0", AppKind::Task, true, false),
         sample_app("trip-book", "Trip Book", "1.0.0", AppKind::Top, true, false),
@@ -185,8 +189,8 @@ fn site_grid_matches_reference_picture() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let apps = vec![
         sample_app("start-stop-stopper", "Start/Stop Stopper", "0.1.0", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", "0.1.0", AppKind::Top, false, true),
-        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, true),
+        sample_app("van-diesel", "Van Diesel", "0.1.0", AppKind::Top, false, false),
+        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
     ];
     let mut launcher = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
     launcher.handle(
@@ -208,6 +212,121 @@ fn site_grid_matches_reference_picture() {
     let mut picture = Picture::new();
     draw_page(&launcher.page(), &icons, &mut picture);
     assert_picture(&picture, workspace.join("site").join("img").join("launcher-grid"));
+}
+
+fn sample_update_manifest() -> UpdateManifest {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+    UpdateManifest {
+        schema: MANIFEST_SCHEMA,
+        release: AppVersion::parse("0.2.0").unwrap(),
+        launcher: LauncherPackage {
+            version: AppVersion::parse("0.2.0").unwrap(),
+            file: "nac-launcher-0.2.0.nacb".to_owned(),
+            size: 1_000_000,
+            sha256: hash.clone(),
+        },
+        apps: vec![
+            AppPackage {
+                id: AppId::parse("van-diesel").unwrap(),
+                name: "Van Diesel".to_owned(),
+                version: AppVersion::parse("0.2.0").unwrap(),
+                file: "van-diesel-0.2.0.nacb".to_owned(),
+                size: 500_000,
+                sha256: hash.clone(),
+                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
+            },
+            AppPackage {
+                id: AppId::parse("light-foot").unwrap(),
+                name: "Light Foot".to_owned(),
+                version: AppVersion::parse("0.2.0").unwrap(),
+                file: "light-foot-0.2.0.nacb".to_owned(),
+                size: 500_000,
+                sha256: hash.clone(),
+                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
+            },
+            AppPackage {
+                id: AppId::parse("road-notes").unwrap(),
+                name: "Road Notes".to_owned(),
+                version: AppVersion::parse("0.1.0").unwrap(),
+                file: "road-notes-0.1.0.nacb".to_owned(),
+                size: 400_000,
+                sha256: hash,
+                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
+            },
+        ],
+    }
+}
+
+fn update_test_launcher() -> Launcher {
+    let apps = vec![
+        sample_app("van-diesel", "Van Diesel", "0.2.0", AppKind::Top, false, false),
+        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
+        sample_app("custom-app", "Custom App", "2.3.1", AppKind::Task, true, false),
+    ];
+    let mut launcher = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+    launcher.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
+    launcher.set_update_inventory(
+        BTreeMap::from([(
+            AppId::parse("van-diesel").unwrap(),
+            AppVersion::parse("0.1.0").unwrap(),
+        )]),
+        BTreeSet::from([AppId::parse("van-diesel").unwrap(), AppId::parse("light-foot").unwrap()]),
+    );
+    open_app_info(&mut launcher);
+    launcher
+}
+
+#[test]
+fn app_info_update_states_match_reference_pictures() {
+    let icons = sample_icons();
+    let mut picture = Picture::new();
+
+    // 1. Checked manifest with available updates, Up to date + Revert, and Install row.
+    let mut available = update_test_launcher();
+    available.handle(
+        Event::UpdateManifestLoaded(Some(sample_update_manifest())),
+        Duration::from_secs(12),
+    );
+    draw_page(&available.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("app-info-available"));
+
+    // 2. Active download progress bar on Light Foot (40%).
+    let mut updating = update_test_launcher();
+    updating.handle(
+        Event::UpdateManifestLoaded(Some(sample_update_manifest())),
+        Duration::from_secs(12),
+    );
+    updating.handle(
+        Event::UpdatePoll {
+            active: true,
+            status: Some(UpdateStatus {
+                op: UpdateOp::App(AppId::parse("light-foot").unwrap()),
+                phase: UpdatePhase::Downloading,
+                percent: Some(40),
+                message: String::new(),
+            }),
+        },
+        Duration::from_secs(13),
+    );
+    draw_page(&updating.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("app-info-update"));
+
+    // 3. Offline check failure banner in footer with local Revert still active.
+    let mut offline = update_test_launcher();
+    offline.handle(
+        Event::UpdatePoll {
+            active: false,
+            status: Some(UpdateStatus {
+                op: UpdateOp::Check,
+                phase: UpdatePhase::Error,
+                percent: None,
+                message: "Could not reach update server.".to_owned(),
+            }),
+        },
+        Duration::from_secs(12),
+    );
+    draw_page(&offline.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("app-info-offline"));
 }
 
 fn sample_icons() -> BTreeMap<AppId, Image> {

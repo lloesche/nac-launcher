@@ -684,8 +684,12 @@ dependencies = [
  "nac-apps",
  "nac-dbus",
  "nac-draw",
+ "nac-http",
  "nac-launcher-setup",
  "nac-testbed",
+ "rcgen",
+ "ring",
+ "rustls",
  "serde",
  "toml",
 ]

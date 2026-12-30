@@ -12,4 +12,5 @@ pub mod portal;
 pub mod render;
 pub mod settings;
 pub mod units;
+pub mod update;
 pub mod view;

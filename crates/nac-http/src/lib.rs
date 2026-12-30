@@ -138,6 +138,17 @@ impl Config {
         self.root_store = Some(store);
         self
     }
+
+    /// Replaces the compiled-in `webpki-roots` with a single DER-encoded CA certificate (intended
+    /// for local test CAs).
+    pub fn with_der_root_cert(mut self, cert_der: Vec<u8>) -> Result<Self, Error> {
+        let mut store = RootCertStore::empty();
+        store
+            .add(rustls::pki_types::CertificateDer::from(cert_der))
+            .map_err(|err| Error::Tls(err.to_string()))?;
+        self.root_store = Some(store);
+        Ok(self)
+    }
 }
 
 /// Outgoing HTTPS/1.1 request.
