@@ -9,6 +9,7 @@
 //! stops making progress (e.g. for 10 seconds), [`TopScreen::is_stuck`] returns `true` so the
 //! main loop stops answering systemd's watchdog.
 
+use std::io::Write as _;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -22,20 +23,36 @@ use crate::types::DrawError;
 #[cfg(all(target_os = "linux", feature = "top-screen"))]
 pub(crate) const TOP_SURFACE_SIZE: (u32, u32) = (800, 480);
 
-/// Wakeup interval of the worker thread when polling for `RenderingAllowed` changes or retrying.
-const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Maximum number of backend reopenings allowed in one process lifetime.
+///
+/// Each EGL/window-manager reopen leaks ~15 MB inside the unit's window-manager library; after
+/// `MAX_REOPENS` reopenings the worker logs and exits so its heartbeat stops and systemd restarts
+/// the process with fresh memory.
+const MAX_REOPENS: u32 = 10;
 
-/// How long a visible view may remain applied without `RenderingAllowed` before re-applying.
+/// Timing parameters for the top-screen worker thread (overridden in fast unit tests).
+#[derive(Clone, Copy)]
 #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
-const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) struct WorkerTimings {
+    poll_interval: Duration,
+    permission_timeout: Duration,
+    reopen_backoff_min: Duration,
+    reopen_backoff_max: Duration,
+    apply_backoff_min: Duration,
+    apply_backoff_max: Duration,
+}
 
-/// Initial and maximum backoff between backend reopens after repeated `present()` failures.
-const REOPEN_BACKOFF_MIN: Duration = Duration::from_secs(1);
-const REOPEN_BACKOFF_MAX: Duration = Duration::from_secs(30);
-
-/// Initial and maximum backoff between `apply_view` retries.
-const APPLY_BACKOFF_MIN: Duration = Duration::from_millis(100);
-const APPLY_BACKOFF_MAX: Duration = Duration::from_secs(2);
+#[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
+impl WorkerTimings {
+    const DEFAULT: Self = Self {
+        poll_interval: Duration::from_millis(50),
+        permission_timeout: Duration::from_secs(5),
+        reopen_backoff_min: Duration::from_secs(1),
+        reopen_backoff_max: Duration::from_secs(30),
+        apply_backoff_min: Duration::from_millis(100),
+        apply_backoff_max: Duration::from_secs(2),
+    };
+}
 
 /// Logical view requested by the instrument cluster (CAN `0x2D7`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,11 +176,11 @@ impl TopScreen {
     /// Starts the real unit top-screen worker thread (EGL on display 2 + `WMDM` channel).
     #[cfg(all(target_os = "linux", feature = "top-screen"))]
     pub fn start() -> Self {
-        Self::start_with(crate::window_manager::UnitTopBackend::open, DEFAULT_PERMISSION_TIMEOUT)
+        Self::start_with(crate::window_manager::UnitTopBackend::open, WorkerTimings::DEFAULT)
     }
 
     #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
-    pub(crate) fn start_with<B, F>(open_backend: F, permission_timeout: Duration) -> Self
+    pub(crate) fn start_with<B, F>(open_backend: F, timings: WorkerTimings) -> Self
     where
         B: TopBackend,
         F: Fn() -> Result<B, TopScreenError> + Send + 'static,
@@ -185,7 +202,7 @@ impl TopScreen {
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("top-screen".into())
-            .spawn(move || worker_loop(worker_shared, open_backend, permission_timeout))
+            .spawn(move || worker_loop(worker_shared, open_backend, timings))
             .ok();
 
         Self { shared, record_buf: Canvas::new(0, 0), worker }
@@ -313,21 +330,21 @@ struct Session<B: TopBackend> {
 
 #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
 impl<B: TopBackend> Session<B> {
-    fn new(backend: B) -> Self {
+    fn new(backend: B, apply_backoff_min: Duration) -> Self {
         Self {
             backend,
             applied: None,
             last_epoch: None,
             disallowed_since: None,
             apply_retry_after: Instant::now(),
-            apply_backoff: APPLY_BACKOFF_MIN,
+            apply_backoff: apply_backoff_min,
             present_errors: 0,
         }
     }
 
-    fn reset_apply_backoff(&mut self) {
+    fn reset_apply_backoff(&mut self, apply_backoff_min: Duration) {
         self.apply_retry_after = Instant::now();
-        self.apply_backoff = APPLY_BACKOFF_MIN;
+        self.apply_backoff = apply_backoff_min;
     }
 }
 
@@ -335,11 +352,8 @@ impl<B: TopBackend> Session<B> {
 /// forgets stale pictures whenever the screen is hidden or the epoch advances, publishes state in
 /// one place per round, and never holds the `Shared` lock while calling or dropping the backend.
 #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
-fn worker_loop<B, F>(
-    shared: Arc<(Mutex<Shared>, Condvar)>,
-    open_backend: F,
-    permission_timeout: Duration,
-) where
+fn worker_loop<B, F>(shared: Arc<(Mutex<Shared>, Condvar)>, open_backend: F, timings: WorkerTimings)
+where
     B: TopBackend,
     F: Fn() -> Result<B, TopScreenError>,
 {
@@ -352,7 +366,8 @@ fn worker_loop<B, F>(
     let mut degraded: Option<String> = None;
     let mut unrecoverable_degraded = false;
     let mut open_retry_after = Instant::now();
-    let mut open_backoff = REOPEN_BACKOFF_MIN;
+    let mut open_backoff = timings.reopen_backoff_min;
+    let mut reopens: u32 = 0;
 
     let recycle = |buf: Option<Canvas>| {
         if let Some(b) = buf {
@@ -391,7 +406,7 @@ fn worker_loop<B, F>(
         if wanted != last_wanted {
             last_wanted = wanted;
             if let Some(ref mut sess) = session {
-                sess.reset_apply_backoff();
+                sess.reset_apply_backoff(timings.apply_backoff_min);
             }
         }
 
@@ -399,7 +414,7 @@ fn worker_loop<B, F>(
         if session.is_none() && !unrecoverable_degraded && Instant::now() >= open_retry_after {
             match open_backend() {
                 Ok(b) => {
-                    session = Some(Session::new(b));
+                    session = Some(Session::new(b, timings.apply_backoff_min));
                     if wanted == TopView::Hidden {
                         degraded = None;
                     }
@@ -410,7 +425,7 @@ fn worker_loop<B, F>(
                         unrecoverable_degraded = true;
                     } else {
                         open_retry_after = Instant::now() + open_backoff;
-                        open_backoff = (open_backoff * 2).min(REOPEN_BACKOFF_MAX);
+                        open_backoff = (open_backoff * 2).min(timings.reopen_backoff_max);
                     }
                 }
             }
@@ -426,7 +441,7 @@ fn worker_loop<B, F>(
                     Ok(()) => {
                         sess.applied = Some(wanted);
                         sess.disallowed_since = None;
-                        sess.reset_apply_backoff();
+                        sess.reset_apply_backoff(timings.apply_backoff_min);
                         forget_pictures(&mut latest_canvas, &mut shown_canvas);
                         // For a visible view, only a successful `present` clears `degraded` so
                         // health never flaps while permission is still missing.
@@ -440,7 +455,8 @@ fn worker_loop<B, F>(
                         forget_pictures(&mut latest_canvas, &mut shown_canvas);
                         degraded = Some(err.to_string());
                         sess.apply_retry_after = Instant::now() + sess.apply_backoff;
-                        sess.apply_backoff = (sess.apply_backoff * 2).min(APPLY_BACKOFF_MAX);
+                        sess.apply_backoff =
+                            (sess.apply_backoff * 2).min(timings.apply_backoff_max);
                     }
                 }
             }
@@ -454,10 +470,10 @@ fn worker_loop<B, F>(
 
                 if wanted != TopView::Hidden && !allowed {
                     let since = *sess.disallowed_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= permission_timeout {
+                    if since.elapsed() >= timings.permission_timeout {
                         sess.applied = None;
                         sess.disallowed_since = None;
-                        sess.reset_apply_backoff();
+                        sess.reset_apply_backoff(timings.apply_backoff_min);
                         degraded =
                             Some("window manager has not granted rendering permission".into());
                     }
@@ -477,7 +493,7 @@ fn worker_loop<B, F>(
                         match sess.backend.present(canvas) {
                             Ok(()) => {
                                 sess.present_errors = 0;
-                                open_backoff = REOPEN_BACKOFF_MIN;
+                                open_backoff = timings.reopen_backoff_min;
                                 degraded = None;
                                 let presented = latest_canvas.take();
                                 recycle(std::mem::replace(&mut shown_canvas, presented));
@@ -511,15 +527,24 @@ fn worker_loop<B, F>(
         if need_reopen {
             forget_pictures(&mut latest_canvas, &mut shown_canvas);
             drop(session.take());
+            if reopens >= MAX_REOPENS {
+                // Not `eprintln!`, which panics while the journal restarts.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "nac-draw: top screen reopened {MAX_REOPENS} times; stopping worker for restart"
+                );
+                return;
+            }
+            reopens += 1;
             open_retry_after = Instant::now() + open_backoff;
-            open_backoff = (open_backoff * 2).min(REOPEN_BACKOFF_MAX);
+            open_backoff = (open_backoff * 2).min(timings.reopen_backoff_max);
         }
 
         // 5. Wait briefly for the next frame, view change, or poll interval.
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.last_heartbeat = Instant::now();
         if !s.shutdown && s.pending.is_none() && s.wanted == wanted {
-            let _ = cvar.wait_timeout(s, WORKER_POLL_INTERVAL);
+            let _ = cvar.wait_timeout(s, timings.poll_interval);
         }
     }
 }
@@ -550,7 +575,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{DEFAULT_PERMISSION_TIMEOUT, TopBackend, TopScreen, TopScreenError, TopView};
+    use super::{MAX_REOPENS, TopBackend, TopScreen, TopScreenError, TopView, WorkerTimings};
     use crate::{Canvas, Color, Shape};
 
     const WHITE: Color = Color::rgb(0xff_ff_ff);
@@ -689,7 +714,7 @@ mod tests {
                 ctl2.open_calls.fetch_add(1, Ordering::AcqRel);
                 Ok(MockBackend { ctl: Arc::clone(&ctl2) })
             },
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
 
         screen.set_view(TopView::Full);
@@ -714,7 +739,7 @@ mod tests {
         let ctl2 = Arc::clone(&ctl);
         let mut screen = TopScreen::start_with(
             move || Ok(MockBackend { ctl: Arc::clone(&ctl2) }),
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
 
         screen.set_view(TopView::Full);
@@ -749,7 +774,10 @@ mod tests {
         let ctl2 = Arc::clone(&ctl);
         let mut screen = TopScreen::start_with(
             move || Ok(MockBackend { ctl: Arc::clone(&ctl2) }),
-            Duration::from_millis(100),
+            WorkerTimings {
+                permission_timeout: Duration::from_millis(100),
+                ..WorkerTimings::DEFAULT
+            },
         );
 
         screen.set_view(TopView::Full);
@@ -790,7 +818,7 @@ mod tests {
                 ctl2.open_calls.fetch_add(1, Ordering::AcqRel);
                 Ok(MockBackend { ctl: Arc::clone(&ctl2) })
             },
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
 
         screen.set_view(TopView::Full);
@@ -824,7 +852,7 @@ mod tests {
                 ctl2.open_calls.fetch_add(1, Ordering::AcqRel);
                 Ok(MockBackend { ctl: Arc::clone(&ctl2) })
             },
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
 
         screen.set_view(TopView::Full);
@@ -859,7 +887,7 @@ mod tests {
         let ctl2 = Arc::clone(&ctl);
         let screen = TopScreen::start_with(
             move || Ok(MockBackend { ctl: Arc::clone(&ctl2) }),
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
 
         let t0 = Instant::now();
@@ -883,7 +911,7 @@ mod tests {
                     detail: "not found".into(),
                 })
             },
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
         assert!(wait_until(Duration::from_secs(1), || screen.health().is_some()));
         assert_eq!(screen.canvas_size(), None);
@@ -898,7 +926,7 @@ mod tests {
         let ctl2 = Arc::clone(&ctl);
         let screen = TopScreen::start_with(
             move || Ok(MockBackend { ctl: Arc::clone(&ctl2) }),
-            DEFAULT_PERMISSION_TIMEOUT,
+            WorkerTimings::DEFAULT,
         );
 
         screen.set_view(TopView::Full);
@@ -911,5 +939,42 @@ mod tests {
             "Drop hung for {:?} on stuck worker",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn reopen_cap_stops_worker_after_ten_reopens_so_is_stuck_fires() {
+        let ctl = MockControl::new();
+        ctl.present_fail_count.store(usize::MAX, Ordering::Release);
+        let ctl2 = Arc::clone(&ctl);
+        let timings = WorkerTimings {
+            poll_interval: Duration::from_millis(5),
+            permission_timeout: Duration::from_secs(5),
+            reopen_backoff_min: Duration::from_millis(1),
+            reopen_backoff_max: Duration::from_millis(2),
+            apply_backoff_min: Duration::from_millis(1),
+            apply_backoff_max: Duration::from_millis(2),
+        };
+        let mut screen = TopScreen::start_with(
+            move || {
+                ctl2.open_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(MockBackend { ctl: Arc::clone(&ctl2) })
+            },
+            timings,
+        );
+
+        screen.set_view(TopView::Full);
+        // Feed frames until the worker hits `MAX_REOPENS` and exits.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            let _ = screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE));
+            if screen.is_stuck(Duration::from_millis(80)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // 1 initial open + MAX_REOPENS (10) reopenings = 11 total opens, then worker stops.
+        assert_eq!(ctl.open_calls.load(Ordering::Acquire), (MAX_REOPENS + 1) as usize);
+        assert!(screen.is_stuck(Duration::from_millis(80)));
     }
 }
