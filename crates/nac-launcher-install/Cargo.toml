@@ -1,0 +1,17 @@
+[package]
+name = "nac-launcher-install"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Installs, updates, checks, and removes the NAC launcher on a head unit over SSH"
+
+[dependencies]
+nac-ssh = { git = "https://github.com/lloesche/nactwin", rev = "4e4f6440" }
+
+[dev-dependencies]
+nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "4e4f6440" }
+
+[lints]
+workspace = true

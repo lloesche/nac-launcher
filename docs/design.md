@@ -12,6 +12,7 @@ What runs on the unit, and what happens when something goes wrong. What an app l
 | `crates/nac-app` | unit | the library for apps: the loop, health, the car, the screens |
 | `crates/nac-launcher` | unit | the launcher, built on the three above |
 | `crates/nac-launcher-install` | PC | installs and removes the launcher over SSH |
+| `crates/nac-launcher-setup` | unit | small static program copied and run by `nac-launcher-install` |
 | `apps/start-stop-stopper` | unit | switches Stop and Start off |
 | `apps/van-diesel` | unit | racing dashboard on the top screen |
 | `apps/light-foot` | unit | eco dashboard on the top screen |

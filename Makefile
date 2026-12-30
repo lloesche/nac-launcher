@@ -1,10 +1,11 @@
 # nac-launcher
 #
-#   make          build the programs for the unit
-#   make test     run all host tests
-#   make check    formatting, lints (host and unit targets) and tests
-#   make glibc    fetch the reproducible Debian 12 armel glibc 2.36 runtime and sysroot
-#   make clean    remove build artefacts
+#   make            build the programs for the unit
+#   make installer  build nac-launcher-setup (ARMv7) and nac-launcher-install with it embedded
+#   make test       run all host tests
+#   make check      formatting, lints (host and unit targets) and tests
+#   make glibc      fetch the reproducible Debian 12 armel glibc 2.36 runtime and sysroot
+#   make clean      remove build artefacts
 #
 # Machine-specific settings (toolchain, cache and temp paths) may go in an untracked local.mk.
 
@@ -13,13 +14,19 @@
 -include local.mk
 
 CARGO ?= cargo
+TARGET_DIR := $(abspath $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target))
 MUSL_TARGET := armv7-unknown-linux-musleabi
 GNU_TARGET := armv7-unknown-linux-gnueabi
+SETUP_BIN := $(TARGET_DIR)/$(MUSL_TARGET)/release/nac-launcher-setup
 
-.PHONY: all test lint check glibc clean
+.PHONY: all installer test lint check glibc clean
 
 all:
 	$(CARGO) build --release --locked -p start-stop-stopper --target $(MUSL_TARGET)
+
+installer:
+	$(CARGO) build --release --locked -p nac-launcher-setup --target $(MUSL_TARGET)
+	NAC_LAUNCHER_SETUP="$(SETUP_BIN)" $(CARGO) build --release --locked -p nac-launcher-install
 
 test:
 	$(CARGO) test --release --locked --workspace

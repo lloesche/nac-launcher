@@ -4,6 +4,8 @@ members = [
     "crates/nac-dbus",
     "crates/nac-app",
     "crates/nac-draw",
+    "crates/nac-launcher-install",
+    "crates/nac-launcher-setup",
     "apps/start-stop-stopper",
 ]
 
