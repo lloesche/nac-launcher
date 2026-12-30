@@ -1,12 +1,12 @@
 //! Live integration tests on an emulated NAC head unit via `nac-testbed`.
 //!
 //! Requires a prepared read-only base machine whose `/` is read-only (`NACTWIN_TEST_MACHINE`),
-//! a built ARMv7 `nac-launcher-setup` (`NAC_LAUNCHER_SETUP`), and a stand-in ARMv7 launcher binary
-//! that claims `conn.brw.Browser1000000` and answers `WATCHDOG=1` (`NAC_TEST_LAUNCHER`):
+//! a built ARMv7 `nac-launcher-setup` (`NAC_LAUNCHER_SETUP`), and a working ARMv7 `nac-launcher`
+//! binary (`NAC_TEST_LAUNCHER`):
 //!
 //! ```text
 //! NACTWIN_TEST_MACHINE=... NAC_LAUNCHER_SETUP=... NAC_TEST_LAUNCHER=... \
-//!   cargo test -p nac-launcher-install --test live -- --ignored --nocapture --test-threads=1
+//!   cargo test --release --locked -p nac-launcher-install --test live -- --ignored --nocapture --test-threads=1
 //! ```
 
 use std::env;
@@ -14,7 +14,21 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use nac_launcher_setup::bundle::encode_bundle;
 use nac_testbed::{Options, TestUnit};
+
+fn test_bundle(launcher: &[u8]) -> Vec<u8> {
+    encode_bundle(&[
+        ("launcher/nac-launcher", 0o755, launcher),
+        ("launcher/glibc/ld-linux.so.3", 0o755, b"ld-test-v1"),
+        (
+            "apps/start-stop-stopper/app.toml",
+            0o644,
+            b"id = \"start-stop-stopper\"\nversion = \"0.1.0\"\nname = \"Stop\"\nprogram = \"sss\"\nkind = \"task\"\n",
+        ),
+        ("apps/start-stop-stopper/sss", 0o755, b"sss-v1"),
+    ])
+}
 
 fn start_unit() -> TestUnit {
     TestUnit::start_with(Options { boot_timeout: Duration::from_secs(300), ..Options::default() })
@@ -31,7 +45,7 @@ fn required_binary(var: &str) -> Vec<u8> {
 
 fn root_mount_mode(unit: &TestUnit) -> String {
     let out = unit
-        .exec("awk '$2 == \"/\" { print $4 }' /proc/mounts | tail -n 1", Duration::from_secs(10))
+        .exec("awk '$2 == \"/\" { print $4 }' /proc/mounts | tail -n 1", Duration::from_secs(30))
         .expect("read /proc/mounts");
     assert_eq!(out.exit_code, 0, "stdout: {}", out.stdout);
     let opts = out.stdout.trim();
@@ -68,7 +82,7 @@ fn wm_md5(unit: &TestUnit) -> String {
     out.stdout.trim().to_owned()
 }
 
-fn wait_for_status(unit: &TestUnit, setup_bin: &[u8], expected: &str, msg: &str) {
+fn wait_for_status(unit: &TestUnit, setup_bin: &[u8], expected: &str, msg: &str) -> String {
     unit.put_bytes(setup_bin, "/tmp/setup-status", 0o700, Duration::from_secs(30))
         .expect("upload setup for status poll");
     let out = unit
@@ -82,6 +96,7 @@ fn wait_for_status(unit: &TestUnit, setup_bin: &[u8], expected: &str, msg: &str)
         })
         .expect(msg);
     assert!(out.contains(expected), "{msg}:\n{out}");
+    out
 }
 
 #[test]
@@ -89,22 +104,37 @@ fn wait_for_status(unit: &TestUnit, setup_bin: &[u8], expected: &str, msg: &str)
 fn read_only_root_install_reboot_status_uninstall_reboot() {
     let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
     let launcher_bin = required_binary("NAC_TEST_LAUNCHER");
+    let bundle = test_bundle(&launcher_bin);
 
     let mut unit = start_unit();
     let orig_wm_md5 = wm_md5(&unit);
 
+    // Seed a third-party user app without `.bundled` plus its settings to verify `uninstall`
+    // preserves both while removing bundled apps and their settings.
+    let seed_user = unit
+        .exec(
+            "mkdir -p /mnt/mmc_ovip_rw/apps/user-custom-0.1.0.app /mnt/mmc_ovip_rw/settings && \
+             printf 'id = \"user-custom\"\\nversion = \"0.1.0\"\\nname = \"User\"\\nprogram = \"u\"\\nkind = \"task\"\\n' \
+               >/mnt/mmc_ovip_rw/apps/user-custom-0.1.0.app/app.toml && \
+             printf 'k = 1\\n' >/mnt/mmc_ovip_rw/settings/user-custom.toml && sync",
+            Duration::from_secs(15),
+        )
+        .expect("seed user app");
+    assert_eq!(seed_user.exit_code, 0);
+
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("upload nac-launcher-setup");
-    unit.put_bytes(&launcher_bin, "/tmp/test-launcher", 0o755, Duration::from_secs(30))
-        .expect("upload test launcher");
+    unit.put_bytes(&bundle, "/tmp/test-bundle.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload test bundle");
 
-    // 1. Verify / is read-only, install, and verify / is read-only again.
+    // 1. Verify / is read-only, install, verify / is read-only again, ld-linux.so.3 is +x, and
+    //    bundled app is installed with `.bundled`.
     ensure_root_ro(&unit);
     let out = unit
         .exec(
             &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/test-launcher",
-                launcher_bin.len()
+                "/tmp/nac-launcher-setup-live install {} </tmp/test-bundle.nacb",
+                bundle.len()
             ),
             Duration::from_secs(120),
         )
@@ -112,19 +142,30 @@ fn read_only_root_install_reboot_status_uninstall_reboot() {
     assert_eq!(out.exit_code, 0, "install failed:\n{}", out.stdout);
     assert!(out.stdout.contains("DONE ok wm=1"), "stdout:\n{}", out.stdout);
     assert_eq!(root_mount_mode(&unit), "ro", "/ must be read-only again after install");
+    let check_bundle = unit
+        .exec(
+            "test -x /mnt/mmc_ovip_rw/launcher/glibc/ld-linux.so.3 && \
+             test -f /mnt/mmc_ovip_rw/apps/start-stop-stopper-0.1.0.app/.bundled && \
+             test -x /mnt/mmc_ovip_rw/apps/start-stop-stopper-0.1.0.app/sss",
+            Duration::from_secs(10),
+        )
+        .expect("check deployed bundle");
+    assert_eq!(check_bundle.exit_code, 0, "deployed bundle modes/files check failed");
     let swapped_wm_md5 = wm_md5(&unit);
     assert_ne!(swapped_wm_md5, orig_wm_md5, "windowmanager.conf should have swapped priorities");
 
-    // 2. Reboot and check status: launcher must start at boot, windowmanager.conf stays swapped.
+    // 2. Reboot and check status: launcher must start at boot, report its version, and keep
+    //    windowmanager.conf swapped.
     unit.reboot().expect("reboot after install");
-    wait_for_status(
+    let st_out = wait_for_status(
         &unit,
         &setup_bin,
         "STATUS state=installed running=yes wm=swapped writable=no",
         "launcher should reach running=yes after reboot",
     );
+    assert!(st_out.contains("ver="), "status should report launcher version:\n{st_out}");
 
-    // 3. Verify / is read-only, uninstall, and verify / is read-only again.
+    // 3. Verify / is read-only, uninstall, and verify bundled app is gone while user app stays.
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("re-upload setup before uninstall");
     ensure_root_ro(&unit);
@@ -139,6 +180,17 @@ fn read_only_root_install_reboot_status_uninstall_reboot() {
         orig_wm_md5,
         "windowmanager.conf must be byte-for-byte original after uninstall"
     );
+    let check_apps = unit
+        .exec(
+            "test ! -e /mnt/mmc_ovip_rw/apps/start-stop-stopper-0.1.0.app && \
+             test ! -e /mnt/mmc_ovip_rw/settings/start-stop-stopper.toml && \
+             test ! -e /mnt/mmc_ovip_rw/settings/launcher.toml && \
+             test -f /mnt/mmc_ovip_rw/apps/user-custom-0.1.0.app/app.toml && \
+             test -f /mnt/mmc_ovip_rw/settings/user-custom.toml",
+            Duration::from_secs(10),
+        )
+        .expect("check apps after uninstall");
+    assert_eq!(check_apps.exit_code, 0, "bundled app should be gone and user app kept");
 
     // 4. Reboot again and verify the original browser comes up cleanly.
     unit.reboot().expect("reboot after uninstall");
@@ -155,13 +207,12 @@ fn read_only_root_install_reboot_status_uninstall_reboot() {
 fn interrupted_states_recover_on_install_and_uninstall() {
     let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
     let launcher_bin = required_binary("NAC_TEST_LAUNCHER");
+    let bundle = test_bundle(&launcher_bin);
 
     let mut unit = start_unit();
     let orig_wm_md5 = wm_md5(&unit);
     ensure_root_ro(&unit);
 
-    // Create a half-finished state by hand: leftover temp files + swapped windowmanager.conf
-    // without a drop-in, then reboot.
     let seed = unit
         .exec(
             "mount -o remount,rw / && \
@@ -175,28 +226,33 @@ fn interrupted_states_recover_on_install_and_uninstall() {
         .expect("seed interrupted state");
     assert_eq!(seed.exit_code, 0, "seed failed: {}", seed.stdout);
 
-    // Reboot, then recover with `install`: temp files gone, launcher running, / back to ro.
     unit.reboot().expect("reboot with interrupted state");
     ensure_root_ro(&unit);
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("upload setup");
-    unit.put_bytes(&launcher_bin, "/tmp/test-launcher", 0o755, Duration::from_secs(30))
-        .expect("upload launcher");
+    unit.put_bytes(&bundle, "/tmp/test-bundle.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload bundle");
     let iout = unit
         .exec(
             &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/test-launcher",
-                launcher_bin.len()
+                "/tmp/nac-launcher-setup-live install {} </tmp/test-bundle.nacb",
+                bundle.len()
             ),
-            Duration::from_secs(120),
+            Duration::from_secs(180),
         )
         .expect("install from interrupted state");
     assert_eq!(iout.exit_code, 0, "install recovery failed:\n{}", iout.stdout);
     assert_eq!(root_mount_mode(&unit), "ro");
     assert_no_leftovers(&unit);
+    let check_installed = unit
+        .exec(
+            "test -x /mnt/mmc_ovip_rw/launcher/glibc/ld-linux.so.3 && \
+             test -f /mnt/mmc_ovip_rw/apps/start-stop-stopper-0.1.0.app/.bundled",
+            Duration::from_secs(10),
+        )
+        .expect("check bundle after recovery install");
+    assert_eq!(check_installed.exit_code, 0, "bundle files missing after recovery install");
 
-    // Now seed the half-finished state again (remove drop-in, leave swapped wm + temp files),
-    // reboot, and recover with `uninstall`: temp files gone, original wm byte-for-byte, / ro.
     let seed2 = unit
         .exec(
             "mount -o remount,rw / && \
@@ -220,6 +276,14 @@ fn interrupted_states_recover_on_install_and_uninstall() {
     assert_eq!(root_mount_mode(&unit), "ro");
     assert_eq!(wm_md5(&unit), orig_wm_md5);
     assert_no_leftovers(&unit);
+    let check_cleaned = unit
+        .exec(
+            "test ! -e /mnt/mmc_ovip_rw/launcher && \
+             test ! -e /mnt/mmc_ovip_rw/apps/start-stop-stopper-0.1.0.app",
+            Duration::from_secs(10),
+        )
+        .expect("check bundle removed after recovery uninstall");
+    assert_eq!(check_cleaned.exit_code, 0, "bundle files remained after recovery uninstall");
 }
 
 #[test]
@@ -227,14 +291,15 @@ fn interrupted_states_recover_on_install_and_uninstall() {
 fn power_cut_during_writable_phase_recovers_cleanly() {
     let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
     let launcher_bin = required_binary("NAC_TEST_LAUNCHER");
+    let bundle = test_bundle(&launcher_bin);
 
     let mut unit = start_unit();
     let orig_wm_md5 = wm_md5(&unit);
 
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("upload nac-launcher-setup");
-    unit.put_bytes(&launcher_bin, "/tmp/test-launcher", 0o755, Duration::from_secs(30))
-        .expect("upload test launcher");
+    unit.put_bytes(&bundle, "/tmp/test-bundle.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload test bundle");
     ensure_root_ro(&unit);
 
     // The writable phase is short, so the loop that waits for it starts no other program.
@@ -242,7 +307,7 @@ fn power_cut_during_writable_phase_recovers_cleanly() {
         .exec(
             &format!(
                 r#"(
-                (exec /tmp/nac-launcher-setup-live install {} </tmp/test-launcher >/tmp/inst.log 2>&1) &
+                (exec /tmp/nac-launcher-setup-live install {} </tmp/test-bundle.nacb >/tmp/inst.log 2>&1) &
                 pid=$!
                 root_is_writable() {{
                     while read -r _ at _ options _; do
@@ -258,7 +323,7 @@ fn power_cut_during_writable_phase_recovers_cleanly() {
                 done
                 echo MISSED; cat /tmp/inst.log; exit 1
                 )"#,
-                launcher_bin.len()
+                bundle.len()
             ),
             Duration::from_secs(120),
         )
@@ -267,8 +332,6 @@ fn power_cut_during_writable_phase_recovers_cleanly() {
     assert!(start.stdout.contains("FROZEN_RW"), "stdout:\n{}", start.stdout);
     unit.cut_power().expect("cut power during writable phase");
 
-    // Reboot against the same storage overlay, verify /etc/windowmanager.conf is intact, and
-    // verify uninstall recovers cleanly back to original state with / read-only.
     unit.reboot().expect("reboot after power cut");
     let wm_check = unit
         .exec(
@@ -288,6 +351,14 @@ fn power_cut_during_writable_phase_recovers_cleanly() {
     assert_eq!(root_mount_mode(&unit), "ro", "/ must be read-only after recovery");
     assert_eq!(wm_md5(&unit), orig_wm_md5, "windowmanager.conf must be restored byte-for-byte");
     assert_no_leftovers(&unit);
+    let check_cleaned = unit
+        .exec(
+            "test ! -e /mnt/mmc_ovip_rw/launcher && \
+             test ! -e /mnt/mmc_ovip_rw/apps/start-stop-stopper-0.1.0.app",
+            Duration::from_secs(10),
+        )
+        .expect("check bundle removed after power-cut uninstall");
+    assert_eq!(check_cleaned.exit_code, 0, "bundle files remained after power-cut uninstall");
 }
 
 /// Minimal 96-byte static 32-bit ARM EABI ELF that executes `_exit(1)` (`mov r0,#1; mov r7,#1; svc 0`).
@@ -328,16 +399,20 @@ fn update_good_and_broken_restores_previous_launcher() {
     let mut v2 = v1.clone();
     v2.extend_from_slice(b"v2-pad");
 
+    let b1 = test_bundle(&v1);
+    let b2 = test_bundle(&v2);
+    let b_bad = test_bundle(ARM_EXIT_1_ELF);
+
     let unit = start_unit();
     ensure_root_ro(&unit);
 
     // 1. First install (v1).
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("upload setup");
-    unit.put_bytes(&v1, "/tmp/launcher-v1", 0o755, Duration::from_secs(30)).expect("upload v1");
+    unit.put_bytes(&b1, "/tmp/bundle-v1.nacb", 0o644, Duration::from_secs(30)).expect("upload b1");
     let out1 = unit
         .exec(
-            &format!("/tmp/nac-launcher-setup-live install {} </tmp/launcher-v1", v1.len()),
+            &format!("/tmp/nac-launcher-setup-live install {} </tmp/bundle-v1.nacb", b1.len()),
             Duration::from_secs(120),
         )
         .expect("install v1");
@@ -347,10 +422,10 @@ fn update_good_and_broken_restores_previous_launcher() {
     // 2. Good update (v2): succeeds without remounting / and updates the binary on eMMC.
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("re-upload setup");
-    unit.put_bytes(&v2, "/tmp/launcher-v2", 0o755, Duration::from_secs(30)).expect("upload v2");
+    unit.put_bytes(&b2, "/tmp/bundle-v2.nacb", 0o644, Duration::from_secs(30)).expect("upload b2");
     let out2 = unit
         .exec(
-            &format!("/tmp/nac-launcher-setup-live install {} </tmp/launcher-v2", v2.len()),
+            &format!("/tmp/nac-launcher-setup-live install {} </tmp/bundle-v2.nacb", b2.len()),
             Duration::from_secs(120),
         )
         .expect("update to v2");
@@ -369,14 +444,11 @@ fn update_good_and_broken_restores_previous_launcher() {
     // 3. Broken update (exits 1): fails and restores v2 automatically.
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
         .expect("re-upload setup for broken update");
-    unit.put_bytes(ARM_EXIT_1_ELF, "/tmp/launcher-bad", 0o755, Duration::from_secs(30))
-        .expect("upload broken binary");
+    unit.put_bytes(&b_bad, "/tmp/bundle-bad.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload broken bundle");
     let out3 = unit
         .exec(
-            &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/launcher-bad",
-                ARM_EXIT_1_ELF.len()
-            ),
+            &format!("/tmp/nac-launcher-setup-live install {} </tmp/bundle-bad.nacb", b_bad.len()),
             Duration::from_secs(120),
         )
         .expect("broken update");

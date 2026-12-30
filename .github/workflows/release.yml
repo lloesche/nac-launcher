@@ -1,0 +1,289 @@
+name: Release
+
+# Builds ready-to-use `nac-launcher-install` downloads for Windows, Linux (x86_64 and arm64), and
+# macOS (arm64 and x86_64), all embedding the exact same ARMv7 unit bundle built once on Linux.
+#
+# - A push to `main` publishes the latest downloads as the pre-release `latest`, in place of the
+#   previous one, and uploads a hash-named glibc/libgcc source archive to the `sources` pre-release
+#   whenever `scripts/glibc-bookworm-sources.sha256` changes.
+# - A tag `v<version>` publishes them as a release of its own, with the glibc/libgcc sources
+#   attached directly.
+#
+# A branch named `<someone>/release` tries the full build without publishing.
+on:
+  push:
+    branches: [main, '*/release']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: Checks
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  arm-bundle:
+    name: ARMv7 unit bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+      release_tag: ${{ steps.name.outputs.release_tag }}
+      has_sources: ${{ steps.sources.outputs.has_sources }}
+      sources_archive: ${{ steps.sources.outputs.sources_archive }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Name the downloads
+        id: name
+        run: |
+          name=${GITHUB_SHA::7}
+          release_tag=
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            name=$GITHUB_REF_NAME
+            release_tag=$GITHUB_REF_NAME
+            version=$(bash release/pack.sh version)
+            [ "$name" = "v$version" ] || {
+              echo "::error::The tag is $name, but Cargo.toml has version $version"
+              exit 1
+            }
+          fi
+          echo "name=$name" >>"$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >>"$GITHUB_OUTPUT"
+      - name: Install Rust
+        run: |
+          toolchain=$(cat rust-version)
+          rustup toolchain install "$toolchain" --no-self-update --profile minimal \
+            --target armv7-unknown-linux-musleabi \
+            --target armv7-unknown-linux-gnueabi
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$GITHUB_ENV"
+      - name: Build ARMv7 setup program, unit bundle, and crate licences
+        env:
+          NAC_RELEASE_TAG: ${{ steps.name.outputs.release_tag }}
+        run: |
+          make glibc
+          make zig
+          make bundle
+          mkdir -p arm-out
+          cp target/armv7-unknown-linux-musleabi/release/nac-launcher-setup arm-out/
+          cp -R target/bundle arm-out/bundle
+          python3 release/app-licenses.py $(bash release/bundle.sh license-specs) \
+            >arm-out/unit-crates.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: arm-bundle
+          path: arm-out
+          if-no-files-found: error
+          retention-days: 7
+      - name: Fetch Debian glibc and gcc-12 sources when needed
+        id: sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          archive=$(bash release/pack.sh sources-archive)
+          echo "sources_archive=$archive" >>"$GITHUB_OUTPUT"
+          need_sources=0
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            need_sources=1
+          elif [ "$GITHUB_REF" = refs/heads/main ]; then
+            if ! gh release view sources --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$archive"; then
+              need_sources=1
+            fi
+          fi
+          mkdir -p sources-out
+          if [ "$need_sources" = 1 ]; then
+            bash scripts/fetch-glibc-sources.sh "sources-out/$archive"
+            echo "has_sources=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "has_sources=false" >>"$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.sources.outputs.has_sources == 'true'
+        with:
+          name: glibc-sources
+          path: sources-out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  installer:
+    name: ${{ matrix.name }}
+    needs: arm-bundle
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Windows x86_64, runner: windows-2025, shell: 'msys2 {0}', system: windows-x86_64, target: x86_64-pc-windows-gnu, ext: '.exe' }
+          - { name: Linux x86_64, runner: ubuntu-24.04, shell: bash, system: linux-x86_64, target: x86_64-unknown-linux-gnu, ext: '' }
+          - { name: Linux arm64, runner: ubuntu-24.04-arm, shell: bash, system: linux-aarch64, target: aarch64-unknown-linux-gnu, ext: '' }
+          - { name: macOS arm64 + x86_64, runner: macos-15, shell: bash, system: macos, target: '', ext: '' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      NAME: ${{ needs.arm-bundle.outputs.name }}
+      NAC_RELEASE_TAG: ${{ needs.arm-bundle.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        if: runner.os == 'Windows'
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make mingw-w64-ucrt-x86_64-python zip
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: arm-bundle
+          path: arm-bundle
+      - name: Install Rust
+        run: |
+          toolchain=$(cat rust-version)
+          settings=$GITHUB_ENV
+          extra_targets=
+          if [ "$RUNNER_OS" = Windows ]; then
+            toolchain=$toolchain-x86_64-pc-windows-gnu
+            settings=$(cygpath -u "$settings")
+          elif [ "${{ matrix.system }}" = macos ]; then
+            extra_targets="--target aarch64-apple-darwin --target x86_64-apple-darwin"
+          fi
+          rustup toolchain install "$toolchain" --no-self-update --profile minimal $extra_targets
+          echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$settings"
+      - name: Build and pack installer
+        run: |
+          setup_path="$PWD/arm-bundle/nac-launcher-setup"
+          bundle_path="$PWD/arm-bundle/bundle"
+          if [ "$RUNNER_OS" = Windows ]; then
+            setup_path="$(cygpath -m "$setup_path")"
+            bundle_path="$(cygpath -m "$bundle_path")"
+          fi
+          export NAC_LAUNCHER_SETUP="$setup_path"
+          export NAC_LAUNCHER_BUNDLE="$bundle_path"
+          licenses="$PWD/arm-bundle/bundle/launcher/glibc/LICENSES"
+          unit_crates="$PWD/arm-bundle/unit-crates.txt"
+          if [ "${{ matrix.system }}" = macos ]; then
+            cargo build --release --locked -p nac-launcher-install --target aarch64-apple-darwin
+            cargo build --release --locked -p nac-launcher-install --target x86_64-apple-darwin
+            target/aarch64-apple-darwin/release/nac-launcher-install --version
+            python3 release/app-licenses.py aarch64-apple-darwin:nac-launcher-install >installer-crates-arm64.txt
+            python3 release/app-licenses.py x86_64-apple-darwin:nac-launcher-install >installer-crates-x86_64.txt
+            bash release/pack.sh pack "$NAME" macos-aarch64 target/aarch64-apple-darwin/release/nac-launcher-install "$licenses" "$unit_crates" installer-crates-arm64.txt out
+            bash release/pack.sh pack "$NAME" macos-x86_64 target/x86_64-apple-darwin/release/nac-launcher-install "$licenses" "$unit_crates" installer-crates-x86_64.txt out
+          else
+            bin="target/release/nac-launcher-install${{ matrix.ext }}"
+            cargo build --release --locked -p nac-launcher-install
+            "$bin" --version
+            python3 release/app-licenses.py "${{ matrix.target }}:nac-launcher-install" >installer-crates.txt
+            bash release/pack.sh pack "$NAME" "${{ matrix.system }}" "$bin" "$licenses" "$unit_crates" installer-crates.txt out
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.system }}
+          path: out
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish
+    needs: [arm-bundle, installer, checks]
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # The only job that may write, and it runs nothing from the repository.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      HAS_SOURCES: ${{ needs.arm-bundle.outputs.has_sources }}
+      SOURCES_ARCHIVE: ${{ needs.arm-bundle.outputs.sources_archive }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          pattern: installer-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.HAS_SOURCES == 'true'
+        with:
+          name: glibc-sources
+          path: sources
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/nac-launcher-*
+      - name: Upload hash-named sources archive if needed
+        if: github.ref == 'refs/heads/main' && env.HAS_SOURCES == 'true'
+        run: |
+          if gh release view sources >/dev/null 2>&1; then
+            gh release upload sources "sources/$SOURCES_ARCHIVE"
+          else
+            gh release create sources "sources/$SOURCES_ARCHIVE" \
+              --prerelease --target "$GITHUB_SHA" \
+              --title "Corresponding sources (glibc and libgcc)" \
+              --notes "Debian 12 (bookworm) armel corresponding source packages for the bundled runtime."
+          fi
+      - name: Assemble release files and SHA256SUMS
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ -f "sources/$SOURCES_ARCHIVE" ]; then
+            cp "sources/$SOURCES_ARCHIVE" out/
+          fi
+          cd out
+          sha256sum -- * >SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish release
+        run: |
+          cat >notes.md <<'END'
+          Ready-to-use `nac-launcher-install` downloads with the launcher, unit runtime, and
+          bundled apps embedded.
+
+          Licences and `SOURCES.txt` are included in every archive.
+          END
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$GITHUB_REF_NAME" out/* --verify-tag \
+              --title "nac-launcher $GITHUB_REF_NAME" --notes-file notes.md
+          else
+            draft="latest-staging-${GITHUB_SHA::7}"
+            gh release create "$draft" out/* --draft --prerelease --target "$GITHUB_SHA" \
+              --title "Latest build" --notes-file notes.md
+            gh release delete latest --yes --cleanup-tag || echo "there was none yet"
+            promoted=0
+            for attempt in 1 2 3 4 5; do
+              if gh release edit "$draft" --draft=false --tag latest --prerelease; then
+                promoted=1
+                break
+              fi
+              echo "promote attempt $attempt failed; retrying in 5s"
+              sleep 5
+            done
+            [ "$promoted" = 1 ] || { echo "failed to promote $draft to latest" >&2; exit 1; }
+            for old in $(gh release list --limit 20 --json tagName,isDraft \
+              --jq '.[] | select(.isDraft and (.tagName | startswith("latest-staging-"))) | .tagName'); do
+              gh release delete "$old" --yes || true
+            done
+          fi
+
+  pages:
+    name: Update GitHub Pages
+    needs: publish
+    if: github.ref_type == 'tag'
+    uses: ./.github/workflows/pages.yml
+    permissions:
+      contents: read
+      pages: write
+      id-token: write

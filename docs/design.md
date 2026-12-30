@@ -353,6 +353,30 @@ There is no `Restart=`: the unit's browser factory already starts this service a
 two that do so get in each other's way. The start limit ends that loop if the launcher can't run at
 all. The button is grey then, and the unit is otherwise as always.
 
+### Installing and updating
+
+`nac-launcher-install` is a single PC program that embeds both `nac-launcher-setup` (a static ARMv7
+binary copied to `/tmp` over SSH and removed on exit) and the unit bundle (`launcher/nac-launcher`,
+`launcher/glibc/`, and bundled `apps/<id>/`).
+
+- **Bundled vs user apps.** Every bundled app folder carries a `.bundled` marker containing its own
+  app id (`<id>\n`). A folder without a matching marker is treated as user-installed: `install`
+  leaves it untouched with a warning if an id collides, and `uninstall` keeps it and its settings.
+- **Staging and order.** `install` removes any leftover `.stage` folder before checking free space,
+  streams the bundle into `/mnt/mmc_ovip_rw/launcher/.stage/`, and verifies the full length before
+  changing anything. Changed `glibc/` is swapped into place and changed bundled apps are installed
+  via `nac-apps` (`.stg` → `.app`, moving the previous version to `.bak`; unchanged folders are
+  skipped). Retired bundled apps are stopped (`nac-app-<id>.service`) and removed in all three slot
+  forms (`.app`, `.bak`, `.stg`), then `nac-launcher` is placed and the two system-partition files
+  are updated in one read-write window.
+- **Uninstall and rollback.** `uninstall` restores the system partition first, checks that the
+  original browser runs, stops each bundled app service, removes `launcher/`, all bundled app
+  folders (`.app`, `.bak`, `.stg`, deleting `.bundled` last so an interrupted removal is still
+  recognised on retry), and their `/mnt/mmc_ovip_rw/settings/<id>.toml` files plus
+  `settings/launcher.toml`; user apps and their settings stay. A failed update rolls back to the
+  previous `nac-launcher`; a failed first install reverts the system partition and cleans up the
+  newly placed launcher, runtime, and bundled apps.
+
 ### When things go wrong
 
 | What | Then |

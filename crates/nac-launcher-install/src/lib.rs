@@ -1,14 +1,13 @@
 //! Installs, updates, checks, and removes the NAC launcher over SSH.
 //!
-//! Copies the embedded static ARMv7 `nac-launcher-setup` program to `/tmp` on the unit, runs it
-//! over SSH with a wall-clock timeout, and removes it on exit.
+//! Copies the embedded static ARMv7 `nac-launcher-setup` program to `/tmp` on the unit, streams
+//! the embedded unit bundle (`launcher/nac-launcher`, `launcher/glibc/`, and bundled `apps/`),
+//! runs it over SSH with a wall-clock timeout, and removes the setup program on exit.
 
 pub mod cli;
 pub mod protocol;
 
-use std::fs;
 use std::io::Write;
-use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nac_ssh::{Address, RunOutcome};
@@ -21,10 +20,17 @@ const SETUP: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/setu
 #[cfg(not(embedded_setup))]
 const SETUP: Option<&[u8]> = None;
 
+/// Embedded `NACB` unit bundle (launcher, glibc runtime, bundled apps), when built with
+/// `NAC_LAUNCHER_BUNDLE`.
+#[cfg(embedded_bundle)]
+const BUNDLE: Option<&[u8]> = Some(include_bytes!(concat!(env!("OUT_DIR"), "/bundle")));
+#[cfg(not(embedded_bundle))]
+const BUNDLE: Option<&[u8]> = None;
+
 /// Wall-clock limit for copying `nac-launcher-setup` to `/tmp` on the unit.
 const COPY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Wall-clock limit for `install` (upload + system update + restart + stability check + rollback).
+/// Wall-clock limit for `install` (upload + runtime/apps swap + system update + check + rollback).
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Wall-clock limit for `uninstall`.
@@ -41,14 +47,17 @@ pub const CODING_HINT: &str =
 pub const TOP_SCREEN_NOTE: &str =
     "Note: the top-screen priority change takes effect after the unit's next real start.";
 
-/// Installs or updates the launcher binary at `binary_path` on the unit at `address`.
-pub fn install(address: &Address, binary_path: &Path, out: &mut impl Write) -> Result<(), String> {
-    let binary = fs::read(binary_path)
-        .map_err(|err| format!("Couldn't read {} [{err}].", binary_path.display()))?;
-    protocol::check_arm32_elf(&binary)?;
+/// Installs or updates the embedded launcher, runtime, and bundled apps on the unit at `address`.
+pub fn install(address: &Address, out: &mut impl Write) -> Result<(), String> {
+    let bundle = BUNDLE.ok_or_else(|| {
+        "This nac-launcher-install was built without its unit bundle; run `make bundle` and pass \
+         NAC_LAUNCHER_BUNDLE."
+            .to_owned()
+    })?;
 
-    let len = binary.len();
-    let (done, _) = run_setup(address, &format!("install {len}"), binary, INSTALL_TIMEOUT, out)?;
+    let len = bundle.len();
+    let (done, _) =
+        run_setup(address, &format!("install {len}"), bundle.to_vec(), INSTALL_TIMEOUT, out)?;
     let _ = writeln!(out, "{}", done.message);
     let _ = writeln!(out, "{CODING_HINT}");
     if done.wm_changed {
@@ -57,7 +66,7 @@ pub fn install(address: &Address, binary_path: &Path, out: &mut impl Write) -> R
     Ok(())
 }
 
-/// Removes the launcher from the unit at `address`, keeping `/mnt/mmc_ovip_rw/apps`.
+/// Removes the launcher and bundled apps from the unit at `address`, keeping user-installed apps.
 pub fn uninstall(address: &Address, out: &mut impl Write) -> Result<(), String> {
     let (done, _) = run_setup(address, "uninstall", Vec::new(), UNINSTALL_TIMEOUT, out)?;
     let _ = writeln!(out, "{}", done.message);

@@ -128,7 +128,7 @@ fn acquire_exclusive(
 
 #[cfg(target_os = "linux")]
 fn emit_result(res: &nac_launcher_setup::ActionResult) -> ExitCode {
-    if let Some(warn) = &res.warning {
+    for warn in &res.warnings {
         emit_line(&format!("WARN {}", sanitize(warn)));
     }
     let kind = if res.ok { "ok" } else { "fail" };

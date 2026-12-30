@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 description = "Static ARMv7 program run on a NAC head unit by nac-launcher-install"
 
+[dependencies]
+nac-apps = { path = "../nac-apps" }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 

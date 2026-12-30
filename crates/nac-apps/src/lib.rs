@@ -218,6 +218,12 @@ impl SlotKind {
     }
 }
 
+/// Returns `true` if `name` is a valid app slot folder name (matching `[A-Za-z0-9._+-]` and
+/// ending with `.app`, `.bak`, or `.stg`).
+pub fn is_slot_folder_name(name: &str) -> bool {
+    classify_folder_name(name).is_some()
+}
+
 /// Classifies an app folder name by its ending (`.app`, `.bak`, or `.stg`), rejecting names
 /// outside `[A-Za-z0-9._+-]`.
 fn classify_folder_name(name: &str) -> Option<SlotKind> {
@@ -982,6 +988,22 @@ fn fsync_tree(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Recovers an interrupted `launcher/glibc` directory swap left by a power cut, or removes a
+/// stray `.glibc.old` backup when `glibc` is already present.
+pub fn recover_interrupted_glibc(launcher_dir: &Path) {
+    let live = launcher_dir.join("glibc");
+    let backup = launcher_dir.join(".glibc.old");
+    if !backup.is_dir() {
+        return;
+    }
+    if !live.exists() {
+        let _ = fs::rename(&backup, &live);
+    } else {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    fsync_dir(launcher_dir);
+}
+
 /// Flushes directory metadata to storage on Unix (best-effort no-op on other platforms).
 fn fsync_dir(dir: &Path) {
     #[cfg(unix)]
@@ -1352,6 +1374,29 @@ mod tests {
         let next = next_slot_path(&dir, &id, &ver, SlotKind::App, None).unwrap();
         let stem = strip_slot_suffix(next.file_name().unwrap().to_str().unwrap());
         assert_eq!(trailing_number(stem), 8);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recover_interrupted_glibc_restores_backup_or_cleans_stray_old() {
+        let dir = temp_apps_dir("glibc_recover");
+        let live = dir.join("glibc");
+        let old = dir.join(".glibc.old");
+
+        // Power cut left `.glibc.old` without `glibc` -> restored to `glibc`.
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("ld-linux.so.3"), b"ld").unwrap();
+        recover_interrupted_glibc(&dir);
+        assert!(live.join("ld-linux.so.3").is_file());
+        assert!(!old.exists());
+
+        // Stray `.glibc.old` when `glibc` already exists -> `.glibc.old` removed.
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("old"), b"old").unwrap();
+        recover_interrupted_glibc(&dir);
+        assert!(live.join("ld-linux.so.3").is_file());
+        assert!(!old.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

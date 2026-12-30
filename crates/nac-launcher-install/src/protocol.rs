@@ -4,26 +4,6 @@ use std::fmt;
 
 use nac_ssh::RunOutcome;
 
-/// Checks that `bytes` looks like a 32-bit little-endian ARM ELF executable before uploading.
-pub fn check_arm32_elf(bytes: &[u8]) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Err("The launcher file is empty.".to_owned());
-    }
-    if bytes.len() < 52 || &bytes[..4] != b"\x7fELF" {
-        return Err("This file is not an ELF program for the head unit.".to_owned());
-    }
-    if bytes[4] != 1 || bytes[5] != 1 {
-        return Err("This program is not a 32-bit little-endian ELF for the head unit.".to_owned());
-    }
-    let machine = u16::from_le_bytes([bytes[18], bytes[19]]);
-    if machine != 40 {
-        return Err(format!(
-            "This program is not built for 32-bit ARM [ELF machine {machine}, expected 40]."
-        ));
-    }
-    Ok(())
-}
-
 /// One typed line emitted by `nac-launcher-setup`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event<'a> {
@@ -212,24 +192,6 @@ pub(crate) fn with_detail(plain: &str, detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arm32_elf_check_accepts_only_arm32_le_elf() {
-        let mut arm = vec![0u8; 52];
-        arm[..4].copy_from_slice(b"\x7fELF");
-        arm[4] = 1;
-        arm[5] = 1;
-        arm[18..20].copy_from_slice(&40u16.to_le_bytes());
-        assert!(check_arm32_elf(&arm).is_ok());
-
-        let mut x86_64 = arm.clone();
-        x86_64[4] = 2;
-        x86_64[18..20].copy_from_slice(&62u16.to_le_bytes());
-        assert!(check_arm32_elf(&x86_64).is_err());
-
-        assert!(check_arm32_elf(b"#!/bin/sh\nexit 0\n").is_err());
-        assert!(check_arm32_elf(b"").is_err());
-    }
 
     #[test]
     fn parses_typed_protocol_lines() {

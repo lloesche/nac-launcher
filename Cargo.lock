@@ -679,6 +679,7 @@ dependencies = [
 name = "nac-launcher-install"
 version = "0.1.0"
 dependencies = [
+ "nac-launcher-setup",
  "nac-ssh",
  "nac-testbed",
 ]
@@ -688,6 +689,7 @@ name = "nac-launcher-setup"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "nac-apps",
 ]
 
 [[package]]

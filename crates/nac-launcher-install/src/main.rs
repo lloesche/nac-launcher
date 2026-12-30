@@ -21,10 +21,10 @@ fn main() -> ExitCode {
             Ok(())
         }
         Action::Version => {
-            let _ = writeln!(out, "nac-launcher-install {}", env!("CARGO_PKG_VERSION"));
+            let _ = writeln!(out, "nac-launcher-install {}", env!("NAC_VERSION"));
             Ok(())
         }
-        Action::Install(path) => nac_launcher_install::install(&parsed.address, &path, &mut out),
+        Action::Install => nac_launcher_install::install(&parsed.address, &mut out),
         Action::Uninstall => nac_launcher_install::uninstall(&parsed.address, &mut out),
         Action::Status => nac_launcher_install::status(&parsed.address, &mut out),
     };

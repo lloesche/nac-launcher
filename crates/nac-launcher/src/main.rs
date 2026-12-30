@@ -9,6 +9,10 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("nac-launcher {}", env!("NAC_VERSION"));
+            return ExitCode::SUCCESS;
+        }
         Some("--release") => {
             if let Err(err) = nac_app::runtime::release_all_buttons() {
                 nac_app::runtime::log(format_args!("nac-launcher: --release failed: {err}"));
@@ -28,6 +32,8 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
+
+    nac_apps::recover_interrupted_glibc(std::path::Path::new("/mnt/mmc_ovip_rw/launcher"));
 
     #[cfg(unix)]
     {

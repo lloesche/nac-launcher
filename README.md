@@ -34,6 +34,26 @@ the unit's Connect Apps button and starts apps of our own.
   that.
 - **systemd** watches the apps and the launcher, and starts them again when they hang or crash.
 
+## Installing
+
+Ready-to-use archives for Windows, Linux, and macOS are published on the
+[Releases](https://github.com/lloesche/nac-launcher/releases) page. Each archive contains a single
+`nac-launcher-install` program with the launcher, unit runtime libraries, and bundled apps built in,
+together with all licences and `SOURCES.txt`.
+
+Connect your PC to the unit (by default the unit's Wi-Fi hotspot at `172.31.254.1`; pass `--host`
+and `--port` for another address such as `192.168.4.2` or an emulated unit):
+
+```sh
+nac-launcher-install install     # install or update the launcher, runtime, and bundled apps
+nac-launcher-install status      # show what is installed, its version, and whether it is running
+nac-launcher-install uninstall   # restore the original browser and remove bundled files
+```
+
+`uninstall` restores `/etc/windowmanager.conf` and removes the systemd drop-in, the launcher, its
+runtime libraries, and the apps bundled with the installer. Any apps you added yourself under
+`/mnt/mmc_ovip_rw/apps/` are kept.
+
 ## Parts
 
 | Part | What it is |
@@ -55,6 +75,7 @@ Install both ARMv7 targets and fetch the pinned glibc 2.36 runtime/sysroot and Z
 rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-gnueabi
 make glibc
 make zig
+make installer
 ```
 
 ## Licence

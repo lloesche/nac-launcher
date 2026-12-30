@@ -1,7 +1,5 @@
 //! Command-line argument parsing for `nac-launcher-install`.
 
-use std::path::PathBuf;
-
 use nac_ssh::{Address, DEFAULT_PORT, HOTSPOT};
 
 /// Usage text printed for `--help`.
@@ -11,8 +9,8 @@ Installs, updates, checks, or removes the launcher on a NAC head unit over SSH.
 Usage: nac-launcher-install [options] <command>
 
 Commands:
-  install <binary>   install or update the launcher on the unit
-  uninstall          remove the launcher and restore the original browser
+  install            install or update the launcher, runtime, and bundled apps
+  uninstall          remove the launcher and bundled apps, restoring the original browser
   status             show what is installed and whether it runs
 
 Options:
@@ -24,7 +22,7 @@ Options:
 /// Parsed command-line action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    Install(PathBuf),
+    Install,
     Uninstall,
     Status,
     Help,
@@ -82,10 +80,7 @@ where
     }
 
     let action = match positional.as_slice() {
-        [cmd, path] if cmd == "install" => Action::Install(PathBuf::from(path)),
-        [cmd] if cmd == "install" => {
-            return Err(format!("install requires a path to the launcher binary\n\n{USAGE}"));
-        }
+        [cmd] if cmd == "install" => Action::Install,
         [cmd] if cmd == "uninstall" => Action::Uninstall,
         [cmd] if cmd == "status" => Action::Status,
         [] => return Err(format!("missing command\n\n{USAGE}")),
@@ -107,11 +102,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_host_port_and_install_binary() {
-        let parsed =
-            parse(["--host", "127.0.0.1", "--port", "2222", "install", "wb_stub"]).unwrap();
+    fn parses_host_port_and_install() {
+        let parsed = parse(["--host", "127.0.0.1", "--port", "2222", "install"]).unwrap();
         assert_eq!(parsed.address, Address { host: "127.0.0.1".to_owned(), port: 2222 });
-        assert_eq!(parsed.action, Action::Install(PathBuf::from("wb_stub")));
+        assert_eq!(parsed.action, Action::Install);
     }
 
     #[test]
@@ -122,10 +116,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_port_and_missing_binary() {
+    fn rejects_invalid_port_and_unexpected_args() {
         assert!(parse(["--port", "0", "status"]).is_err());
         assert!(parse(["--port", "abc", "status"]).is_err());
-        assert!(parse(["install"]).is_err());
+        assert!(parse(["install", "extra-arg"]).is_err());
         assert!(parse(["unknown"]).is_err());
     }
 }

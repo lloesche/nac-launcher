@@ -134,6 +134,30 @@ impl UnitOps for RealUnit {
         Ok(mount_mode_of(&self.paths.emmc_dir)? == MountMode::Rw)
     }
 
+    fn emmc_free_bytes(&self) -> io::Result<u64> {
+        let target = CString::new(self.paths.emmc_dir.as_os_str().as_bytes())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        // SAFETY: `statvfs` is plain old data; zero-init before syscall.
+        let mut svfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `target` is valid NUL-terminated and `svfs` is zero-initialized.
+        if unsafe { libc::statvfs(target.as_ptr(), &mut svfs) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((svfs.f_bavail as u64).saturating_mul(svfs.f_frsize as u64))
+    }
+
+    fn launcher_version(&self) -> Option<String> {
+        let bin = self.paths.launcher_bin();
+        if !bin.is_file() {
+            return None;
+        }
+        let bin_str = bin.to_str()?;
+        let out = run_cmd(bin_str, &["--version"], Duration::from_secs(3)).ok()?;
+        let line = out.lines().find(|l| !l.trim().is_empty())?.trim();
+        let ver = line.strip_prefix("nac-launcher ").unwrap_or(line).trim();
+        if ver.is_empty() { None } else { Some(ver.to_owned()) }
+    }
+
     fn remount(&mut self, mode: MountMode) -> io::Result<()> {
         let target = CString::new(self.paths.sys_root.as_os_str().as_bytes())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
@@ -164,11 +188,18 @@ impl UnitOps for RealUnit {
         }
     }
 
-    fn restart_service(&mut self) -> io::Result<()> {
-        run_cmd("systemctl", &["daemon-reload"], Duration::from_secs(10))?;
+    fn restart_service(&mut self, reload: bool) -> io::Result<()> {
+        if reload {
+            run_cmd("systemctl", &["daemon-reload"], Duration::from_secs(30))?;
+        }
         let _ = run_cmd("systemctl", &["reset-failed", SERVICE_NAME], Duration::from_secs(10));
         run_cmd("systemctl", &["restart", "--no-block", SERVICE_NAME], Duration::from_secs(10))?;
         Ok(())
+    }
+
+    fn stop_app_service(&mut self, app_id: &str) {
+        let unit = format!("nac-app-{app_id}.service");
+        let _ = run_cmd("systemctl", &["stop", &unit], Duration::from_secs(10));
     }
 
     fn service_state(&self) -> Option<ServiceState> {
@@ -369,7 +400,14 @@ fn run_cmd(program: &str, args: &[&str], timeout: Duration) -> io::Result<String
 
     let Some(st) = status else {
         let _ = child.kill();
-        let _ = child.wait();
+        // Reap with a short bound so a child stuck in uninterruptible sleep cannot hang setup.
+        let reap_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < reap_deadline {
+            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
         return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")));
     };
 

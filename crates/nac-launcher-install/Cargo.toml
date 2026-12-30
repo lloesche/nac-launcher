@@ -10,7 +10,11 @@ description = "Installs, updates, checks, and removes the NAC launcher on a head
 [dependencies]
 nac-ssh = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
 
+[build-dependencies]
+nac-launcher-setup = { path = "../nac-launcher-setup" }
+
 [dev-dependencies]
+nac-launcher-setup = { path = "../nac-launcher-setup" }
 nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
 
 [lints]
