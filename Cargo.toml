@@ -11,6 +11,7 @@ members = [
     "crates/nac-launcher-setup",
     "apps/start-stop-stopper",
     "apps/van-diesel",
+    "apps/light-foot",
 ]
 
 [workspace.package]

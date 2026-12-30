@@ -1,0 +1,8 @@
+id = "light-foot"
+version = "0.1.0"
+name = "Light Foot"
+icon = "icon.png"
+program = "light-foot"
+kind = "top"
+on_boot = true
+on_ignition = false
