@@ -4,5 +4,5 @@ name = "Van Diesel"
 icon = "icon.png"
 program = "van-diesel"
 kind = "top"
-on_boot = true
+on_boot = false
 on_ignition = false

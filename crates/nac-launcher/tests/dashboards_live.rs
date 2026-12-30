@@ -194,10 +194,17 @@ fn deploy_app(unit: &TestUnit, id: &str, assets_dir: &Path, bin: &[u8]) {
 
     unit.put_bytes(bin, &format!("{app_dir}/{id}"), 0o755, Duration::from_secs(120))
         .expect("upload app binary");
-    let app_toml = fs::read(assets_dir.join("app.toml"))
-        .unwrap_or_else(|e| panic!("read {}/app.toml: {e}", assets_dir.display()));
-    unit.put_bytes(&app_toml, &format!("{app_dir}/app.toml"), 0o644, Duration::from_secs(60))
-        .expect("upload app.toml");
+    // The dashboards are started by hand. Here, the launcher starts them, so that no tap is needed.
+    let app_toml = fs::read_to_string(assets_dir.join("app.toml"))
+        .unwrap_or_else(|e| panic!("read {}/app.toml: {e}", assets_dir.display()))
+        .replace("on_boot = false", "on_boot = true");
+    unit.put_bytes(
+        app_toml.as_bytes(),
+        &format!("{app_dir}/app.toml"),
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload app.toml");
     let icon = fs::read(assets_dir.join("icon.png"))
         .unwrap_or_else(|e| panic!("read {}/icon.png: {e}", assets_dir.display()));
     unit.put_bytes(&icon, &format!("{app_dir}/icon.png"), 0o644, Duration::from_secs(60))

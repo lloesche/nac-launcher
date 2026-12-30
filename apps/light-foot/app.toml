@@ -4,5 +4,5 @@ name = "Light Foot"
 icon = "icon.png"
 program = "light-foot"
 kind = "top"
-on_boot = true
+on_boot = false
 on_ignition = false

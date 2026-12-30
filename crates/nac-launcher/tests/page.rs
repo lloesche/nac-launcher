@@ -100,14 +100,14 @@ fn apps_grid_matches_reference_picture() {
 fn safe_mode_page_matches_reference_picture() {
     let apps = vec![
         sample_app("start-stop-stopper", "Start/Stop Stopper", "0.2.0", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, true),
-        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, true, true),
+        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, false),
+        sample_app("trip-meter", "Trip Meter", "1.0.0", AppKind::Task, true, true),
     ];
     let settings = LauncherSettings {
-        on_boot: BTreeMap::from([(AppId::parse("light-foot").unwrap(), true)]),
+        on_boot: BTreeMap::from([(AppId::parse("trip-meter").unwrap(), true)]),
         on_ignition: BTreeMap::from([
             (AppId::parse("start-stop-stopper").unwrap(), true),
-            (AppId::parse("light-foot").unwrap(), true),
+            (AppId::parse("trip-meter").unwrap(), true),
         ]),
         ..LauncherSettings::default()
     };
@@ -123,16 +123,13 @@ fn safe_mode_page_matches_reference_picture() {
 fn app_info_page_matches_reference_picture() {
     let apps = vec![
         sample_app("start-stop-stopper", "Start/Stop Stopper", "0.2.0", AppKind::Task, false, true),
-        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, true, true),
-        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, true, false),
-        sample_app("trip-meter", "Trip Meter", "1.0.0", AppKind::Top, false, false),
+        sample_app("trip-meter", "Trip Meter", "1.0.0", AppKind::Task, true, true),
+        sample_app("van-diesel", "Van Diesel", "0.3.1", AppKind::Top, false, false),
+        sample_app("light-foot", "Light Foot", "0.1.4", AppKind::Top, false, false),
     ];
     let settings = LauncherSettings {
-        on_boot: BTreeMap::from([(AppId::parse("light-foot").unwrap(), true)]),
-        on_ignition: BTreeMap::from([
-            (AppId::parse("start-stop-stopper").unwrap(), true),
-            (AppId::parse("van-diesel").unwrap(), true),
-        ]),
+        on_boot: BTreeMap::from([(AppId::parse("trip-meter").unwrap(), true)]),
+        on_ignition: BTreeMap::from([(AppId::parse("start-stop-stopper").unwrap(), true)]),
         ..LauncherSettings::default()
     };
     let mut launcher = Launcher::new(apps, settings, Memory::default(), true);
