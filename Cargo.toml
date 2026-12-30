@@ -12,6 +12,7 @@ members = [
     "apps/start-stop-stopper",
     "apps/van-diesel",
     "apps/light-foot",
+    "apps/drive-in",
 ]
 
 [workspace.package]

@@ -22,6 +22,7 @@ BUNDLED_APPS=(
   start-stop-stopper
   van-diesel
   light-foot
+  drive-in
 )
 
 parse_toml_field() {

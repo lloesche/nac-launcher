@@ -18,6 +18,7 @@ What runs on the unit, and what happens when something goes wrong. What an app l
 | `apps/start-stop-stopper` | unit | switches Stop and Start off |
 | `apps/van-diesel` | unit | racing dashboard on the top screen |
 | `apps/light-foot` | unit | eco dashboard on the top screen |
+| `apps/drive-in` | unit | films and series from the user's own Plex server, on the touchscreen |
 
 Each app contains its own copy of the library: updating one app never breaks another. Using the
 library is optional; any program that behaves as the unit file below expects is an app, too.
@@ -107,7 +108,7 @@ An app is `Ok` or `Degraded(text)`. Both keep it running; the text goes to syste
 Lost connections are reported this way by the library, before anything the app says.
 A missing service or signal is never a reason to exit: a restart doesn't bring it back. A panic ends the
 process with an exit code instead of a signal, systemd starts it again, and the panic's text is kept in
-`/run/nac-launcher/<id>.panic`.
+`/run/nac-launcher/<id>.panic`. Only one inside `catch_panic` is logged and the app goes on.
 
 ### The car
 

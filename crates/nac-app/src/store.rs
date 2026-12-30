@@ -198,13 +198,19 @@ fn load_toml<T: DeserializeOwned>(path: &Path) -> Option<T> {
             return None;
         }
     };
-    match toml::from_str(&text) {
+    match parse(&text) {
         Ok(val) => Some(val),
-        Err(err) => {
-            crate::process::log(format_args!("nac-app: corrupt store {}: {err}", path.display()));
+        Err(why) => {
+            crate::process::log(format_args!("nac-app: corrupt store {}: {why}", path.display()));
             None
         }
     }
+}
+
+/// The error is for the log. It leaves out the damaged line, which `toml` would quote: that can hold
+/// a token.
+fn parse<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    toml::from_str(text).map_err(|err| err.message().to_owned())
 }
 
 fn writer_loop(path: &Path, shared: &(Mutex<Shared>, Condvar), cooldown: Duration) {
@@ -430,6 +436,14 @@ mod tests {
         assert_eq!(store.get(), &OldConfig { enabled: false, count: 7 });
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_error_about_a_damaged_file_does_not_quote_it() {
+        for damaged in ["token = \"s3cret", "token = s3cret", "token s3cret", "= \"s3cret\""] {
+            let error = parse::<Config>(damaged).unwrap_err();
+            assert!(!error.is_empty() && !error.contains("s3cret"), "{error}");
+        }
     }
 
     /// Waits for the writer thread, which can take its time on a busy PC.

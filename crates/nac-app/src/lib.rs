@@ -30,6 +30,7 @@ pub use dashboard::assert_pictures;
 pub use dashboard::{Dashboard, dashboard, number};
 pub use ensure::ensure;
 pub use nac_draw::{Align, BadImage, Canvas, Color, Image, Point, Shape, Size, TextStyle};
+pub use process::catch_panic;
 pub use signal::{Gear, Position, Signal, StopStart, Switch};
 pub use store::Store;
 pub use window::{Touch, Window, WindowAction, WindowApp, window};

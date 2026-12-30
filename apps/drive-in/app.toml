@@ -1,0 +1,8 @@
+id = "drive-in"
+version = "0.1.0"
+name = "Drive-in for Plex"
+icon = "icon.png"
+program = "drive-in"
+kind = "window"
+on_boot = false
+on_ignition = false

@@ -111,6 +111,22 @@ impl Image {
         })
     }
 
+    /// A picture from opaque RGB8 pixels, tightly packed (`width * height * 3` bytes), for an app
+    /// that decodes a format of its own.
+    pub fn from_rgb(width: u32, height: u32, rgb: &[u8]) -> Result<Self, BadImage> {
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels == 0 || pixels > MAX_IMAGE_PIXELS || rgb.len() as u64 != pixels * 3 {
+            return Err(BadImage(format!("{} bytes don't make {width}x{height}", rgb.len())));
+        }
+        let rgba = rgb.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect();
+        Ok(Self {
+            id: NEXT_IMAGE_ID.fetch_add(1, Ordering::Relaxed),
+            width,
+            height,
+            premul_rgba: Arc::new(rgba),
+        })
+    }
+
     /// Natural pixel dimensions `(width, height)` of the decoded image.
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)

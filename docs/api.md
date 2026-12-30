@@ -241,3 +241,13 @@ impl<T: Serialize + DeserializeOwned + Default> Store<T> {
     pub fn failed(&self) -> bool;
 }
 ```
+
+## Broken data
+
+A panic ends the app, and systemd starts it again. Where the code of others reads data that may be
+broken, such as a picture from a server, it needn't come to that:
+
+```rust
+/// Runs `run` and returns `None` if it panics, which is only logged.
+pub fn catch_panic<T>(run: impl FnOnce() -> T + UnwindSafe) -> Option<T>;
+```
