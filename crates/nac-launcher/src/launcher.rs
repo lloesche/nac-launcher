@@ -28,6 +28,10 @@ pub const QUEUE_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 /// deactivating (covers a lost `StopUnit` over a bus hiccup).
 pub const STOP_RETRY_INTERVAL: Duration = Duration::from_secs(4);
 
+/// Monotonic backoff before retrying `StartUnit("nac-firewall.service")` after a transient bus
+/// failure.
+pub const OUTGOING_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
 /// Rolling window for counting launcher starts toward safe mode (10 minutes).
 pub const SAFE_MODE_WINDOW_SECS: u64 = 600;
 
@@ -113,6 +117,9 @@ pub enum Event {
     /// `StartUnit` failed for `id`. When `refused` is `true`, systemd rejected it and it leaves
     /// the queue; when `false` (transient bus loss), it stays queued for retry.
     StartFailed { id: AppId, refused: bool },
+    /// `StartUnit` failed for `nac-firewall.service`. Transient failures (`refused == false`) are
+    /// retried after [`OUTGOING_RETRY_BACKOFF`].
+    OutgoingFailed { refused: bool },
     /// Touch press in page coordinates.
     TouchDown { x: i32, y: i32 },
     /// Touch movement in page coordinates.
@@ -146,6 +153,8 @@ pub enum Action {
     ReloadSystemd,
     /// Log that startup `Reload` failed repeatedly and the launcher is proceeding without it.
     ReloadGaveUp,
+    /// Start `nac-firewall.service` to allow outgoing IPv4 connections.
+    AllowOutgoing,
     /// Exit the launcher process.
     Exit,
 }
@@ -202,6 +211,9 @@ pub struct Launcher {
     scroll_px: i32,
     gesture: Option<Gesture>,
     active_start: Option<ActiveStart>,
+    /// Earliest monotonic time at which `nac-firewall.service` may be started (`None` once
+    /// dispatched or permanently refused).
+    outgoing: Option<Duration>,
     shutting_down: bool,
     memory: Memory,
 }
@@ -234,6 +246,7 @@ impl Launcher {
             scroll_px: 0,
             gesture: None,
             active_start: None,
+            outgoing: Some(Duration::ZERO),
             shutting_down: false,
             memory,
         }
@@ -312,6 +325,7 @@ impl Launcher {
             Event::Tick => {
                 self.maybe_query_node_state(now, &mut actions);
                 self.maybe_reload_systemd(now, &mut actions);
+                self.maybe_allow_outgoing(now, &mut actions);
                 self.check_boot_and_ignition(now, &mut memory_dirty);
                 self.flush_wanted_stops(now, &mut actions);
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
@@ -321,6 +335,7 @@ impl Launcher {
                 if ready {
                     self.maybe_query_node_state(now, &mut actions);
                     self.maybe_reload_systemd(now, &mut actions);
+                    self.maybe_allow_outgoing(now, &mut actions);
                     self.flush_wanted_stops(now, &mut actions);
                     self.advance_queue(now, &mut actions, &mut memory_dirty);
                 } else {
@@ -372,18 +387,21 @@ impl Launcher {
             Event::NodeState(state) => {
                 self.node_state = Some(state);
                 self.maybe_reload_systemd(now, &mut actions);
+                self.maybe_allow_outgoing(now, &mut actions);
                 self.check_boot_and_ignition(now, &mut memory_dirty);
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
             }
             Event::ReloadDone(ok) => {
                 if ok {
                     self.reload = ReloadState::Done;
+                    self.maybe_allow_outgoing(now, &mut actions);
                     self.advance_queue(now, &mut actions, &mut memory_dirty);
                 } else if let ReloadState::InFlight { retry_idx } = self.reload {
                     let next_idx = retry_idx.saturating_add(1);
                     if next_idx >= MAX_RELOAD_ATTEMPTS {
                         self.reload = ReloadState::Done;
                         actions.push(Action::ReloadGaveUp);
+                        self.maybe_allow_outgoing(now, &mut actions);
                         self.advance_queue(now, &mut actions, &mut memory_dirty);
                     } else {
                         let backoffs = nac_app::runtime::RECONNECT_BACKOFFS;
@@ -460,6 +478,11 @@ impl Launcher {
                     // After a lost bus, systemd may have started the unit: treat as unknown until
                     // the next poll.
                     self.units.insert(id, None);
+                }
+            }
+            Event::OutgoingFailed { refused } => {
+                if !refused {
+                    self.outgoing = Some(now + OUTGOING_RETRY_BACKOFF);
                 }
             }
             Event::TouchDown { x, y } => {
@@ -601,6 +624,22 @@ impl Launcher {
             self.reload = ReloadState::InFlight { retry_idx };
             actions.push(Action::ReloadSystemd);
         }
+    }
+
+    fn maybe_allow_outgoing(&mut self, now: Duration, actions: &mut Vec<Action>) {
+        let Some(next_try) = self.outgoing else {
+            return;
+        };
+        if self.reload != ReloadState::Done
+            || !self.boot_ready(now)
+            || !self.firmware_ok
+            || !self.bus_ready
+            || now < next_try
+        {
+            return;
+        }
+        self.outgoing = None;
+        actions.push(Action::AllowOutgoing);
     }
 
     fn check_boot_and_ignition(&mut self, now: Duration, memory_dirty: &mut bool) {
@@ -1658,6 +1697,70 @@ mod tests {
         assert!(
             l.handle(Event::TouchUp { x: 200, y: 70 }, Duration::from_secs(13))
                 .contains(&Action::Stop(id("van-diesel")))
+        );
+    }
+
+    #[test]
+    fn outgoing_firewall_opens_once_node_state_reaches_five_and_not_before() {
+        let mut l = ready_launcher(Vec::new(), BTreeMap::new(), Memory::default(), true);
+        assert!(
+            !l.handle(Event::NodeState(3), Duration::from_secs(10))
+                .contains(&Action::AllowOutgoing)
+        );
+        assert!(
+            l.handle(Event::NodeState(5), Duration::from_secs(11)).contains(&Action::AllowOutgoing)
+        );
+        // Once dispatched, never emitted a second time on ticks or later node states.
+        assert!(!l.handle(Event::Tick, Duration::from_secs(12)).contains(&Action::AllowOutgoing));
+        assert!(
+            !l.handle(Event::NodeState(7), Duration::from_secs(13))
+                .contains(&Action::AllowOutgoing)
+        );
+    }
+
+    #[test]
+    fn outgoing_firewall_opens_on_boot_fallback_and_retries_transient_failure() {
+        let mut l = Launcher::new(Vec::new(), BTreeMap::new(), Memory::default(), true);
+        // Bus becoming ready at or past the 3-minute boot fallback triggers ReloadSystemd first,
+        // then ReloadDone emits AllowOutgoing.
+        assert!(
+            l.handle(Event::BusReady(true), Duration::from_secs(180))
+                .contains(&Action::ReloadSystemd)
+        );
+        assert!(
+            l.handle(Event::ReloadDone(true), Duration::from_secs(180))
+                .contains(&Action::AllowOutgoing)
+        );
+
+        // Bus drops mid-start -> transient failure backs off for OUTGOING_RETRY_BACKOFF.
+        l.handle(Event::BusReady(false), Duration::from_secs(181));
+        l.handle(Event::OutgoingFailed { refused: false }, Duration::from_secs(181));
+        assert!(
+            !l.handle(Event::BusReady(true), Duration::from_secs(183))
+                .contains(&Action::AllowOutgoing)
+        );
+        // Once backoff elapses, retry fires.
+        assert!(l.handle(Event::Tick, Duration::from_secs(186)).contains(&Action::AllowOutgoing));
+
+        // Permanent refusal stops retrying.
+        l.handle(Event::OutgoingFailed { refused: true }, Duration::from_secs(186));
+        assert!(!l.handle(Event::Tick, Duration::from_secs(200)).contains(&Action::AllowOutgoing));
+    }
+
+    #[test]
+    fn outgoing_firewall_skipped_on_unsupported_firmware_but_runs_in_safe_mode() {
+        let mut bad_fw = ready_launcher(Vec::new(), BTreeMap::new(), Memory::default(), false);
+        assert!(
+            !bad_fw
+                .handle(Event::NodeState(7), Duration::from_secs(10))
+                .contains(&Action::AllowOutgoing)
+        );
+
+        let safe_mem = Memory { safe_mode: true, ..Memory::default() };
+        let mut safe = ready_launcher(Vec::new(), BTreeMap::new(), safe_mem, true);
+        assert!(
+            safe.handle(Event::NodeState(5), Duration::from_secs(10))
+                .contains(&Action::AllowOutgoing)
         );
     }
 }

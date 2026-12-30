@@ -2,16 +2,31 @@
 //! launcher page over Wayland `wl_shm`, and runs apps through systemd.
 //!
 //! Invoked with `--release` by systemd's `ExecStopPost` for `kind = "task"` units to ensure no
-//! car switch button is ever left pressed.
+//! car switch button is ever left pressed, and with `--allow-outgoing` by `nac-firewall.service`
+//! to allow outgoing IPv4 connections once the unit has booted.
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--release") {
-        if let Err(err) = nac_app::runtime::release_all_buttons() {
-            nac_app::runtime::log(format_args!("nac-launcher: --release failed: {err}"));
+    match std::env::args().nth(1).as_deref() {
+        Some("--release") => {
+            if let Err(err) = nac_app::runtime::release_all_buttons() {
+                nac_app::runtime::log(format_args!("nac-launcher: --release failed: {err}"));
+            }
+            return ExitCode::SUCCESS;
         }
-        return ExitCode::SUCCESS;
+        Some(nac_launcher::firewall::ALLOW_OUTGOING_FLAG) => {
+            #[cfg(unix)]
+            if let Err(err) = nac_launcher::firewall::allow_outgoing() {
+                nac_app::runtime::log(format_args!(
+                    "nac-launcher: {} failed: {err}",
+                    nac_launcher::firewall::ALLOW_OUTGOING_FLAG
+                ));
+                return ExitCode::FAILURE;
+            }
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
 
     #[cfg(unix)]
@@ -36,7 +51,7 @@ mod unix_main {
     use nac_app::Store;
     use nac_app::runtime::{Ignition, Shutdown, Systemd, log, poll, write_atomic};
     use nac_draw::{CpuRenderer, Image, Picture};
-    use nac_launcher::dbus::unix::{BusClient, StartDispatch, read_all_results};
+    use nac_launcher::dbus::unix::{BusClient, read_all_results};
     use nac_launcher::launcher::{Action, Event, Launcher, Memory};
     use nac_launcher::layout::LAYOUT;
     use nac_launcher::manifest::{AppId, AppManifest, load_checked_icon_png, scan_apps};
@@ -91,21 +106,15 @@ mod unix_main {
                 let mut follow_up = Vec::new();
                 for act in pending {
                     match act {
-                        Action::Start(id) => match self.bus.start_app(&id, self.runtime_dir, now) {
-                            StartDispatch::Started => {}
-                            StartDispatch::TransientFail => {
+                        Action::Start(id) => {
+                            if let Some(refused) =
+                                self.bus.start_app(&id, self.runtime_dir, now).failed_refused()
+                            {
                                 follow_up.extend(
-                                    launcher
-                                        .handle(Event::StartFailed { id, refused: false }, uptime),
+                                    launcher.handle(Event::StartFailed { id, refused }, uptime),
                                 );
                             }
-                            StartDispatch::Refused => {
-                                follow_up.extend(
-                                    launcher
-                                        .handle(Event::StartFailed { id, refused: true }, uptime),
-                                );
-                            }
-                        },
+                        }
                         Action::Stop(id) => self.bus.stop_app(&id, now),
                         Action::StopWithReason { id, reason, rss_bytes } => {
                             if let Some(rss) = rss_bytes {
@@ -129,6 +138,13 @@ mod unix_main {
                             log(format_args!(
                                 "nac-launcher: systemd Reload failed repeatedly; continuing without reload"
                             ));
+                        }
+                        Action::AllowOutgoing => {
+                            if let Some(refused) = self.bus.start_firewall(now).failed_refused() {
+                                follow_up.extend(
+                                    launcher.handle(Event::OutgoingFailed { refused }, uptime),
+                                );
+                            }
                         }
                         Action::Exit => should_exit = true,
                     }
@@ -177,6 +193,14 @@ mod unix_main {
             .unwrap_or_else(|| DEFAULT_LAUNCHER_BIN.to_owned());
         let systemd_dir = PathBuf::from(SYSTEMD_RUN_DIR);
         let unit_errors = sync_unit_files(&systemd_dir, &apps, &launcher_bin);
+        if let Err(err) =
+            nac_launcher::firewall::write_firewall_unit_file(&systemd_dir, &launcher_bin)
+        {
+            log(format_args!(
+                "nac-launcher: write {} failed: {err}",
+                nac_launcher::firewall::FIREWALL_UNIT_NAME
+            ));
+        }
         // Only treat missing apps as orphans if the apps scan was complete (lock held, no read
         // errors, no skipped folders); delete unit files only after systemd accepts StopUnit.
         let mut orphan_units =

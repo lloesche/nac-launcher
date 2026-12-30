@@ -227,15 +227,25 @@ launcher that was started again goes on exactly like one that has just been star
 2. **Wait.** No app starts by itself before the unit's node state is 5 (fully operational) or higher; it
    goes on to 7 later. The launcher asks once a second until then. If it hasn't come three minutes after
    the unit's boot, apps start anyway.
-3. **Autostart.** What has to start stands in a queue. When the unit is ready for the first time, the
+3. **Outgoing network.** Once the unit is ready, the launcher starts a short one-shot systemd unit
+   (`nac-firewall.service`, bounded to 10 seconds) that reads the IPv4 `filter` table with
+   `iptables-save -t filter` and applies any missing pieces in one `iptables-restore --noflush`
+   call: setting the `OUTPUT` policy to `ACCEPT`, appending `-A INPUT -m state --state
+   ESTABLISHED,RELATED -j ACCEPT`, and appending `-A OUTPUT -m conntrack --ctdir REPLY -j DROP`.
+   This holds for all programs on the unit, including the unit's own, so apps can open outgoing
+   IPv4 connections beyond the stock web ports while the incoming filter (including replies to
+   unsolicited connections on ports 80 and 443), ports 111 and 2049, the ten-connection limit over
+   the telematics box, and all of IPv6 stay blocked. Nothing is saved to flash: the change lasts
+   until the next restart, even if the launcher is removed before that.
+4. **Autostart.** What has to start stands in a queue. When the unit is ready for the first time, the
    `on_boot` apps go into it, and when the ignition is found on and wasn't before, the `on_ignition`
    ones. That counts for an ignition that was on before the launcher looked, too. When it goes off,
    those that still wait are dropped, and running tasks are stopped. The next app starts when the one
    before is ready or has ended, or after 20 seconds. One that is running isn't started again; one that
    is just stopping is.
-4. **The page.** One row per app: icon, name, what it is doing, and a switch for autostart if the app
+5. **The page.** One row per app: icon, name, what it is doing, and a switch for autostart if the app
    can. A tap on the row starts the app, or stops it if it is starting or running.
-5. **One dashboard at a time.** A tap on another one stops the first, and the new one waits in the queue
+6. **One dashboard at a time.** A tap on another one stops the first, and the new one waits in the queue
    until the first is gone. Autostart never replaces a dashboard that is running: what the driver chose
    stays.
 

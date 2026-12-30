@@ -26,7 +26,12 @@ the unit's Connect Apps button and starts apps of our own.
   ```
 
 - **The launcher** shows the icons, starts the apps and hands them the window. Apps start only after
-  the unit has finished booting.
+  the unit has finished booting. Once ready, the launcher also allows outgoing IPv4 connections (and
+  their replies) in memory for all programs on the unit, the unit's own included, so apps are not
+  limited to the stock web ports. Ports 111 and 2049, all of IPv6, more than ten simultaneous
+  connections over the telematics box, and unsolicited incoming connections stay blocked. Nothing is
+  saved to flash: the change lasts until the next restart, even if the launcher is removed before
+  that.
 - **systemd** watches the apps and the launcher, and starts them again when they hang or crash.
 
 ## Parts

@@ -152,22 +152,31 @@ pub fn render_unit(app: &AppManifest, launcher_bin: &str) -> String {
     out
 }
 
-/// Writes `nac-app-<id>.service` into `systemd_dir` atomically (via `.tmp` + rename), skipping
+/// Writes a systemd unit file into `systemd_dir` atomically (via `.tmp` + rename), skipping
 /// the write when the file on disk is already byte-identical. Returns `true` if the file was
 /// created or updated.
-pub fn write_unit_file(
+pub(crate) fn write_systemd_unit(
     systemd_dir: &Path,
-    app: &AppManifest,
-    launcher_bin: &str,
+    name: &str,
+    content: &str,
 ) -> io::Result<bool> {
     fs::create_dir_all(systemd_dir)?;
-    let path = systemd_dir.join(unit_name(&app.id));
-    let content = render_unit(app, launcher_bin);
+    let path = systemd_dir.join(name);
     if fs::read(&path).ok().as_deref() == Some(content.as_bytes()) {
         return Ok(false);
     }
     write_atomic(&path, content.as_bytes(), false)?;
     Ok(true)
+}
+
+/// Writes `nac-app-<id>.service` into `systemd_dir` atomically if changed. Returns `true` if the
+/// file was created or updated.
+pub fn write_unit_file(
+    systemd_dir: &Path,
+    app: &AppManifest,
+    launcher_bin: &str,
+) -> io::Result<bool> {
+    write_systemd_unit(systemd_dir, &unit_name(&app.id), &render_unit(app, launcher_bin))
 }
 
 /// Writes unit files for all `apps` into `systemd_dir`, returning the ids whose unit files could

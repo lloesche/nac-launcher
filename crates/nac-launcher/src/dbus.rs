@@ -74,6 +74,7 @@ pub mod unix {
     use nac_dbus::{Body, Connection, Error, Event, Method, Mode, SYSTEM_BUS_PATH, Serial};
 
     use super::{parse_service_properties, parse_unit_properties};
+    use crate::firewall::FIREWALL_UNIT_NAME;
     use crate::launcher::Event as LauncherEvent;
     use crate::manifest::{AppId, AppManifest};
     use crate::portal::{PORTAL_BUS_NAME, portal_response};
@@ -100,14 +101,48 @@ pub mod unix {
         Refused,
     }
 
+    impl StartDispatch {
+        /// Returns `Some(refused)` when the start chain could not be queued, or `None` when it is
+        /// now in flight.
+        pub fn failed_refused(self) -> Option<bool> {
+            match self {
+                Self::Started => None,
+                Self::TransientFail => Some(false),
+                Self::Refused => Some(true),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum StartTarget {
+        App(AppId),
+        Firewall,
+    }
+
+    impl StartTarget {
+        fn unit_name(&self) -> String {
+            match self {
+                Self::App(id) => unit_name(id),
+                Self::Firewall => FIREWALL_UNIT_NAME.to_owned(),
+            }
+        }
+
+        fn into_failed_event(self, refused: bool) -> LauncherEvent {
+            match self {
+                Self::App(id) => LauncherEvent::StartFailed { id, refused },
+                Self::Firewall => LauncherEvent::OutgoingFailed { refused },
+            }
+        }
+    }
+
     #[derive(Debug)]
     enum PendingOp {
         RequestName,
         AddMatch,
         Reload,
         NodeState,
-        StartResetFailed(AppId),
-        StartUnit(AppId),
+        StartResetFailed(StartTarget),
+        StartUnit(StartTarget),
         StopUnit,
         StopOrphan(AppId),
         PollGetUnit(AppId),
@@ -116,9 +151,16 @@ pub mod unix {
     }
 
     impl PendingOp {
-        fn start_app_id(&self) -> Option<&AppId> {
+        fn start_target(&self) -> Option<&StartTarget> {
             match self {
-                Self::StartResetFailed(id) | Self::StartUnit(id) => Some(id),
+                Self::StartResetFailed(t) | Self::StartUnit(t) => Some(t),
+                _ => None,
+            }
+        }
+
+        fn start_app_id(&self) -> Option<&AppId> {
+            match self.start_target() {
+                Some(StartTarget::App(id)) => Some(id),
                 _ => None,
             }
         }
@@ -295,8 +337,20 @@ pub mod unix {
             self.drop_unit_polls(id);
 
             clear_result(runtime_dir, id);
+            self.begin_start_chain(StartTarget::App(id.clone()), now)
+        }
+
+        /// Starts `nac-firewall.service` using the same non-blocking reset/start chain as apps.
+        pub fn start_firewall(&mut self, now: Instant) -> StartDispatch {
+            if self.pending.values().any(|op| op.start_target() == Some(&StartTarget::Firewall)) {
+                return StartDispatch::Started;
+            }
+            self.begin_start_chain(StartTarget::Firewall, now)
+        }
+
+        fn begin_start_chain(&mut self, target: StartTarget, now: Instant) -> StartDispatch {
             let mut body = Body::new();
-            if body.string(&unit_name(id)).is_err() {
+            if body.string(&target.unit_name()).is_err() {
                 return StartDispatch::Refused;
             }
             let m = Method {
@@ -305,7 +359,7 @@ pub mod unix {
                 interface: SYSTEMD_MGR,
                 member: "ResetFailedUnit",
             };
-            if self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartResetFailed(id.clone())) {
+            if self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartResetFailed(target)) {
                 StartDispatch::Started
             } else {
                 StartDispatch::TransientFail
@@ -478,16 +532,23 @@ pub mod unix {
                         }
                     }
                 }
-                PendingOp::StartResetFailed(id) => {
+                PendingOp::StartResetFailed(target) => {
                     // ResetFailedUnit on an unknown unit is not an error; proceed to StartUnit.
-                    self.step_start_unit(id, now);
+                    self.step_start_unit(target, now);
                 }
-                PendingOp::StartUnit(id) => match result {
-                    Ok(_) => self.events.push_back(LauncherEvent::StartAccepted(id)),
+                PendingOp::StartUnit(target) => match result {
+                    Ok(_) => {
+                        if let StartTarget::App(id) = target {
+                            self.events.push_back(LauncherEvent::StartAccepted(id));
+                        }
+                    }
                     Err(err) => {
                         let refused = matches!(err, Error::Service { .. });
-                        log(format_args!("nac-launcher: StartUnit({id}) failed: {err}"));
-                        self.events.push_back(LauncherEvent::StartFailed { id, refused });
+                        log(format_args!(
+                            "nac-launcher: StartUnit({}) failed: {err}",
+                            target.unit_name()
+                        ));
+                        self.push_start_failed(target, refused);
                     }
                 },
                 PendingOp::PollGetUnit(id) => match result {
@@ -577,10 +638,14 @@ pub mod unix {
             }
         }
 
-        fn step_start_unit(&mut self, id: AppId, now: Instant) {
+        fn push_start_failed(&mut self, target: StartTarget, refused: bool) {
+            self.events.push_back(target.into_failed_event(refused));
+        }
+
+        fn step_start_unit(&mut self, target: StartTarget, now: Instant) {
             let mut body = Body::new();
-            if body.string(&unit_name(&id)).is_err() || body.string("replace").is_err() {
-                self.events.push_back(LauncherEvent::StartFailed { id, refused: true });
+            if body.string(&target.unit_name()).is_err() || body.string("replace").is_err() {
+                self.push_start_failed(target, true);
                 return;
             }
             let m = Method {
@@ -589,8 +654,8 @@ pub mod unix {
                 interface: SYSTEMD_MGR,
                 member: "StartUnit",
             };
-            if !self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartUnit(id.clone())) {
-                self.events.push_back(LauncherEvent::StartFailed { id, refused: false });
+            if !self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartUnit(target.clone())) {
+                self.push_start_failed(target, false);
             }
         }
 
@@ -625,9 +690,8 @@ pub mod unix {
             self.next_retry = Some(now + delay);
             self.events.push_back(LauncherEvent::BusReady(false));
             for (_, op) in self.pending.drain() {
-                if let Some(id) = op.start_app_id() {
-                    self.events
-                        .push_back(LauncherEvent::StartFailed { id: id.clone(), refused: false });
+                if let Some(target) = op.start_target().cloned() {
+                    self.events.push_back(target.into_failed_event(false));
                 }
             }
         }

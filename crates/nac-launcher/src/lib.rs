@@ -4,6 +4,7 @@
 //! state transition and failure mode is tested on the PC with a caller-driven monotonic clock.
 
 pub mod dbus;
+pub mod firewall;
 pub mod launcher;
 pub mod layout;
 pub mod manifest;
