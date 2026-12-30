@@ -1,0 +1,74 @@
+name: Pages
+
+# Publishes `site/` together with the signed `update.toml` from the newest tagged release.
+#
+# - Runs when `site/` or this workflow changes on `main`.
+# - Runs on manual `release: [published]` (non-prerelease) and via `workflow_call` at the end of
+#   `release.yml` for tagged releases.
+# - Can be started manually via `workflow_dispatch`.
+#
+# If no non-prerelease tagged release exists yet, `site/` is published alone. Any API or download
+# error ends the job so a live page with `update.toml` is never replaced by one without it.
+on:
+  push:
+    branches: [main]
+    paths:
+      - site/**
+      - .github/workflows/pages.yml
+  release:
+    types: [published]
+  workflow_call:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build site
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Assemble site and copy update.toml from latest tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf _site
+          cp -R site _site
+          touch _site/.nojekyll
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases \
+            --json tagName,isLatest --jq '[.[] | select(.isLatest)][0].tagName // empty')
+          if [ -n "$tag" ]; then
+            gh release download "$tag" --pattern update.toml --dir _site --clobber
+          fi
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

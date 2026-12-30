@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>nac-launcher, apps for the Continental NAC head unit</title>
+  <meta name="description" content="A launcher and small apps for the rooted Continental NAC Wave 2 head unit (firmware 21.08.90.52).">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top">nac-launcher</a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#apps">Apps</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/lloesche/nac-launcher/releases">Downloads</a>
+        <a class="icon-link" href="https://github.com/lloesche/nac-launcher"><svg class="gh-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>Source</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top" class="wrap">
+    <section class="hero">
+      <div class="hero-copy">
+        <p class="eyebrow">Continental NAC Wave 2 · Firmware 21.08.90.52 · Rooted</p>
+        <h1>Custom apps for the NAC head unit</h1>
+        <p class="lead">
+          <code>nac-launcher</code> takes the place of the web browser behind the unit's
+          <strong>Connect Apps</strong> button and starts small apps on the touchscreen
+          and the top screen.
+        </p>
+        <div class="actions">
+          <a class="btn btn-primary" href="https://github.com/lloesche/nac-launcher/releases">Download installer</a>
+          <a class="btn btn-secondary icon-link" href="https://github.com/lloesche/nac-launcher"><svg class="gh-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>View source</a>
+        </div>
+      </div>
+
+      <figure class="hero-art">
+        <img src="img/launcher-grid.png" width="800" height="425" alt="Applications grid shown in place of the browser behind Connect Apps">
+        <figcaption>The launcher grid that opens behind Connect Apps.</figcaption>
+      </figure>
+    </section>
+
+    <aside class="notice" role="note">
+      <strong>In development.</strong> Use at your own risk.
+    </aside>
+
+    <section id="apps" class="section">
+      <h2>Apps</h2>
+      <p class="section-intro">
+        Each app has its own folder on the unit. Only two small files of the original system are
+        changed, and the installer can undo both.
+      </p>
+
+      <div class="app-grid">
+        <article class="card">
+          <div class="card-media card-media-icon">
+            <img src="img/stopper.svg" width="96" height="96" alt="Start/Stop Stopper icon">
+          </div>
+          <div class="card-body">
+            <h3>Start/Stop Stopper</h3>
+            <p>
+              Tired of the engine stopping at every red light? This switches Stop and Start off
+              for you, every time you start the car.
+            </p>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-media">
+            <img src="img/van-diesel.png" width="768" height="400" alt="Van Diesel driving dashboard showing revs, speed, gear, G-meter, and timers">
+          </div>
+          <div class="card-body">
+            <h3>Van Diesel</h3>
+            <p>
+              A sporty dashboard for the top screen: speed, revs, gear, how hard you brake,
+              accelerate and corner, and your times from 0 to 100 and 80 to 120 km/h.
+            </p>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-media">
+            <img src="img/light-foot.png" width="768" height="400" alt="Light Foot eco-driving dashboard showing gentleness gauge, fuel consumption, range, and coasting hint">
+          </div>
+          <div class="card-body">
+            <h3>Light Foot</h3>
+            <p>
+              Shows how gently you drive, what you use now and on this trip, how far the tank will
+              take you, and when you roll without using any fuel.
+            </p>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section id="install" class="section">
+      <h2>Install and undo</h2>
+      <p class="section-intro">
+        Installation runs over SSH from Windows, Linux, or macOS with one self-contained program.
+        Everything needed for the unit is inside it.
+      </p>
+
+      <ol class="steps">
+        <li>
+          <h3>1. Download</h3>
+          <p>
+            Fetch the <code>nac-launcher-install</code> archive for your computer from
+            <a href="https://github.com/lloesche/nac-launcher/releases">GitHub Releases</a>
+            and unpack it.
+          </p>
+        </li>
+        <li>
+          <h3>2. Connect and install</h3>
+          <p>
+            Join the rooted unit's Wi-Fi hotspot (<code>172.31.254.1</code> by default, or pass
+            <code>--host &lt;address&gt;</code>) and run:
+          </p>
+          <pre><code>nac-launcher-install install</code></pre>
+        </li>
+        <li>
+          <h3>3. Check or undo</h3>
+          <p>
+            Check what is running, or remove the launcher and its apps and restore the original
+            browser and top screen settings at any time:
+          </p>
+          <pre><code>nac-launcher-install status
+nac-launcher-install uninstall</code></pre>
+        </li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-links">
+        <a href="https://github.com/lloesche/nac-launcher/releases">Downloads</a>
+        <a class="icon-link" href="https://github.com/lloesche/nac-launcher"><svg class="gh-icon" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M6.766 11.328c-2.063-.25-3.516-1.734-3.516-3.656 0-.781.281-1.625.75-2.188-.203-.515-.172-1.609.063-2.062.625-.078 1.468.25 1.968.703.594-.187 1.219-.281 1.985-.281.765 0 1.39.094 1.953.265.484-.437 1.344-.765 1.969-.687.218.422.25 1.515.046 2.047.5.593.766 1.39.766 2.203 0 1.922-1.453 3.375-3.547 3.64.531.344.89 1.094.89 1.954v1.625c0 .468.391.734.86.547C13.781 14.359 16 11.53 16 8.03 16 3.61 12.406 0 7.984 0 3.563 0 0 3.61 0 8.031a7.88 7.88 0 0 0 5.172 7.422c.422.156.828-.125.828-.547v-1.25c-.219.094-.5.156-.75.156-1.031 0-1.64-.562-2.078-1.609-.172-.422-.36-.672-.719-.719-.187-.015-.25-.093-.25-.187 0-.188.313-.328.625-.328.453 0 .844.281 1.25.86.313.452.64.655 1.031.655s.641-.14 1-.5c.266-.265.47-.5.657-.656"/></svg>Source code</a>
+        <a href="https://github.com/lloesche/nactwin">nactwin emulator</a>
+      </div>
+      <p class="footer-meta">
+        Code under <a href="https://github.com/lloesche/nac-launcher/blob/main/LICENSE">MIT License</a> ·
+        Typeface Questrial under <a href="fonts/Questrial-OFL.txt">SIL OFL 1.1</a>
+      </p>
+    </div>
+  </footer>
+</body>
+</html>

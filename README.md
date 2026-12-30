@@ -42,7 +42,7 @@ the unit's Connect Apps button and starts apps of our own.
 | `nac-apps` | shared app folder layout, manifest parsing, locking, tidying, update, and revert |
 | `nac-app` | the Rust library for apps: main loop, screens, drawing, the car's signals |
 | installer | sets a unit up over SSH from a PC, and undoes it |
-| apps | the first is the Start/Stop Stopper, which switches Stop and Start off at every ignition on |
+| apps | the first is the Start/Stop Stopper, which switches Stop and Start off every time the ignition comes on |
 
 [nactwin](https://github.com/lloesche/nactwin), an emulator of the head unit, is where all of this is
 developed and tested.

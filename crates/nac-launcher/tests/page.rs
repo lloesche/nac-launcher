@@ -183,6 +183,36 @@ fn scrolled_grid_with_icons_matches_reference_picture() {
     assert_picture(&picture, golden_base("scrolled"));
 }
 
+#[test]
+fn site_grid_matches_reference_picture() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let apps = vec![
+        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.1.0", AppKind::Task, false, true),
+        sample_app("van-diesel", "Van Diesel", "0.1.0", AppKind::Top, false, true),
+        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, true),
+    ];
+    let mut launcher = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("start-stop-stopper").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    let load_icon = |dir: &str| {
+        let bytes = std::fs::read(workspace.join("apps").join(dir).join("icon.png")).unwrap();
+        Image::from_png(&bytes).unwrap()
+    };
+    let icons = BTreeMap::from([
+        (AppId::parse("start-stop-stopper").unwrap(), load_icon("start-stop-stopper")),
+        (AppId::parse("van-diesel").unwrap(), load_icon("van-diesel")),
+        (AppId::parse("light-foot").unwrap(), load_icon("light-foot")),
+    ]);
+    let mut picture = Picture::new();
+    draw_page(&launcher.page(), &icons, &mut picture);
+    assert_picture(&picture, workspace.join("site").join("img").join("launcher-grid"));
+}
+
 fn sample_icons() -> BTreeMap<AppId, Image> {
     BTreeMap::from([
         (

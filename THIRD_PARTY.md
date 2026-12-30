@@ -35,3 +35,10 @@ and GPL-3.0.
 | `ring` | Cryptographic primitives (compiled for ARMv7 with pinned `zig cc`) | ISC-style / OpenSSL / BoringSSL (see crate `LICENSE`) |
 | `webpki-roots` | Mozilla root CA certificates compiled into the binary | CDLA-Permissive-2.0 |
 | `httparse` | HTTP/1.1 response head and chunk-size parser | MIT OR Apache-2.0 |
+
+## Project Website (`site/`)
+
+| Asset | Origin | Licence |
+|---|---|---|
+| `mark-github` SVG icon (inlined in `site/index.html`) | GitHub Octicons (`primer/octicons`) | MIT |
+| `site/fonts/Questrial-Regular.ttf` | Questrial Regular | SIL Open Font License 1.1 (`site/fonts/Questrial-OFL.txt`) |
