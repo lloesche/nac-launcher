@@ -379,13 +379,8 @@ mod tests {
             let mut store = Store::<Config>::open_at(path.clone(), Duration::from_millis(10));
             // Write B (1) and confirm it actually hits disk first.
             store.change(|c| c.count = 1);
-            for _ in 0..50 {
-                if load_toml::<Config>(&path) == Some(Config { enabled: false, count: 1 }) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            assert_eq!(load_toml::<Config>(&path), Some(Config { enabled: false, count: 1 }));
+            let first = Config { enabled: false, count: 1 };
+            assert!(within_ten_seconds(|| load_toml::<Config>(&path).as_ref() == Some(&first)));
 
             // Now revert back to A (0, equal to initial default): worker must write A too.
             store.change(|c| c.count = 0);
