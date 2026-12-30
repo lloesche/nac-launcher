@@ -1,3 +1,5 @@
+id = "start-stop-stopper"
+version = "0.1.0"
 name = "Start/Stop Stopper"
 icon = "icon.png"
 program = "start-stop-stopper"

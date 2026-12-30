@@ -77,12 +77,10 @@ pub mod unix {
     use crate::launcher::Event as LauncherEvent;
     use crate::manifest::{AppId, AppManifest};
     use crate::portal::{PORTAL_BUS_NAME, portal_response};
-    use crate::units::{
-        UnitSnapshot, clear_result, parse_statm_rss_bytes, unit_name, write_unit_file,
-    };
+    use crate::units::{UnitSnapshot, clear_result, parse_statm_rss_bytes, unit_name};
 
     const CALL_TIMEOUT: Duration = Duration::from_secs(3);
-    const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
+    const RELOAD_TIMEOUT: Duration = Duration::from_secs(30);
     const DBUS_NAME_FLAG_DO_NOT_QUEUE: u32 = 4;
     const DBUS_REQUEST_NAME_REPLY_EXISTS: u32 = 3;
 
@@ -106,13 +104,12 @@ pub mod unix {
     enum PendingOp {
         RequestName,
         AddMatch,
+        Reload,
         NodeState,
-        StartCheckUnit(AppId),
-        StartCheckReload(AppId),
-        StartWaitReload(AppId),
         StartResetFailed(AppId),
         StartUnit(AppId),
         StopUnit,
+        StopOrphan(AppId),
         PollGetUnit(AppId),
         PollUnitProps { id: AppId, path: String },
         PollServiceProps { id: AppId, snap: UnitSnapshot },
@@ -121,11 +118,7 @@ pub mod unix {
     impl PendingOp {
         fn start_app_id(&self) -> Option<&AppId> {
             match self {
-                Self::StartCheckUnit(id)
-                | Self::StartCheckReload(id)
-                | Self::StartWaitReload(id)
-                | Self::StartResetFailed(id)
-                | Self::StartUnit(id) => Some(id),
+                Self::StartResetFailed(id) | Self::StartUnit(id) => Some(id),
                 _ => None,
             }
         }
@@ -145,6 +138,7 @@ pub mod unix {
         conn: Option<Connection<UnixStream>>,
         pending: HashMap<Serial, PendingOp>,
         events: VecDeque<LauncherEvent>,
+        stopped_orphans: VecDeque<AppId>,
         name_owned: bool,
         name_taken: bool,
         visible: bool,
@@ -159,6 +153,7 @@ pub mod unix {
                 conn: None,
                 pending: HashMap::new(),
                 events: VecDeque::new(),
+                stopped_orphans: VecDeque::new(),
                 name_owned: false,
                 name_taken: false,
                 visible: false,
@@ -187,6 +182,23 @@ pub mod unix {
         /// Returns `true` if the bus connection has completed `Hello`.
         pub fn is_ready(&self) -> bool {
             self.conn.as_ref().is_some_and(Connection::is_ready)
+        }
+
+        /// Issues `org.freedesktop.systemd1.Manager.Reload` and reports the outcome via
+        /// [`LauncherEvent::ReloadDone`].
+        pub fn reload_systemd(&mut self, now: Instant) {
+            if self.pending.values().any(|op| matches!(op, PendingOp::Reload)) {
+                return;
+            }
+            let m = Method {
+                destination: SYSTEMD_DEST,
+                path: SYSTEMD_PATH,
+                interface: SYSTEMD_MGR,
+                member: "Reload",
+            };
+            if !self.call_op(m, &Body::new(), now + RELOAD_TIMEOUT, PendingOp::Reload) {
+                self.events.push_back(LauncherEvent::ReloadDone(false));
+            }
         }
 
         /// Returns the next monotonic deadline (handshake, call timeout, or reconnect).
@@ -236,6 +248,28 @@ pub mod unix {
             self.events.pop_front()
         }
 
+        /// Pops the next orphan unit id whose `StopUnit` was accepted (or already absent), so the
+        /// caller can safely delete its unit file.
+        pub fn pop_stopped_orphan(&mut self) -> Option<AppId> {
+            self.stopped_orphans.pop_front()
+        }
+
+        /// Stops an orphan `nac-app-<id>.service` unit; once accepted, `id` is returned from
+        /// [`Self::pop_stopped_orphan`].
+        pub fn stop_orphan(&mut self, id: &AppId, now: Instant) -> bool {
+            let mut body = Body::new();
+            if body.string(&unit_name(id)).is_err() || body.string("replace").is_err() {
+                return false;
+            }
+            let m = Method {
+                destination: SYSTEMD_DEST,
+                path: SYSTEMD_PATH,
+                interface: SYSTEMD_MGR,
+                member: "StopUnit",
+            };
+            self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StopOrphan(id.clone()))
+        }
+
         /// Queries `NodeStateManager.GetNodeState` (deduplicated if one is already in flight).
         pub fn query_node_state(&mut self, now: Instant) {
             if self.pending.values().any(|op| matches!(op, PendingOp::NodeState)) {
@@ -250,38 +284,28 @@ pub mod unix {
             let _ = self.call_op(m, &Body::new(), now + CALL_TIMEOUT, PendingOp::NodeState);
         }
 
-        /// Starts an app as one operation: drops any in-flight or buffered poll for `app.id`,
-        /// clears `<id>.result`, writes its unit file if changed, checks `NeedDaemonReload`,
-        /// resets failed state, and calls `StartUnit`.
-        pub fn start_app(
-            &mut self,
-            app: &AppManifest,
-            systemd_dir: &Path,
-            runtime_dir: &Path,
-            launcher_bin: &str,
-            now: Instant,
-        ) -> StartDispatch {
+        /// Starts an app as one operation: drops any in-flight or buffered poll for `id`,
+        /// clears `<id>.result`, resets failed state, and calls `StartUnit`.
+        ///
+        /// Unit files are written and reloaded on startup (and after updates/reverts), so starting
+        /// an app never writes files or triggers `Reload`.
+        pub fn start_app(&mut self, id: &AppId, runtime_dir: &Path, now: Instant) -> StartDispatch {
             // Drop stale in-flight and already-buffered polls for this app so an older Inactive
             // reply cannot overwrite the optimistic Activating state.
-            self.drop_unit_polls(&app.id);
+            self.drop_unit_polls(id);
 
-            clear_result(runtime_dir, &app.id);
-            if let Err(err) = write_unit_file(systemd_dir, app, launcher_bin) {
-                log(format_args!("nac-launcher: write unit for {} failed: {err}", app.id));
-                return StartDispatch::Refused;
-            }
+            clear_result(runtime_dir, id);
             let mut body = Body::new();
-            if body.string(&unit_name(&app.id)).is_err() {
+            if body.string(&unit_name(id)).is_err() {
                 return StartDispatch::Refused;
             }
             let m = Method {
                 destination: SYSTEMD_DEST,
                 path: SYSTEMD_PATH,
                 interface: SYSTEMD_MGR,
-                member: "GetUnit",
+                member: "ResetFailedUnit",
             };
-            if self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartCheckUnit(app.id.clone()))
-            {
+            if self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartResetFailed(id.clone())) {
                 StartDispatch::Started
             } else {
                 StartDispatch::TransientFail
@@ -424,6 +448,24 @@ pub mod unix {
                     Err(err) => log(format_args!("nac-launcher: RequestName failed: {err}")),
                 },
                 PendingOp::AddMatch | PendingOp::StopUnit => {}
+                PendingOp::StopOrphan(id) => match result {
+                    Ok(_) => self.stopped_orphans.push_back(id),
+                    Err(Error::Service { ref name, .. })
+                        if name == "org.freedesktop.systemd1.NoSuchUnit" =>
+                    {
+                        self.stopped_orphans.push_back(id);
+                    }
+                    Err(err) => {
+                        log(format_args!("nac-launcher: StopUnit for orphan {id} failed: {err}"));
+                    }
+                },
+                PendingOp::Reload => match result {
+                    Ok(_) => self.events.push_back(LauncherEvent::ReloadDone(true)),
+                    Err(err) => {
+                        log(format_args!("nac-launcher: systemd Reload failed: {err}"));
+                        self.events.push_back(LauncherEvent::ReloadDone(false));
+                    }
+                },
                 PendingOp::NodeState => {
                     if let Ok(rep) = result {
                         let val = rep
@@ -436,45 +478,6 @@ pub mod unix {
                         }
                     }
                 }
-                PendingOp::StartCheckUnit(id) => match result {
-                    Ok(rep) => {
-                        if let Ok(mut r) = rep.body.reader("o")
-                            && let Ok(path) = r.object_path().map(str::to_owned)
-                        {
-                            self.step_check_reload(id, &path, now);
-                        } else {
-                            self.step_reset_failed(id, now);
-                        }
-                    }
-                    Err(_) => {
-                        // New unit file not yet loaded: systemd 204 picks it up without reload.
-                        self.step_reset_failed(id, now);
-                    }
-                },
-                PendingOp::StartCheckReload(id) => {
-                    let need = result
-                        .ok()
-                        .and_then(|rep| {
-                            rep.body.reader("v").ok().and_then(|mut r| {
-                                r.variant(|sig, vr| {
-                                    if sig == "b" {
-                                        vr.bool()
-                                    } else {
-                                        vr.skip_value(sig)?;
-                                        Ok(false)
-                                    }
-                                })
-                                .ok()
-                            })
-                        })
-                        .unwrap_or(false);
-                    if need {
-                        self.step_daemon_reload(id, now);
-                    } else {
-                        self.step_reset_failed(id, now);
-                    }
-                }
-                PendingOp::StartWaitReload(id) => self.step_reset_failed(id, now),
                 PendingOp::StartResetFailed(id) => {
                     // ResetFailedUnit on an unknown unit is not an error; proceed to StartUnit.
                     self.step_start_unit(id, now);
@@ -571,61 +574,6 @@ pub mod unix {
                     member: "AddMatch",
                 };
                 let _ = self.call_op(m, &rule, now + CALL_TIMEOUT, PendingOp::AddMatch);
-            }
-        }
-
-        fn step_check_reload(&mut self, id: AppId, unit_path: &str, now: Instant) {
-            let mut body = Body::new();
-            if body.string("org.freedesktop.systemd1.Unit").is_err()
-                || body.string("NeedDaemonReload").is_err()
-            {
-                self.step_reset_failed(id, now);
-                return;
-            }
-            let m = Method {
-                destination: SYSTEMD_DEST,
-                path: unit_path,
-                interface: DBUS_PROPS,
-                member: "Get",
-            };
-            if !self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartCheckReload(id.clone()))
-            {
-                self.events.push_back(LauncherEvent::StartFailed { id, refused: false });
-            }
-        }
-
-        fn step_daemon_reload(&mut self, id: AppId, now: Instant) {
-            let m = Method {
-                destination: SYSTEMD_DEST,
-                path: SYSTEMD_PATH,
-                interface: SYSTEMD_MGR,
-                member: "Reload",
-            };
-            if !self.call_op(
-                m,
-                &Body::new(),
-                now + RELOAD_TIMEOUT,
-                PendingOp::StartWaitReload(id.clone()),
-            ) {
-                self.events.push_back(LauncherEvent::StartFailed { id, refused: false });
-            }
-        }
-
-        fn step_reset_failed(&mut self, id: AppId, now: Instant) {
-            let mut body = Body::new();
-            if body.string(&unit_name(&id)).is_err() {
-                self.events.push_back(LauncherEvent::StartFailed { id, refused: true });
-                return;
-            }
-            let m = Method {
-                destination: SYSTEMD_DEST,
-                path: SYSTEMD_PATH,
-                interface: SYSTEMD_MGR,
-                member: "ResetFailedUnit",
-            };
-            if !self.call_op(m, &body, now + CALL_TIMEOUT, PendingOp::StartResetFailed(id.clone()))
-            {
-                self.events.push_back(LauncherEvent::StartFailed { id, refused: false });
             }
         }
 

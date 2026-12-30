@@ -8,6 +8,7 @@ What runs on the unit, and what happens when something goes wrong. What an app l
 | Crate | Runs on | What it does |
 |---|---|---|
 | `crates/nac-dbus` | unit | D-Bus that never blocks: calls with a time limit, signals, and objects of our own |
+| `crates/nac-apps` | unit, PC | app folder layout, `app.toml` parsing, locking, tidying, update, and revert |
 | `crates/nac-draw` | unit, PC | what an app draws with, and the renderers that turn it into a picture |
 | `crates/nac-app` | unit | the library for apps: the loop, health, the car, the screens |
 | `crates/nac-launcher` | unit | the launcher, built on the three above |
@@ -22,9 +23,27 @@ library is optional; any program that behaves as the unit file below expects is 
 
 ## An app on the unit
 
-A folder `/mnt/mmc_ovip_rw/apps/<id>/`; the folder's name (`a-z`, `0-9`, `-`) is the app's id.
+Apps and settings live in two folders on the eMMC:
+
+```
+/mnt/mmc_ovip_rw/apps/
+    van-diesel-0.2.0.app/     live; the only kind the launcher shows
+    van-diesel-0.1.0.bak/     the version before, one at most
+    van-diesel-0.3.0.stg/     being put in place
+/mnt/mmc_ovip_rw/settings/
+    van-diesel.toml           stays through each update and each way back
+    launcher.toml             the launcher's own settings
+```
+
+A folder's name in `apps/` means nothing except its ending (`.app`, `.bak`, or `.stg`). Folder
+names and `program` names must contain only `[A-Za-z0-9._+-]` so they are safe in systemd unit
+files without quoting or `%` expansion; anything else is skipped and logged. The app's `id`
+(`a-z`, `0-9`, `-`, with `launcher` reserved) and version (`MAJOR.MINOR.PATCH` or
+`MAJOR.MINOR.PATCH-dev.<N>` for builds from `main`) stand in `app.toml`:
 
 ```toml
+id = "start-stop-stopper"
+version = "0.1.0"
 name = "Start/Stop Stopper"
 icon = "icon.png"                # 96x96, PNG with transparency
 program = "start-stop-stopper"   # in this folder
@@ -36,6 +55,26 @@ on_ignition = true               # may start at every ignition on
 `on_boot` and `on_ignition` say what makes sense for the app; the user's switch in the launcher
 decides whether it happens. Unknown keys are ignored, so that newer apps run on older launchers. A
 folder with a broken `app.toml` is skipped and logged.
+
+The launcher shows `.app` folders only. A `.stg` folder is never run and never deleted by the
+launcher (an install may be in progress).
+
+- **Updating without a gap.** All components that move app folders share one advisory lock
+  (`/mnt/mmc_ovip_rw/apps/.lock`); if the launcher cannot acquire it at startup, it scans read-only
+  without tidying. A staged `.stg` package with a bad `id`, `version`, or `program` is refused
+  before touching the live folder. An update renames `.stg` to a free `.app` folder (choosing a
+  trailing `-<N>` higher than all existing folders of the same `(id, version)` regardless of their
+  names), deletes any preexisting `.bak` (removing `app.toml` last so a half-deleted backup stays
+  recognizable), and then renames the old `.app` to `.bak`. There are never two `.bak` folders. If
+  power fails between renames, two `.app` folders exist for the same `id`: the higher version wins
+  (breaking equal versions by the higher trailing number, never by modification time), any older
+  `.bak` is deleted first, and the demoted `.app` moves to `.bak` so it always beats an older
+  backup even after a revert. A `.bak` with no live `.app` is left untouched and never shown.
+- **Going back (revert).** The launcher stops the app, renames `.bak` to a free `.app` folder, and
+  then renames the previous `.app` to `.bak`. If power fails in between, the higher version still
+  wins on the next start, so nothing happened and the driver can try again. Running the same swap
+  a second time goes forward again. *(The on-screen Updates page that triggers updates and revert is
+  not built yet; the layout, locking, recovery, and swap helpers live in `crates/nac-apps`.)*
 
 A third kind, an app with a window on the touchscreen, follows with the first app that needs one. It
 is known to work: the launcher destroys its surface, and the app registers one under the same name.
@@ -159,10 +198,16 @@ loop stops answering the watchdog, and systemd starts the app again.
 
 ### Keeping things
 
-`Store` keeps one small document per app: a new file, flushed, renamed over the old one, and the folder
-flushed. After a power cut there is the old or the new version. Flushing can take seconds, so a thread
-of its own does it, never the loop. It writes at most once a minute, whatever the app does. A file that
-can't be read counts as missing and is logged.
+`Store` keeps one plain TOML file per app in `/mnt/mmc_ovip_rw/settings/<id>.toml` (mode `0600`,
+for root only), keyed by the app's `id` (passed by the launcher in `NAC_APP_ID`), so settings
+survive every update and revert. The launcher's own settings live in `settings/launcher.toml` with
+autostart switches under `[autostart]`. If `NAC_APP_ID` is not set (e.g. a binary started by hand),
+`Store` logs that and keeps settings in memory only. Unknown keys are ignored and missing keys take
+their defaults so an older version can read what a newer one wrote. Writes go to a new temporary
+file (removing any leftover first), flushed, renamed over the old one, and the folder flushed.
+After a power cut there is the old or the new version. Flushing can take seconds, so a thread of
+its own does it, never the loop. It writes at most once a minute, whatever the app does. A file
+that can't be read counts as missing and is logged.
 
 ## The launcher
 
@@ -207,9 +252,10 @@ It writes a unit file into `/run/systemd/system`, which is in RAM, and lets syst
 ConditionPathExists=!/run/prohibit_service_start
 
 [Service]
-ExecStart=/mnt/mmc_ovip_rw/apps/van-diesel/van-diesel
-WorkingDirectory=/mnt/mmc_ovip_rw/apps/van-diesel
+ExecStart=/mnt/mmc_ovip_rw/apps/van-diesel-0.2.0.app/van-diesel
+WorkingDirectory=/mnt/mmc_ovip_rw/apps/van-diesel-0.2.0.app
 Environment=XDG_RUNTIME_DIR=/tmp
+Environment=NAC_APP_ID=van-diesel
 NotifyAccess=main
 LimitCORE=1
 TimeoutAbortSec=2
@@ -242,11 +288,16 @@ The unit has systemd 204 with the maker's changes. What matters there:
   weight inside the unit's group for services would only count against those, not against CarPlay.
 - `READY=1` only means something with `Type=notify`. A dashboard is ready when its loop runs, also
   without a connection to the car.
-- systemd finds a new unit file by itself, but not a changed one. The files depend only on the app's id
-  and kind, so a reload (half a second) is rare.
+- systemd 204 caches a missing unit if queried before its file exists, and `NeedDaemonReload` does
+  not report it. At each start, the launcher writes any unit file that differs (showing an error in
+  the app's row if it cannot be written, while still letting a running app be stopped), stops and
+  removes any `nac-app-*` unit without a live app (only after a complete scan and only once
+  `StopUnit` is accepted), and always calls `Reload` once after the unit has booted (30 s call
+  timeout, retrying with growing pauses up to a fixed limit before logging and letting starts try).
+  Starting an app never writes or reloads.
 - The unit's kernel has neither memory limits for groups nor CPU quotas. So all apps share one of the
-  four cores, and every five seconds the launcher compares each app's memory with 100 MB. An app above
-  that is stopped and marked; it can be started again by hand.
+  four cores, and every five seconds the launcher compares each app's memory with 200 MB. An app above
+  that is stopped, logged with its memory usage, and marked; it can be started again by hand.
 
 systemd forgets a unit that has ended well, its status text included. The one text about how an app ended
 therefore stands in `/run/nac-launcher/<id>.result`: a task writes how it went, also when it failed, and

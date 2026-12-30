@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use nac_draw::{Image, Picture, assert_picture};
 use nac_launcher::launcher::{Event, Launcher, Memory, OOM_RESULT_TEXT};
-use nac_launcher::manifest::{AppId, AppKind, AppManifest};
+use nac_launcher::manifest::{AppId, AppKind, AppManifest, AppVersion};
 use nac_launcher::render::draw_page;
 use nac_launcher::units::{ActiveState, UnitSnapshot};
 
@@ -23,13 +23,14 @@ fn sample_app(
 ) -> AppManifest {
     AppManifest {
         id: AppId::parse(id).unwrap(),
+        version: AppVersion::parse("0.1.0").unwrap(),
         name: name.to_owned(),
         icon: None,
         program: id.to_owned(),
         kind,
         on_boot,
         on_ignition,
-        dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{id}")),
+        dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{id}-0.1.0.app")),
     }
 }
 

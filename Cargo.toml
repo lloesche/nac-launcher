@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/nac-dbus",
+    "crates/nac-apps",
     "crates/nac-app",
     "crates/nac-draw",
     "crates/nac-launcher",

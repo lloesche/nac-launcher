@@ -276,13 +276,14 @@ mod tests {
 
         let apps = vec![AppManifest {
             id: AppId::parse("van-diesel").unwrap(),
+            version: crate::manifest::AppVersion::parse("0.2.0").unwrap(),
             name: "Van Diesel With A Very Long Title That Must Be Ellipsized Cleanly".to_owned(),
             icon: None,
             program: "van-diesel".to_owned(),
             kind: AppKind::Top,
             on_boot: false,
             on_ignition: true,
-            dir: PathBuf::from("/mnt/mmc_ovip_rw/apps/van-diesel"),
+            dir: PathBuf::from("/mnt/mmc_ovip_rw/apps/van-diesel-0.2.0.app"),
         }];
         let populated = Launcher::new(apps, BTreeMap::new(), Memory::default(), true);
         draw_page(&populated.page(), &icons, &mut picture);

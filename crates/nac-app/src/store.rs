@@ -6,7 +6,7 @@
 //! last time when the store is dropped (bounded to one second so a stalled disk cannot wedge
 //! shutdown).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+/// Persistent settings directory on the unit (`/mnt/mmc_ovip_rw/settings`).
+pub const SETTINGS_DIR: &str = "/mnt/mmc_ovip_rw/settings";
 
 /// Minimum interval between consecutive background disk writes (1 minute).
 const WRITE_COOLDOWN: Duration = Duration::from_secs(60);
@@ -39,15 +42,27 @@ pub struct Store<T> {
 }
 
 impl<T: Serialize + DeserializeOwned + Default> Store<T> {
-    /// Opens the app's persistent TOML document beside its executable.
+    /// Opens the app's persistent TOML document at `/mnt/mmc_ovip_rw/settings/<id>.toml`.
     ///
-    /// Missing, unreadable, or corrupt files are logged and fall back to `T::default()`.
+    /// The app's `id` comes from `NAC_APP_ID` (set by the launcher). When `NAC_APP_ID` is unset or
+    /// invalid (for example when running a binary by hand), logs that and keeps settings in memory
+    /// only. Missing, unreadable, or corrupt files are logged and fall back to `T::default()`.
     pub fn open() -> Self {
-        let path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("state.toml")))
-            .unwrap_or_else(|| PathBuf::from("state.toml"));
-        Self::open_at(path, WRITE_COOLDOWN)
+        let app_id = crate::process::detect_app_id();
+        Self::open_for_id(app_id.as_deref(), Path::new(SETTINGS_DIR), WRITE_COOLDOWN)
+    }
+
+    fn open_for_id(app_id: Option<&str>, settings_dir: &Path, cooldown: Duration) -> Self {
+        match store_path_for(app_id, settings_dir) {
+            Some(path) => Self::open_at(path, cooldown),
+            None => {
+                crate::process::log(format_args!(
+                    "nac-app: {} not set; keeping settings in memory only",
+                    crate::process::APP_ID_ENV
+                ));
+                Self::in_memory(T::default())
+            }
+        }
     }
 
     /// Opens a persistent TOML document at `path` with the default 60-second write cooldown.
@@ -164,6 +179,13 @@ impl<T> Drop for Store<T> {
     }
 }
 
+/// Resolves the settings file path for an app from its validated `app_id`, returning `None` when
+/// no valid `id` is available.
+pub(crate) fn store_path_for(app_id: Option<&str>, settings_dir: &Path) -> Option<PathBuf> {
+    let id = app_id.filter(|s| crate::process::validate_app_id(s).is_ok())?;
+    Some(settings_dir.join(format!("{id}.toml")))
+}
+
 fn load_toml<T: DeserializeOwned>(path: &Path) -> Option<T> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
@@ -267,7 +289,9 @@ fn writer_loop(path: &Path, shared: &(Mutex<Shared>, Condvar), cooldown: Duratio
 }
 
 /// Atomically replaces `path` via `<path>.tmp` + rename. When `sync` is `true` (eMMC storage),
-/// flushes the file and parent directory so a power cut leaves either the old or the new version.
+/// creates the temporary file with mode `0600` on Unix (removing any leftover temporary file
+/// first), flushes the file and parent directory so a power cut leaves either the old or the new
+/// version.
 pub fn write_atomic(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
     let parent =
         path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -276,8 +300,17 @@ pub fn write_atomic(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
     tmp.push(".tmp");
     let tmp_path = PathBuf::from(tmp);
 
+    let _ = fs::remove_file(&tmp_path);
+
     let write_res = (|| -> io::Result<()> {
-        let mut file = File::create(&tmp_path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if sync {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
         file.write_all(data)?;
         if sync {
             file.sync_all()?;
@@ -296,7 +329,7 @@ pub fn write_atomic(path: &Path, data: &[u8], sync: bool) -> io::Result<()> {
 
     #[cfg(unix)]
     if sync {
-        File::open(parent)?.sync_all()?;
+        fs::File::open(parent)?.sync_all()?;
     }
 
     Ok(())
@@ -362,6 +395,49 @@ mod tests {
     }
 
     #[test]
+    fn store_path_uses_settings_dir_by_app_id_and_stays_in_memory_when_unset() {
+        let settings = Path::new("/mnt/mmc_ovip_rw/settings");
+        assert_eq!(
+            store_path_for(Some("van-diesel"), settings),
+            Some(PathBuf::from("/mnt/mmc_ovip_rw/settings/van-diesel.toml"))
+        );
+        assert_eq!(store_path_for(None, settings), None);
+        assert_eq!(store_path_for(Some("../escape"), settings), None);
+
+        let dir = std::env::temp_dir().join(format!("nac_lstore_noid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let mut store = Store::<Config>::open_for_id(None, &dir, Duration::from_millis(10));
+            store.change(|c| c.count = 9);
+            assert_eq!(store.get().count, 9);
+            assert!(!store.failed());
+        }
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored_and_missing_keys_use_defaults() {
+        #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(default)]
+        struct OldConfig {
+            enabled: bool,
+            count: u32,
+        }
+
+        let dir = std::env::temp_dir().join(format!("nac_lstore_compat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("van-diesel.toml");
+        // Newer version wrote an extra field and omitted `enabled` (using its default).
+        fs::write(&path, "count = 7\nfuture_setting = \"sport\"\n").unwrap();
+
+        let store = Store::<OldConfig>::open_at(path.clone(), Duration::from_secs(60));
+        assert_eq!(store.get(), &OldConfig { enabled: false, count: 7 });
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn failed_write_is_retried_once_storage_becomes_writable() {
         let dir = std::env::temp_dir().join(format!("nac_lstore_retry_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -393,6 +469,26 @@ mod tests {
         let reloaded = Store::<Config>::open_at(path.clone(), Duration::from_secs(60));
         assert_eq!(reloaded.get(), &Config { enabled: false, count: 5 });
         drop(reloaded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn synced_settings_file_is_created_with_0600_mode_and_clears_leftover_tmp() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("nac_lstore_mode_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.toml");
+        let tmp = dir.join("secret.toml.tmp");
+        fs::write(&tmp, b"stale").unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomic(&path, b"token = \"abc\"\n", true).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

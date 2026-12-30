@@ -4,6 +4,7 @@
 //! and never keeps a shadow copy. Task results and launcher-initiated stop reasons are stored in
 //! `/run/nac-launcher/<id>.result` because systemd 204 drops the status of cleanly exited units.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read as _};
@@ -28,8 +29,8 @@ pub const SUPPORTED_FIRMWARE: &str = "21.08.90.52";
 /// Standard path to `/etc/os-release` on the unit.
 pub const OS_RELEASE_PATH: &str = "/etc/os-release";
 
-/// Per-app RSS memory limit (100 MiB). Apps exceeding this are stopped by the launcher.
-pub const MEMORY_LIMIT_BYTES: u64 = 100 * 1024 * 1024;
+/// Per-app RSS memory limit (200 MiB). Apps exceeding this are stopped by the launcher.
+pub const MEMORY_LIMIT_BYTES: u64 = 200 * 1024 * 1024;
 
 /// Maximum byte size of a `<id>.result` or `<id>.panic` file read by the launcher.
 const MAX_RESULT_BYTES: usize = 256;
@@ -123,6 +124,7 @@ pub fn render_unit(app: &AppManifest, launcher_bin: &str) -> String {
     let _ = writeln!(out, "ExecStart={exec_str}");
     let _ = writeln!(out, "WorkingDirectory={dir}");
     let _ = writeln!(out, "Environment=XDG_RUNTIME_DIR=/tmp");
+    let _ = writeln!(out, "Environment={}={}", nac_app::runtime::APP_ID_ENV, app.id);
     let _ = writeln!(out, "NotifyAccess=main");
     let _ = writeln!(out, "LimitCORE=1");
     let _ = writeln!(out, "TimeoutAbortSec=2");
@@ -151,21 +153,79 @@ pub fn render_unit(app: &AppManifest, launcher_bin: &str) -> String {
 }
 
 /// Writes `nac-app-<id>.service` into `systemd_dir` atomically (via `.tmp` + rename), skipping
-/// the write when the file on disk is already byte-identical so systemd does not see a newer mtime
-/// and trigger an unnecessary `daemon-reload`.
+/// the write when the file on disk is already byte-identical. Returns `true` if the file was
+/// created or updated.
 pub fn write_unit_file(
     systemd_dir: &Path,
     app: &AppManifest,
     launcher_bin: &str,
-) -> io::Result<PathBuf> {
+) -> io::Result<bool> {
     fs::create_dir_all(systemd_dir)?;
     let path = systemd_dir.join(unit_name(&app.id));
     let content = render_unit(app, launcher_bin);
     if fs::read(&path).ok().as_deref() == Some(content.as_bytes()) {
-        return Ok(path);
+        return Ok(false);
     }
     write_atomic(&path, content.as_bytes(), false)?;
-    Ok(path)
+    Ok(true)
+}
+
+/// Writes unit files for all `apps` into `systemd_dir`, returning the ids whose unit files could
+/// not be written so the launcher can surface them in each app's row.
+pub fn sync_unit_files(
+    systemd_dir: &Path,
+    apps: &[AppManifest],
+    launcher_bin: &str,
+) -> BTreeSet<AppId> {
+    let mut errors = BTreeSet::new();
+    for app in apps {
+        if let Err(err) = write_unit_file(systemd_dir, app, launcher_bin) {
+            nac_app::runtime::log(format_args!(
+                "nac-launcher: write unit for {} failed: {err}",
+                app.id
+            ));
+            errors.insert(app.id.clone());
+        }
+    }
+    errors
+}
+
+/// Finds `nac-app-<id>.service` unit files in `systemd_dir` that have no matching live app.
+pub fn orphan_unit_ids(systemd_dir: &Path, live_apps: &[AppManifest]) -> Vec<AppId> {
+    let live: BTreeSet<&AppId> = live_apps.iter().map(|a| &a.id).collect();
+    let Ok(entries) = fs::read_dir(systemd_dir) else {
+        return Vec::new();
+    };
+    let mut orphans = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(raw_id) = name.strip_prefix("nac-app-").and_then(|s| s.strip_suffix(".service"))
+        else {
+            continue;
+        };
+        if let Ok(id) = AppId::parse(raw_id)
+            && !live.contains(&id)
+        {
+            orphans.push(id);
+        }
+    }
+    orphans.sort();
+    orphans
+}
+
+/// Removes `nac-app-<id>.service` from `systemd_dir`, ignoring `NotFound`.
+pub fn remove_unit_file(systemd_dir: &Path, id: &AppId) {
+    let path = systemd_dir.join(unit_name(id));
+    if let Err(err) = fs::remove_file(&path)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        nac_app::runtime::log(format_args!(
+            "nac-launcher: remove orphan unit {} failed: {err}",
+            path.display()
+        ));
+    }
 }
 
 /// Path to `/run/nac-launcher/<id>.result`.
@@ -227,20 +287,25 @@ mod tests {
     fn sample_app(kind: AppKind) -> AppManifest {
         AppManifest {
             id: AppId::parse("van-diesel").unwrap(),
+            version: crate::manifest::AppVersion::parse("0.2.0").unwrap(),
             name: "Van Diesel".to_owned(),
             icon: Some("icon.png".to_owned()),
             program: "van-diesel".to_owned(),
             kind,
             on_boot: false,
             on_ignition: true,
-            dir: PathBuf::from("/mnt/mmc_ovip_rw/apps/van-diesel"),
+            dir: PathBuf::from("/mnt/mmc_ovip_rw/apps/van-diesel-0.2.0.app"),
         }
     }
 
     #[test]
     fn dashboard_unit_matches_design_spec() {
-        let unit = render_unit(&sample_app(AppKind::Top), DEFAULT_LAUNCHER_BIN);
+        let app = sample_app(AppKind::Top);
+        let unit = render_unit(&app, DEFAULT_LAUNCHER_BIN);
         assert!(unit.contains("ConditionPathExists=!/run/prohibit_service_start"));
+        assert!(unit.contains(&format!("ExecStart={}", app.program_path().display())));
+        assert!(unit.contains("WorkingDirectory=/mnt/mmc_ovip_rw/apps/van-diesel-0.2.0.app"));
+        assert!(unit.contains("Environment=NAC_APP_ID=van-diesel"));
         assert!(unit.contains("Type=notify"));
         assert!(unit.contains("WatchdogSec=10"));
         assert!(unit.contains("StartLimitInterval=600"));
@@ -254,6 +319,7 @@ mod tests {
     #[test]
     fn task_unit_has_release_exec_stop_post_and_no_notify() {
         let unit = render_unit(&sample_app(AppKind::Task), DEFAULT_LAUNCHER_BIN);
+        assert!(unit.contains("Environment=NAC_APP_ID=van-diesel"));
         assert!(unit.contains("ExecStopPost=/mnt/mmc_ovip_rw/launcher/nac-launcher --release"));
         assert!(!unit.contains("Type=notify"));
         assert!(!unit.contains("Restart=on-failure"));
@@ -294,12 +360,44 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nac_unit_idem_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let app = sample_app(AppKind::Top);
-        let p1 = write_unit_file(&dir, &app, DEFAULT_LAUNCHER_BIN).unwrap();
-        let m1 = fs::metadata(&p1).unwrap().modified().unwrap();
-        let p2 = write_unit_file(&dir, &app, DEFAULT_LAUNCHER_BIN).unwrap();
-        let m2 = fs::metadata(&p2).unwrap().modified().unwrap();
-        assert_eq!(p1, p2);
+        let path = dir.join(unit_name(&app.id));
+        assert!(write_unit_file(&dir, &app, DEFAULT_LAUNCHER_BIN).unwrap());
+        let m1 = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!write_unit_file(&dir, &app, DEFAULT_LAUNCHER_BIN).unwrap());
+        let m2 = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(m1, m2);
+        assert!(sync_unit_files(&dir, &[app], DEFAULT_LAUNCHER_BIN).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_unit_ids_finds_and_removes_units_without_live_app() {
+        let dir = std::env::temp_dir().join(format!("nac_unit_orphan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let live = sample_app(AppKind::Top);
+        write_unit_file(&dir, &live, DEFAULT_LAUNCHER_BIN).unwrap();
+        fs::write(dir.join("nac-app-removed-app.service"), b"[Unit]\n").unwrap();
+        fs::write(dir.join("other.service"), b"[Unit]\n").unwrap();
+
+        let orphans = orphan_unit_ids(&dir, &[live]);
+        assert_eq!(orphans, vec![AppId::parse("removed-app").unwrap()]);
+        remove_unit_file(&dir, &orphans[0]);
+        assert!(!dir.join("nac-app-removed-app.service").exists());
+        assert!(dir.join("nac-app-van-diesel.service").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_unit_files_records_unwriteable_unit_file() {
+        let dir = std::env::temp_dir().join(format!("nac_unit_unwritable_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = sample_app(AppKind::Top);
+        // A directory at the target unit path makes atomic rename fail on both Unix and Windows.
+        fs::create_dir_all(dir.join(unit_name(&app.id))).unwrap();
+
+        let errs = sync_unit_files(&dir, std::slice::from_ref(&app), DEFAULT_LAUNCHER_BIN);
+        assert!(errs.contains(&app.id));
         let _ = fs::remove_dir_all(&dir);
     }
 }

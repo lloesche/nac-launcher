@@ -44,24 +44,32 @@ mod unix_main {
     use nac_launcher::render::draw_page;
     use nac_launcher::units::{
         DEFAULT_LAUNCHER_BIN, OS_RELEASE_PATH, RUNTIME_DIR, SYSTEMD_RUN_DIR, check_firmware,
-        parse_uptime_secs, write_result,
+        orphan_unit_ids, parse_uptime_secs, remove_unit_file, sync_unit_files, write_result,
     };
     use nac_launcher::window::TouchEvent;
     use nac_launcher::window::unix::Window;
+    use serde::{Deserialize, Serialize};
 
     const APPS_DIR: &str = "/mnt/mmc_ovip_rw/apps";
-    const SWITCHES_PATH: &str = "/mnt/mmc_ovip_rw/launcher/switches.toml";
     /// Longest sleep when idle so `/run/prohibit_service_start` is noticed within 500 ms.
     const MAX_IDLE_SLEEP: Duration = Duration::from_millis(500);
     const SHUTDOWN_FLUSH_LIMIT: Duration = Duration::from_millis(500);
 
+    /// Persistent settings stored in `/mnt/mmc_ovip_rw/settings/launcher.toml`.
+    ///
+    /// Switches live under `[autostart]` so future top-level keys remain readable by older
+    /// launchers.
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct LauncherSettings {
+        autostart: BTreeMap<AppId, bool>,
+    }
+
     struct Shell<'a> {
         bus: &'a mut BusClient,
-        switches_store: &'a mut Store<BTreeMap<AppId, bool>>,
+        settings_store: &'a mut Store<LauncherSettings>,
         state_path: &'a Path,
-        systemd_dir: &'a Path,
         runtime_dir: &'a Path,
-        launcher_bin: &'a str,
     }
 
     impl Shell<'_> {
@@ -83,42 +91,45 @@ mod unix_main {
                 let mut follow_up = Vec::new();
                 for act in pending {
                     match act {
-                        Action::Start(id) => {
-                            if let Some(app) = launcher.apps().iter().find(|a| a.id == id) {
-                                match self.bus.start_app(
-                                    app,
-                                    self.systemd_dir,
-                                    self.runtime_dir,
-                                    self.launcher_bin,
-                                    now,
-                                ) {
-                                    StartDispatch::Started => {}
-                                    StartDispatch::TransientFail => {
-                                        follow_up.extend(launcher.handle(
-                                            Event::StartFailed { id, refused: false },
-                                            uptime,
-                                        ));
-                                    }
-                                    StartDispatch::Refused => {
-                                        follow_up.extend(launcher.handle(
-                                            Event::StartFailed { id, refused: true },
-                                            uptime,
-                                        ));
-                                    }
-                                }
+                        Action::Start(id) => match self.bus.start_app(&id, self.runtime_dir, now) {
+                            StartDispatch::Started => {}
+                            StartDispatch::TransientFail => {
+                                follow_up.extend(
+                                    launcher
+                                        .handle(Event::StartFailed { id, refused: false }, uptime),
+                                );
                             }
-                        }
+                            StartDispatch::Refused => {
+                                follow_up.extend(
+                                    launcher
+                                        .handle(Event::StartFailed { id, refused: true }, uptime),
+                                );
+                            }
+                        },
                         Action::Stop(id) => self.bus.stop_app(&id, now),
-                        Action::StopWithReason { id, reason } => {
+                        Action::StopWithReason { id, reason, rss_bytes } => {
+                            if let Some(rss) = rss_bytes {
+                                log(format_args!(
+                                    "nac-launcher: stopping {id}: used {} MiB (limit {} MiB)",
+                                    rss.div_ceil(1024 * 1024),
+                                    nac_launcher::units::MEMORY_LIMIT_BYTES / (1024 * 1024)
+                                ));
+                            }
                             let _ = write_result(self.runtime_dir, &id, &reason);
                             self.bus.stop_app(&id, now);
                         }
                         Action::SaveMemory => save_memory(self.state_path, launcher.memory()),
                         Action::SaveSwitches => {
                             let updated = launcher.switches().clone();
-                            self.switches_store.change(|s| *s = updated);
+                            self.settings_store.change(|s| s.autostart = updated);
                         }
                         Action::QueryNodeState => self.bus.query_node_state(now),
+                        Action::ReloadSystemd => self.bus.reload_systemd(now),
+                        Action::ReloadGaveUp => {
+                            log(format_args!(
+                                "nac-launcher: systemd Reload failed repeatedly; continuing without reload"
+                            ));
+                        }
                         Action::Exit => should_exit = true,
                     }
                 }
@@ -157,21 +168,32 @@ mod unix_main {
         let state_path = runtime_dir.join("state.toml");
         let memory = load_memory(&state_path);
 
-        let apps = scan_apps(Path::new(APPS_DIR));
+        let scan = scan_apps(Path::new(APPS_DIR));
+        let apps = scan.apps;
         let icons = load_icons(&apps);
-        let mut switches_store: Store<BTreeMap<AppId, bool>> =
-            Store::open_path(PathBuf::from(SWITCHES_PATH));
+        let launcher_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned))
+            .unwrap_or_else(|| DEFAULT_LAUNCHER_BIN.to_owned());
+        let systemd_dir = PathBuf::from(SYSTEMD_RUN_DIR);
+        let unit_errors = sync_unit_files(&systemd_dir, &apps, &launcher_bin);
+        // Only treat missing apps as orphans if the apps scan was complete (lock held, no read
+        // errors, no skipped folders); delete unit files only after systemd accepts StopUnit.
+        let mut orphan_units =
+            if scan.complete { orphan_unit_ids(&systemd_dir, &apps) } else { Vec::new() };
+
+        let settings_path = Path::new(nac_app::runtime::SETTINGS_DIR).join("launcher.toml");
+        let mut settings_store: Store<LauncherSettings> = Store::open_path(settings_path);
         let firmware_ok = check_firmware(Path::new(OS_RELEASE_PATH));
 
-        let mut launcher = Launcher::new(apps, switches_store.get().clone(), memory, firmware_ok);
+        let mut launcher =
+            Launcher::new(apps, settings_store.get().autostart.clone(), memory, firmware_ok);
+        launcher.set_unit_errors(unit_errors);
         let uptime_now = boot_offset + start_instant.elapsed();
         for act in launcher.record_start(uptime_now) {
             if matches!(act, Action::SaveMemory) {
                 save_memory(&state_path, launcher.memory());
             }
-        }
-        if bus.is_ready() {
-            let _ = launcher.handle(Event::BusReady(true), uptime_now);
         }
 
         let mut window = Window::new(PAGE_WINDOW_PATH, LAYOUT.width, LAYOUT.height);
@@ -181,12 +203,6 @@ mod unix_main {
         let mut picture = Picture::new();
         let mut last_picture = Picture::new();
         let mut have_drawn = false;
-
-        let launcher_bin = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.to_str().map(str::to_owned))
-            .unwrap_or_else(|| DEFAULT_LAUNCHER_BIN.to_owned());
-        let systemd_dir = PathBuf::from(SYSTEMD_RUN_DIR);
 
         let mut last_unit_poll: Option<Instant> = None;
         let mut last_ignition: Option<bool> = None;
@@ -202,11 +218,9 @@ mod unix_main {
             {
                 let mut shell = Shell {
                     bus: &mut bus,
-                    switches_store: &mut switches_store,
+                    settings_store: &mut settings_store,
                     state_path: &state_path,
-                    systemd_dir: &systemd_dir,
                     runtime_dir: &runtime_dir,
-                    launcher_bin: &launcher_bin,
                 };
 
                 if shutdown.prohibit_exists() {
@@ -220,6 +234,17 @@ mod unix_main {
                 shell.bus.drive(now);
                 if shell.bus.is_name_taken() {
                     return ExitCode::SUCCESS;
+                }
+                if shell.bus.is_ready() && !orphan_units.is_empty() {
+                    let pending = std::mem::take(&mut orphan_units);
+                    for id in pending {
+                        if !shell.bus.stop_orphan(&id, now) {
+                            orphan_units.push(id);
+                        }
+                    }
+                }
+                while let Some(id) = shell.bus.pop_stopped_orphan() {
+                    remove_unit_file(&systemd_dir, &id);
                 }
                 let mut saw_unit = false;
                 while let Some(ev) = shell.bus.pop_event() {
@@ -268,7 +293,7 @@ mod unix_main {
                         shell.dispatch(&mut launcher, Event::Ignition(cur_ign), now, uptime);
                 }
 
-                let cur_failed = shell.switches_store.failed();
+                let cur_failed = shell.settings_store.failed();
                 if cur_failed != last_store_failed {
                     last_store_failed = cur_failed;
                     should_exit |=
@@ -278,7 +303,9 @@ mod unix_main {
                 should_exit |= shell.dispatch(&mut launcher, Event::Tick, now, uptime);
 
                 let poll_iv = launcher.unit_poll_interval();
-                if last_unit_poll.is_none_or(|t| now.saturating_duration_since(t) >= poll_iv) {
+                if shell.bus.is_ready()
+                    && last_unit_poll.is_none_or(|t| now.saturating_duration_since(t) >= poll_iv)
+                {
                     last_unit_poll = Some(now);
                     shell.bus.poll_units(launcher.apps(), now);
                     let results = read_all_results(&runtime_dir, launcher.apps());

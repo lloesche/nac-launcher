@@ -36,9 +36,9 @@ pub mod runtime {
 
     pub use crate::ensure::release_all_buttons;
     pub use crate::ignition::Ignition;
-    pub use crate::process::log;
+    pub use crate::process::{APP_ID_ENV, log};
     pub use crate::shutdown::Shutdown;
-    pub use crate::store::write_atomic;
+    pub use crate::store::{SETTINGS_DIR, write_atomic};
     pub use crate::systemd::Systemd;
 
     /// Standard reconnect backoff schedule (1, 2, 4, then every 10 s).

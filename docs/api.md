@@ -184,8 +184,13 @@ fn shows_the_speed() {
 
 ## Keeping something
 
+Settings live in `/mnt/mmc_ovip_rw/settings/<id>.toml` and stay through updates and reverts. Use
+`#[serde(default)]` on the settings struct so unknown keys are ignored and missing keys take their
+default when moving between versions.
+
 ```rust
-/// One small document per app. After a power cut there is the old or the new one.
+/// One small document per app (`/mnt/mmc_ovip_rw/settings/<id>.toml`). After a power cut there is
+/// the old or the new one.
 impl<T: Serialize + DeserializeOwned + Default> Store<T> {
     pub fn open() -> Self;
     /// For tests: nothing is written.

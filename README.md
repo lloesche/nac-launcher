@@ -11,12 +11,16 @@ the unit's Connect Apps button and starts apps of our own.
 - **Two small changes on the system partition:** a systemd drop-in that starts the launcher instead of
   the browser, and two exchanged numbers in `/etc/windowmanager.conf`, so that apps can use the top
   screen. The installer makes both and takes both back. Everything else is on the eMMC.
-- **One folder per app,** `/mnt/mmc_ovip_rw/apps/<name>/`, with the program, an icon and `app.toml`:
+- **One folder per app,** `/mnt/mmc_ovip_rw/apps/<name>.app/`, with the program, an icon and
+  `app.toml` (and persistent settings under `/mnt/mmc_ovip_rw/settings/<id>.toml`):
 
   ```toml
+  id = "start-stop-stopper"
+  version = "0.1.0"
   name = "Start/Stop Stopper"
   icon = "icon.png"
   program = "start-stop-stopper"
+  kind = "task"
   on_boot = false
   on_ignition = true
   ```
@@ -30,6 +34,7 @@ the unit's Connect Apps button and starts apps of our own.
 | Part | What it is |
 |---|---|
 | launcher | runs on the unit in place of the browser |
+| `nac-apps` | shared app folder layout, manifest parsing, locking, tidying, update, and revert |
 | `nac-app` | the Rust library for apps: main loop, screens, drawing, the car's signals |
 | installer | sets a unit up over SSH from a PC, and undoes it |
 | apps | the first is the Start/Stop Stopper, which switches Stop and Start off at every ignition on |

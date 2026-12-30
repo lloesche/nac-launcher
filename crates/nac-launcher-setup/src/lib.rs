@@ -122,6 +122,9 @@ impl Paths {
     pub fn apps_dir(&self) -> PathBuf {
         self.emmc_dir.join("apps")
     }
+    pub fn settings_dir(&self) -> PathBuf {
+        self.emmc_dir.join("settings")
+    }
     pub fn lock_file(&self) -> PathBuf {
         self.run_dir.join("nac-launcher-install.lock")
     }
@@ -249,8 +252,9 @@ pub fn run_install<O: UnitOps, R: Read>(
         }
     }
 
-    if let Err(err) =
-        fs::create_dir_all(paths.launcher_dir()).and_then(|()| fs::create_dir_all(paths.apps_dir()))
+    if let Err(err) = fs::create_dir_all(paths.launcher_dir())
+        .and_then(|()| fs::create_dir_all(paths.apps_dir()))
+        .and_then(|()| fs::create_dir_all(paths.settings_dir()))
     {
         return ActionResult::fail(
             paths,

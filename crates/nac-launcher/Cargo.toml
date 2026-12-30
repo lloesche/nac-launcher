@@ -8,10 +8,14 @@ publish.workspace = true
 
 [dependencies]
 nac-app = { path = "../nac-app" }
+nac-apps = { path = "../nac-apps" }
 nac-dbus = { path = "../nac-dbus" }
 nac-draw = { path = "../nac-draw" }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+
+[dev-dependencies]
+nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "4e4f6440" }
 
 [lints]
 workspace = true

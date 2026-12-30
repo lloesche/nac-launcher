@@ -6,7 +6,7 @@
 //! `/run/nac-launcher/state.toml`. Nothing starts until the system bus is ready and every app has
 //! a known snapshot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -44,7 +44,10 @@ pub const FAST_UNIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Unit polling interval while idle and hidden.
 pub const SLOW_UNIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Result text written to `/run/nac-launcher/<id>.result` when an app exceeds 100 MiB RSS.
+/// Maximum number of startup systemd `Reload` attempts before giving up and letting starts try.
+pub const MAX_RELOAD_ATTEMPTS: usize = 4;
+
+/// Result text written to `/run/nac-launcher/<id>.result` when an app exceeds 200 MiB RSS.
 pub const OOM_RESULT_TEXT: &str = "Stopped: used too much memory";
 
 /// Why an app was placed into the serial start queue.
@@ -99,6 +102,8 @@ pub enum Event {
     Results(BTreeMap<AppId, String>),
     /// Unit's `NodeStateManager` state (`>= 5` means ready).
     NodeState(i32),
+    /// Result of the startup systemd `Reload` call (`true` = succeeded, `false` = failed).
+    ReloadDone(bool),
     /// Ignition level from `nac_app::runtime::Ignition` (`None` = unknown).
     Ignition(Option<bool>),
     /// Whether the persistent switches `Store` failed its last write (eMMC full / read-only).
@@ -125,18 +130,22 @@ pub enum Event {
 /// Side effect emitted by [`Launcher::handle`] for the thin I/O shell to execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Write/reload/reset/start `nac-app-<id>.service` (one atomic operation in `dbus.rs`).
+    /// Reset failed state and start `nac-app-<id>.service` (one operation in `dbus.rs`).
     Start(AppId),
     /// Stop `nac-app-<id>.service`.
     Stop(AppId),
     /// Write `reason` to `/run/nac-launcher/<id>.result` and stop `nac-app-<id>.service`.
-    StopWithReason { id: AppId, reason: String },
+    StopWithReason { id: AppId, reason: String, rss_bytes: Option<u64> },
     /// Persist [`Launcher::memory`] to `/run/nac-launcher/state.toml`.
     SaveMemory,
     /// Persist [`Launcher::switches`] via `Store`.
     SaveSwitches,
     /// Query `NodeStateManager.GetNodeState`.
     QueryNodeState,
+    /// Reload systemd once after boot so newly written unit files are known.
+    ReloadSystemd,
+    /// Log that startup `Reload` failed repeatedly and the launcher is proceeding without it.
+    ReloadGaveUp,
     /// Exit the launcher process.
     Exit,
 }
@@ -160,7 +169,18 @@ struct ActiveStart {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct WantedStop {
     reason: Option<String>,
+    rss_bytes: Option<u64>,
     last_sent: Option<Duration>,
+}
+
+/// Startup systemd `Reload` state (not persisted in [`Memory`] so a restarted launcher always
+/// reloads once after boot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReloadState {
+    Pending,
+    InFlight { retry_idx: usize },
+    RetryAt { at: Duration, retry_idx: usize },
+    Done,
 }
 
 /// The launcher core: one plain struct, no I/O, no hidden clock.
@@ -168,9 +188,11 @@ pub struct Launcher {
     apps: Vec<AppManifest>,
     switches: BTreeMap<AppId, bool>,
     units: BTreeMap<AppId, Option<UnitSnapshot>>,
+    unit_errors: BTreeSet<AppId>,
     results: BTreeMap<AppId, String>,
     wanted_stops: BTreeMap<AppId, WantedStop>,
     bus_ready: bool,
+    reload: ReloadState,
     ignition: Option<bool>,
     node_state: Option<i32>,
     last_node_query: Option<Duration>,
@@ -198,9 +220,11 @@ impl Launcher {
             apps,
             switches,
             units,
+            unit_errors: BTreeSet::new(),
             results: BTreeMap::new(),
             wanted_stops: BTreeMap::new(),
             bus_ready: false,
+            reload: ReloadState::Pending,
             ignition: None,
             node_state: None,
             last_node_query: None,
@@ -230,6 +254,12 @@ impl Launcher {
         vec![Action::SaveMemory]
     }
 
+    /// Records app ids whose unit files could not be written at startup so they show an error in
+    /// each app's row and cannot be started.
+    pub fn set_unit_errors(&mut self, errors: BTreeSet<AppId>) {
+        self.unit_errors = errors;
+    }
+
     /// Returns the persistent RAM memory to be written to `/run/nac-launcher/state.toml`.
     pub fn memory(&self) -> &Memory {
         &self.memory
@@ -253,6 +283,7 @@ impl Launcher {
     /// Returns how often the shell should poll systemd for unit snapshots.
     pub fn unit_poll_interval(&self) -> Duration {
         if self.visible
+            || self.reload != ReloadState::Done
             || !self.all_units_known()
             || !self.memory.queue.is_empty()
             || self.active_start.is_some()
@@ -280,6 +311,7 @@ impl Launcher {
         match event {
             Event::Tick => {
                 self.maybe_query_node_state(now, &mut actions);
+                self.maybe_reload_systemd(now, &mut actions);
                 self.check_boot_and_ignition(now, &mut memory_dirty);
                 self.flush_wanted_stops(now, &mut actions);
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
@@ -288,9 +320,13 @@ impl Launcher {
                 self.bus_ready = ready;
                 if ready {
                     self.maybe_query_node_state(now, &mut actions);
+                    self.maybe_reload_systemd(now, &mut actions);
                     self.flush_wanted_stops(now, &mut actions);
                     self.advance_queue(now, &mut actions, &mut memory_dirty);
                 } else {
+                    if self.reload != ReloadState::Done {
+                        self.reload = ReloadState::Pending;
+                    }
                     for ws in self.wanted_stops.values_mut() {
                         ws.last_sent = None;
                     }
@@ -312,11 +348,20 @@ impl Launcher {
                 if snap.is_stopped() {
                     self.wanted_stops.remove(&id);
                 }
-                let over_mem = snap.is_starting_or_running()
-                    && snap.rss_bytes.is_some_and(|rss| rss > MEMORY_LIMIT_BYTES);
+                let over_mem = snap
+                    .is_starting_or_running()
+                    .then_some(snap.rss_bytes)
+                    .flatten()
+                    .filter(|&rss| rss > MEMORY_LIMIT_BYTES);
                 self.units.insert(id.clone(), Some(snap));
-                if over_mem {
-                    self.request_stop(id, Some(OOM_RESULT_TEXT.to_owned()), now, &mut actions);
+                if let Some(rss) = over_mem {
+                    self.request_stop(
+                        id,
+                        Some(OOM_RESULT_TEXT.to_owned()),
+                        Some(rss),
+                        now,
+                        &mut actions,
+                    );
                 }
                 self.flush_wanted_stops(now, &mut actions);
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
@@ -326,8 +371,26 @@ impl Launcher {
             }
             Event::NodeState(state) => {
                 self.node_state = Some(state);
+                self.maybe_reload_systemd(now, &mut actions);
                 self.check_boot_and_ignition(now, &mut memory_dirty);
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
+            }
+            Event::ReloadDone(ok) => {
+                if ok {
+                    self.reload = ReloadState::Done;
+                    self.advance_queue(now, &mut actions, &mut memory_dirty);
+                } else if let ReloadState::InFlight { retry_idx } = self.reload {
+                    let next_idx = retry_idx.saturating_add(1);
+                    if next_idx >= MAX_RELOAD_ATTEMPTS {
+                        self.reload = ReloadState::Done;
+                        actions.push(Action::ReloadGaveUp);
+                        self.advance_queue(now, &mut actions, &mut memory_dirty);
+                    } else {
+                        let backoffs = nac_app::runtime::RECONNECT_BACKOFFS;
+                        let delay = backoffs[retry_idx.min(backoffs.len() - 1)];
+                        self.reload = ReloadState::RetryAt { at: now + delay, retry_idx: next_idx };
+                    }
+                }
             }
             Event::Ignition(level) => {
                 self.ignition = level;
@@ -358,7 +421,7 @@ impl Launcher {
                             .map(|a| a.id.clone())
                             .collect();
                         for id in to_stop {
-                            self.request_stop(id, None, now, &mut actions);
+                            self.request_stop(id, None, None, now, &mut actions);
                         }
                     }
                     None => {}
@@ -525,6 +588,21 @@ impl Launcher {
         }
     }
 
+    fn maybe_reload_systemd(&mut self, now: Duration, actions: &mut Vec<Action>) {
+        if !self.bus_ready || !self.boot_ready(now) {
+            return;
+        }
+        let next_idx = match self.reload {
+            ReloadState::Pending => Some(0),
+            ReloadState::RetryAt { at, retry_idx } if now >= at => Some(retry_idx),
+            _ => None,
+        };
+        if let Some(retry_idx) = next_idx {
+            self.reload = ReloadState::InFlight { retry_idx };
+            actions.push(Action::ReloadSystemd);
+        }
+    }
+
     fn check_boot_and_ignition(&mut self, now: Duration, memory_dirty: &mut bool) {
         if !self.boot_ready(now) {
             return;
@@ -572,7 +650,12 @@ impl Launcher {
     }
 
     fn advance_queue(&mut self, now: Duration, actions: &mut Vec<Action>, memory_dirty: &mut bool) {
-        if self.shutting_down || !self.firmware_ok || !self.bus_ready || !self.all_units_known() {
+        if self.shutting_down
+            || !self.firmware_ok
+            || !self.bus_ready
+            || self.reload != ReloadState::Done
+            || !self.all_units_known()
+        {
             return;
         }
 
@@ -594,6 +677,12 @@ impl Launcher {
                 continue;
             };
 
+            if self.unit_errors.contains(&app.id) {
+                self.memory.queue.remove(0);
+                *memory_dirty = true;
+                continue;
+            }
+
             if front.reason != QueueReason::User && self.memory.safe_mode {
                 self.memory.queue.remove(0);
                 *memory_dirty = true;
@@ -612,7 +701,7 @@ impl Launcher {
                 && let Some(other_id) = self.other_busy_top(&app.id)
             {
                 if front.reason == QueueReason::User {
-                    self.request_stop(other_id, None, now, actions);
+                    self.request_stop(other_id, None, None, now, actions);
                     // Keep the tapped dashboard at the head until the old one is gone.
                     return;
                 }
@@ -659,8 +748,8 @@ impl Launcher {
                     if self.memory.queue.len() != prev_len {
                         *memory_dirty = true;
                     }
-                    self.request_stop(id, None, now, actions);
-                } else {
+                    self.request_stop(id, None, None, now, actions);
+                } else if !self.unit_errors.contains(&id) {
                     if app.kind == AppKind::Top {
                         // A driver's dashboard tap supersedes any queued dashboard (autostart or
                         // user) and goes to the head so `advance_queue` stops the current one.
@@ -706,6 +795,7 @@ impl Launcher {
         &mut self,
         id: AppId,
         reason: Option<String>,
+        rss_bytes: Option<u64>,
         now: Duration,
         actions: &mut Vec<Action>,
     ) {
@@ -718,8 +808,11 @@ impl Launcher {
                 if reason.is_some() {
                     ws.reason = reason.clone();
                 }
+                if rss_bytes.is_some() {
+                    ws.rss_bytes = rss_bytes;
+                }
             })
-            .or_insert(WantedStop { reason, last_sent: None });
+            .or_insert(WantedStop { reason, rss_bytes, last_sent: None });
         self.flush_wanted_stops(now, actions);
     }
 
@@ -737,10 +830,11 @@ impl Launcher {
                 ws.last_sent.is_none_or(|t| now.saturating_sub(t) >= STOP_RETRY_INTERVAL)
             });
             if due {
-                let reason = self.wanted_stops.get_mut(&id).and_then(|ws| {
-                    ws.last_sent = Some(now);
-                    ws.reason.clone()
-                });
+                let (reason, rss_bytes) =
+                    self.wanted_stops.get_mut(&id).map_or((None, None), |ws| {
+                        ws.last_sent = Some(now);
+                        (ws.reason.clone(), ws.rss_bytes.take())
+                    });
                 self.units.insert(
                     id.clone(),
                     Some(UnitSnapshot {
@@ -749,7 +843,7 @@ impl Launcher {
                     }),
                 );
                 if let Some(reason) = reason {
-                    actions.push(Action::StopWithReason { id, reason });
+                    actions.push(Action::StopWithReason { id, reason, rss_bytes });
                 } else {
                     actions.push(Action::Stop(id));
                 }
@@ -777,8 +871,16 @@ impl Launcher {
     }
 
     fn row_status(&self, app: &AppManifest) -> (String, StatusTone) {
+        let queued = self.memory.queue.iter().any(|item| item.id == app.id);
         let Some(snap) = self.unit(&app.id) else {
-            return ("Off".to_owned(), StatusTone::Normal);
+            if self.unit_errors.contains(&app.id) {
+                return ("Couldn't prepare app".to_owned(), StatusTone::Error);
+            }
+            return if queued {
+                ("Starting…".to_owned(), StatusTone::Normal)
+            } else {
+                ("Off".to_owned(), StatusTone::Normal)
+            };
         };
         match snap.active_state {
             ActiveState::Active => {
@@ -790,9 +892,13 @@ impl Launcher {
             }
             ActiveState::Activating => ("Starting…".to_owned(), StatusTone::Normal),
             ActiveState::Deactivating => ("Stopping…".to_owned(), StatusTone::Normal),
-            ActiveState::Inactive if snap.has_job => ("Starting…".to_owned(), StatusTone::Normal),
+            ActiveState::Inactive if snap.has_job || queued => {
+                ("Starting…".to_owned(), StatusTone::Normal)
+            }
             ActiveState::Failed => {
-                if let Some(result_text) = self.results.get(&app.id) {
+                if self.unit_errors.contains(&app.id) {
+                    ("Couldn't prepare app".to_owned(), StatusTone::Error)
+                } else if let Some(result_text) = self.results.get(&app.id) {
                     (result_text.clone(), StatusTone::Warning)
                 } else if snap.result == "start-limit" {
                     ("Stopped: crashed too often".to_owned(), StatusTone::Error)
@@ -801,7 +907,9 @@ impl Launcher {
                 }
             }
             ActiveState::Inactive | ActiveState::Unknown => {
-                if let Some(result_text) = self.results.get(&app.id) {
+                if self.unit_errors.contains(&app.id) {
+                    ("Couldn't prepare app".to_owned(), StatusTone::Error)
+                } else if let Some(result_text) = self.results.get(&app.id) {
                     let tone = if result_text.starts_with("Stopped:") {
                         StatusTone::Warning
                     } else {
@@ -844,13 +952,14 @@ mod tests {
     fn app(name: &str, kind: AppKind, on_boot: bool, on_ignition: bool) -> AppManifest {
         AppManifest {
             id: id(name),
+            version: crate::manifest::AppVersion::parse("0.1.0").unwrap(),
             name: name.to_owned(),
             icon: None,
             program: name.to_owned(),
             kind,
             on_boot,
             on_ignition,
-            dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{name}")),
+            dir: PathBuf::from(format!("/mnt/mmc_ovip_rw/apps/{name}-0.1.0.app")),
         }
     }
 
@@ -867,6 +976,7 @@ mod tests {
         let ids: Vec<AppId> = apps.iter().map(|a| a.id.clone()).collect();
         let mut l = Launcher::new(apps, switches, memory, firmware_ok);
         l.handle(Event::BusReady(true), Duration::from_secs(1));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(1));
         for app_id in ids {
             l.handle(Event::Unit(app_id, snap(ActiveState::Inactive)), Duration::from_secs(1));
         }
@@ -888,6 +998,7 @@ mod tests {
         };
         let mut l = Launcher::new(apps, BTreeMap::new(), mem, true);
         l.handle(Event::BusReady(true), Duration::from_secs(20));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(20));
 
         // First poll returns van-diesel = Inactive, light-foot is still None (unknown):
         // nothing must start yet!
@@ -1197,6 +1308,7 @@ mod tests {
         assert!(a_oom.contains(&Action::StopWithReason {
             id: id("van-diesel"),
             reason: OOM_RESULT_TEXT.to_owned(),
+            rss_bytes: Some(MEMORY_LIMIT_BYTES + 1),
         }));
         let a_repeat = l.handle(Event::Unit(id("van-diesel"), over_mem), Duration::from_secs(16));
         assert!(!a_repeat.iter().any(|a| matches!(a, Action::StopWithReason { .. })));
@@ -1427,12 +1539,125 @@ mod tests {
     fn unreadable_apps_dir_and_bad_toml_fall_back_to_empty() {
         let dir = std::env::temp_dir().join(format!("nac_scan_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(crate::manifest::scan_apps(&dir).is_empty());
+        let scan = crate::manifest::scan_apps(&dir);
+        assert!(scan.apps.is_empty());
+        assert!(!scan.complete);
 
-        let bad_app = dir.join("broken-app");
+        let bad_app = dir.join("broken-app-0.1.0.app");
         std::fs::create_dir_all(&bad_app).unwrap();
         std::fs::write(bad_app.join("app.toml"), b"not = [valid").unwrap();
-        assert!(crate::manifest::scan_apps(&dir).is_empty());
+        let scan2 = crate::manifest::scan_apps(&dir);
+        assert!(scan2.apps.is_empty());
+        assert!(!scan2.complete);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_reload_waits_for_boot_retries_with_backoff_and_survives_bus_loss_or_crash() {
+        let apps = vec![app("boot-app", AppKind::Task, true, false)];
+        let switches = BTreeMap::from([(id("boot-app"), true)]);
+        let mut l = Launcher::new(apps.clone(), switches.clone(), Memory::default(), true);
+        l.handle(Event::BusReady(true), Duration::from_secs(1));
+        l.handle(Event::Unit(id("boot-app"), snap(ActiveState::Inactive)), Duration::from_secs(1));
+
+        // Before unit has booted (NodeState < 5): no Reload and no Start yet.
+        assert!(
+            !l.handle(Event::NodeState(3), Duration::from_secs(5)).contains(&Action::ReloadSystemd)
+        );
+
+        // Unit reaches NodeState 5: ReloadSystemd is emitted, Start waits for ReloadDone(true).
+        let a_boot = l.handle(Event::NodeState(5), Duration::from_secs(10));
+        assert!(a_boot.contains(&Action::ReloadSystemd));
+        assert!(!a_boot.contains(&Action::Start(id("boot-app"))));
+
+        // Reload fails -> waits 1 s before retry 1, then 2 s before retry 2.
+        l.handle(Event::ReloadDone(false), Duration::from_secs(10));
+        assert!(!l.handle(Event::Tick, Duration::from_secs(10)).contains(&Action::ReloadSystemd));
+        assert!(l.handle(Event::Tick, Duration::from_secs(11)).contains(&Action::ReloadSystemd));
+
+        l.handle(Event::ReloadDone(false), Duration::from_secs(11));
+        assert!(!l.handle(Event::Tick, Duration::from_secs(12)).contains(&Action::ReloadSystemd));
+        assert!(l.handle(Event::Tick, Duration::from_secs(13)).contains(&Action::ReloadSystemd));
+
+        // Bus drops while Reload is in flight -> retries immediately when bus returns.
+        l.handle(Event::BusReady(false), Duration::from_secs(14));
+        let a_bus = l.handle(Event::BusReady(true), Duration::from_secs(15));
+        assert!(a_bus.contains(&Action::ReloadSystemd));
+        assert!(!a_bus.contains(&Action::Start(id("boot-app"))));
+
+        // Crash before ReloadDone: a restarted launcher with recovered Memory still reloads once
+        // before starting anything!
+        let mut restarted = Launcher::new(apps, switches, l.memory().clone(), true);
+        restarted.handle(Event::BusReady(true), Duration::from_secs(20));
+        restarted.handle(
+            Event::Unit(id("boot-app"), snap(ActiveState::Inactive)),
+            Duration::from_secs(20),
+        );
+        let a_re = restarted.handle(Event::NodeState(7), Duration::from_secs(21));
+        assert!(a_re.contains(&Action::ReloadSystemd));
+        assert!(!a_re.contains(&Action::Start(id("boot-app"))));
+
+        // Once Reload succeeds, queued boot-app starts immediately.
+        let a_go = restarted.handle(Event::ReloadDone(true), Duration::from_secs(22));
+        assert!(a_go.contains(&Action::Start(id("boot-app"))));
+    }
+
+    #[test]
+    fn startup_reload_gives_up_after_max_failures_and_lets_starts_proceed() {
+        let apps = vec![app("boot-app", AppKind::Task, true, false)];
+        let switches = BTreeMap::from([(id("boot-app"), true)]);
+        let mut l = Launcher::new(apps, switches, Memory::default(), true);
+        l.handle(Event::BusReady(true), Duration::from_secs(1));
+        l.handle(Event::Unit(id("boot-app"), snap(ActiveState::Inactive)), Duration::from_secs(1));
+
+        // Attempt 1 at t=10 -> fail (wait 1 s).
+        assert!(
+            l.handle(Event::NodeState(5), Duration::from_secs(10)).contains(&Action::ReloadSystemd)
+        );
+        // While queued and waiting for reload, row shows "Starting…".
+        assert_eq!(l.page().rows[0].status, "Starting…");
+        assert!(l.handle(Event::ReloadDone(false), Duration::from_secs(10)).is_empty());
+
+        // Attempt 2 at t=11 -> fail (wait 2 s).
+        assert!(l.handle(Event::Tick, Duration::from_secs(11)).contains(&Action::ReloadSystemd));
+        assert!(l.handle(Event::ReloadDone(false), Duration::from_secs(11)).is_empty());
+
+        // Attempt 3 at t=13 -> fail (wait 4 s).
+        assert!(l.handle(Event::Tick, Duration::from_secs(13)).contains(&Action::ReloadSystemd));
+        assert!(l.handle(Event::ReloadDone(false), Duration::from_secs(13)).is_empty());
+
+        // Attempt 4 at t=17 -> fail: gives up and lets boot-app start!
+        assert!(l.handle(Event::Tick, Duration::from_secs(17)).contains(&Action::ReloadSystemd));
+        let gave_up = l.handle(Event::ReloadDone(false), Duration::from_secs(17));
+        assert!(gave_up.contains(&Action::ReloadGaveUp));
+        assert!(gave_up.contains(&Action::Start(id("boot-app"))));
+    }
+
+    #[test]
+    fn unwriteable_unit_file_shows_in_app_row_blocks_start_but_allows_stop() {
+        let apps = vec![app("van-diesel", AppKind::Top, true, false)];
+        let switches = BTreeMap::from([(id("van-diesel"), true)]);
+        let mut l = ready_launcher(apps, switches, Memory::default(), true);
+        l.set_unit_errors(BTreeSet::from([id("van-diesel")]));
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+
+        assert_eq!(l.page().rows[0].status, "Couldn't prepare app");
+        assert_eq!(l.page().rows[0].status_tone, StatusTone::Error);
+
+        let a = l.handle(Event::NodeState(7), Duration::from_secs(10));
+        assert!(!a.contains(&Action::Start(id("van-diesel"))));
+
+        // Tapping a stopped broken app must not touch the queue or dirty memory.
+        l.handle(Event::TouchDown { x: 200, y: 70 }, Duration::from_secs(11));
+        assert!(l.handle(Event::TouchUp { x: 200, y: 70 }, Duration::from_secs(11)).is_empty());
+        assert!(l.memory().queue.is_empty());
+
+        // If the broken-unit app is already running, tapping it MUST still stop it!
+        l.handle(Event::Unit(id("van-diesel"), snap(ActiveState::Active)), Duration::from_secs(12));
+        l.handle(Event::TouchDown { x: 200, y: 70 }, Duration::from_secs(13));
+        assert!(
+            l.handle(Event::TouchUp { x: 200, y: 70 }, Duration::from_secs(13))
+                .contains(&Action::Stop(id("van-diesel")))
+        );
     }
 }

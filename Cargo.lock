@@ -474,6 +474,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nac-apps"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "nac-atb"
 version = "0.1.0"
 source = "git+https://github.com/lloesche/nactwin?rev=4e4f6440#4e4f6440de34d05e6f96f9d3e2fa0fae9c0dfe99"
@@ -601,8 +609,10 @@ name = "nac-launcher"
 version = "0.1.0"
 dependencies = [
  "nac-app",
+ "nac-apps",
  "nac-dbus",
  "nac-draw",
+ "nac-testbed",
  "serde",
  "toml",
 ]
