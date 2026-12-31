@@ -49,7 +49,6 @@ const WL_REGISTRY_BIND: u32 = 0;
 const WL_SEAT_GET_TOUCH: u32 = 2;
 const WL_SURFACE_DESTROY: u32 = 0;
 const WL_SURFACE_FRAME: u32 = 3;
-const WL_SURFACE_COMMIT: u32 = 6;
 const WL_TOUCH_RELEASE: u32 = 0;
 const WL_IVI_CREATE_SURFACE: u32 = 0;
 
@@ -989,17 +988,9 @@ impl TopBackend for WaylandEglBackend {
             let err = self.egl_err();
             return Err(TopScreenError::Egl { call: "eglSwapBuffers", error: err });
         }
-        if !self.wl_surface.is_null() {
-            let mut empty: [WlArgument; 0] = [];
-            // SAFETY: `wl_surface::commit` signature is empty.
-            unsafe {
-                (self.libs.wl_proxy_marshal_array)(
-                    self.wl_surface,
-                    WL_SURFACE_COMMIT,
-                    empty.as_mut_ptr(),
-                );
-            }
-        }
+        // `eglSwapBuffers` attaches, damages, and commits the surface itself (including our
+        // armed `wl_surface::frame` callback); an extra `wl_surface::commit` here can race with
+        // the driver's swap thread and upset pacing.
         timing.submit_us = timing.submit_us.saturating_add(t_swap.elapsed().as_micros() as u64);
         self.pump_wayland()?;
         Ok(timing)
