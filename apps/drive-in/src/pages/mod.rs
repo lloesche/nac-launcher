@@ -18,6 +18,10 @@ mod load;
 mod look;
 mod pictures;
 mod pins;
+#[cfg(any(test, feature = "test-decoder"))]
+pub mod playback;
+#[cfg(any(test, feature = "test-decoder"))]
+pub mod playback_draw;
 mod rows;
 mod scroll;
 mod series;
@@ -52,6 +56,44 @@ const EVENTS_PER_STEP: usize = 64;
 const BACK: Rect = Rect::new(0.0, 0.0, 72.0, HEADER_HEIGHT);
 const NOTICE_TIME: Duration = Duration::from_millis(2500);
 
+#[cfg(not(feature = "test-decoder"))]
+#[derive(Default)]
+struct PlaybackHost;
+
+#[cfg(not(feature = "test-decoder"))]
+impl PlaybackHost {
+    fn new() -> Self {
+        Self
+    }
+    fn is_active(&self) -> bool {
+        false
+    }
+    fn open_item<B: Backend>(&mut self, _backend: &B, _item: &crate::plex::Item) -> bool {
+        false
+    }
+    fn handle_touch<B: Backend>(&mut self, _backend: &B, _touch: Touch) -> bool {
+        false
+    }
+    fn cancel_touch(&mut self) {}
+    fn update(&mut self, _car: &Car, _window: Window, _elapsed: Duration) -> bool {
+        false
+    }
+    fn draw(&self, _canvas: &mut Canvas) -> bool {
+        false
+    }
+    fn video_frame(&self) -> Option<nac_draw::Nv12Frame> {
+        None
+    }
+    fn sound(&mut self, _notice: nac_app::SoundNotice) {}
+    fn take_sound_request(&mut self) -> Option<bool> {
+        None
+    }
+    fn on_stop(&mut self) {}
+}
+
+#[cfg(feature = "test-decoder")]
+use playback::PlaybackHost;
+
 /// What the pages use of [`Service`], so that tests can do without a network.
 pub trait Backend {
     fn send(&self, request: Request);
@@ -59,27 +101,36 @@ pub trait Backend {
     fn saved(&self) -> &Saved;
     fn pin(&mut self, server: SavedServer, libraries: Vec<String>);
     fn rest(&self);
+    #[cfg(feature = "test-decoder")]
+    fn play_target(&self) -> Option<crate::plex::PlayTarget> {
+        None
+    }
 }
 
 impl Backend for Service {
     fn send(&self, request: Request) {
-        Self::send(self, request);
+        Service::send(self, request);
     }
 
     fn next_event(&mut self) -> Option<Event> {
-        Self::next_event(self)
+        Service::next_event(self)
     }
 
     fn saved(&self) -> &Saved {
-        Self::saved(self)
+        Service::saved(self)
     }
 
     fn pin(&mut self, server: SavedServer, libraries: Vec<String>) {
-        Self::pin(self, server, libraries);
+        Service::pin(self, server, libraries);
     }
 
     fn rest(&self) {
-        Self::rest(self);
+        Service::rest(self);
+    }
+
+    #[cfg(feature = "test-decoder")]
+    fn play_target(&self) -> Option<crate::plex::PlayTarget> {
+        Service::play_target(self)
     }
 }
 
@@ -149,9 +200,11 @@ pub struct DriveIn<B> {
     open: bool,
     /// A touch has asked to close the window, which happens with the next step.
     closing: bool,
+    playback: PlaybackHost,
 }
 
 impl DriveIn<Service> {
+    #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let store = Store::<Saved>::open();
         Self::with(Service::start(store.get().clone()), store)
@@ -175,6 +228,7 @@ impl<B: Backend> DriveIn<B> {
             notice: Duration::ZERO,
             open: false,
             closing: false,
+            playback: PlaybackHost::new(),
             backend,
             store,
         }
@@ -239,7 +293,7 @@ impl<B: Backend> DriveIn<B> {
             Go::Open(item) => match item.kind {
                 ItemKind::Series => self.show(Page::Series(Series::new(item))),
                 ItemKind::Season => self.show(Page::Series(Series::of_season(item))),
-                ItemKind::Film | ItemKind::Episode => self.notice = NOTICE_TIME,
+                ItemKind::Film | ItemKind::Episode => self.open_playable(item),
             },
         }
     }
@@ -442,11 +496,27 @@ impl<B: Backend> DriveIn<B> {
         self.closing = false;
         self.notice = Duration::ZERO;
         self.finger = Finger::default();
+        self.playback.cancel_touch();
         self.pictures.clear();
         if let Some(request) = self.pictures.request() {
             self.backend.send(request);
         }
         self.backend.rest();
+    }
+
+    fn open_playable(&mut self, item: crate::plex::Item) {
+        if self.playback.open_item(&self.backend, &item) {
+            self.finger = Finger::default();
+            self.view_changed = true;
+        } else {
+            self.notice = NOTICE_TIME;
+        }
+    }
+
+    fn after_playback_ended(&mut self) {
+        self.top.view_mut().outdate();
+        self.asking.hurry();
+        self.view_changed = true;
     }
 }
 
@@ -456,6 +526,9 @@ fn id(server: &Option<SavedServer>) -> Option<&str> {
 
 impl<B: Backend> WindowApp for DriveIn<B> {
     fn draw(&self, canvas: &mut Canvas) {
+        if self.playback.draw(canvas) {
+            return;
+        }
         look::fill(canvas, Rect::new(0.0, 0.0, WIDTH, HEIGHT), look::BACKGROUND);
         self.top.view().draw(canvas, &self.pictures);
         if self.has_arrow() {
@@ -466,7 +539,29 @@ impl<B: Backend> WindowApp for DriveIn<B> {
         }
     }
 
+    fn video_frame(&self) -> Option<nac_draw::Nv12Frame> {
+        self.playback.video_frame()
+    }
+
+    fn sound(&mut self, notice: nac_app::SoundNotice) {
+        self.playback.sound(notice);
+    }
+
+    fn take_sound_request(&mut self) -> Option<bool> {
+        self.playback.take_sound_request()
+    }
+
+    fn on_stop(&mut self) {
+        self.playback.on_stop();
+    }
+
     fn touch(&mut self, touch: Touch) {
+        if self.playback.is_active() {
+            if self.playback.handle_touch(&self.backend, touch) {
+                self.after_playback_ended();
+            }
+            return;
+        }
         let caught = match touch {
             Touch::Down { x, y } => self.top.view_mut().catch((x as f32, y as f32)),
             _ => false,
@@ -487,7 +582,10 @@ impl<B: Backend> WindowApp for DriveIn<B> {
         }
     }
 
-    fn update(&mut self, _car: &Car, window: Window, elapsed: Duration) -> WindowAction {
+    fn update(&mut self, car: &Car, window: Window, elapsed: Duration) -> WindowAction {
+        if self.playback.update(car, window, elapsed) {
+            self.after_playback_ended();
+        }
         // Also while the window is closed: the code may be entered then, and the car switched off
         // before anyone looks here again.
         for _ in 0..EVENTS_PER_STEP {

@@ -2,6 +2,8 @@
 
 mod flows;
 mod pictures;
+#[cfg(feature = "test-decoder")]
+mod playback_flows;
 mod server;
 
 use std::cell::RefCell;
@@ -23,6 +25,8 @@ struct Line {
     events: VecDeque<Event>,
     /// Nothing was sent since the backend was told to rest.
     rests: bool,
+    #[cfg(feature = "test-decoder")]
+    play_target: Option<crate::plex::PlayTarget>,
 }
 
 /// Takes down what is sent, and hands over what the test wants to have answered.
@@ -60,6 +64,11 @@ impl Backend for Fake {
 
     fn rest(&self) {
         self.line.borrow_mut().rests = true;
+    }
+
+    #[cfg(feature = "test-decoder")]
+    fn play_target(&self) -> Option<crate::plex::PlayTarget> {
+        self.line.borrow().play_target.clone()
     }
 }
 

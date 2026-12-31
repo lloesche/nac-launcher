@@ -54,8 +54,9 @@ const DEFAULT_SINK_STALL_LIMIT: Duration = Duration::from_secs(3);
 /// Maximum time to wait for `nac-launcher` to answer `SOUND ON` before failing cleanly.
 const DEFAULT_SOUND_ASK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Fresh server address and token returned by [`TokenRefresher`] on a mid-film HTTP 401.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Fresh server address and token returned by [`TokenRefresher`] on a mid-film HTTP 401. Not
+/// `Debug`, so that the token can't get into a log.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RenewedRoute {
     pub base_url: String,
     pub token: String,

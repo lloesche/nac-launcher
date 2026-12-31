@@ -47,6 +47,7 @@ pub struct Service {
     saved: Saved,
     desk: Arc<Desk>,
     news: mpsc::Receiver<News>,
+    http_config: nac_http::Config,
     running: bool,
 }
 
@@ -87,12 +88,14 @@ impl Service {
         let (send_news, news) = mpsc::channel();
         let desk = Arc::new(Desk::new(send_news, backend.pauses, Arc::clone(&stop)));
 
-        let started = start_threads(&saved, backend, &desk, stop);
+        let mut http_config = backend.http.clone();
+        http_config.resolver = Arc::new(DirectNames { others: http_config.resolver });
+        let started = start_threads(&saved, http_config.clone(), backend, &desk, stop);
         if let Err(error) = &started {
             log(format_args!("drive-in: can't start the threads: {error}"));
             desk.stop();
         }
-        Self { saved, desk, news, running: started.is_ok() }
+        Self { saved, desk, news, http_config, running: started.is_ok() }
     }
 
     /// Never waits.
@@ -137,6 +140,39 @@ impl Service {
         self.saved.server = Some(server);
         self.saved.pinned = libraries;
     }
+
+    /// Returns the currently connected server's playback target, HTTP config, and a route
+    /// refresher wired through the desk (the same renewal path lists use on 401).
+    pub fn play_target(&self) -> Option<PlayTarget> {
+        let route = self.desk.current_route()?;
+        let desk = Arc::clone(&self.desk);
+        let old = Arc::clone(&route);
+        let refresh: crate::player::playback::TokenRefresher = Arc::new(move |cancel| {
+            desk.renew_route(&old, std::time::Duration::from_secs(5), cancel).map(|r| {
+                crate::player::playback::RenewedRoute {
+                    base_url: r.base.clone(),
+                    token: r.token.clone(),
+                }
+            })
+        });
+        Some(PlayTarget {
+            target: crate::player::stream::PlexTarget {
+                base_url: route.base.clone(),
+                token: route.token.clone(),
+                client_id: self.saved.client_id.clone(),
+            },
+            http: self.http_config.clone(),
+            refresh: Some(refresh),
+        })
+    }
+}
+
+/// Everything the player needs to talk to the currently connected Plex server.
+#[derive(Clone)]
+pub struct PlayTarget {
+    pub target: crate::player::stream::PlexTarget,
+    pub http: nac_http::Config,
+    pub refresh: Option<crate::player::playback::TokenRefresher>,
 }
 
 impl Drop for Service {
@@ -148,12 +184,11 @@ impl Drop for Service {
 
 fn start_threads(
     saved: &Saved,
+    http: nac_http::Config,
     backend: Backend,
     desk: &Arc<Desk>,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let mut http = backend.http;
-    http.resolver = Arc::new(DirectNames { others: http.resolver });
     let api = Api::new(http, backend.account, saved.client_id.clone(), stop);
     let api = Arc::new(api.map_err(io::Error::other)?);
 

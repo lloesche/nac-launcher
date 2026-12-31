@@ -1,6 +1,7 @@
 //! The main states of all pages, compared with the pictures in `tests/pages`.
 
 use std::path::Path;
+#[cfg(not(feature = "test-decoder"))]
 use std::time::Duration;
 
 use nac_app::{Touch, WindowApp};
@@ -130,8 +131,22 @@ fn series() {
     unit.settle();
     check(&unit, "series");
     unit.tap(500, 200);
-    check(&unit, "notice");
-    unit.steps(Duration::from_secs(3));
+    #[cfg(not(feature = "test-decoder"))]
+    {
+        check(&unit, "notice");
+        unit.steps(Duration::from_secs(3));
+    }
+    #[cfg(feature = "test-decoder")]
+    {
+        assert_eq!(
+            unit.app.playback.screen(),
+            Some(crate::pages::playback::PlaybackScreen::Error {
+                error: crate::player::state::PlaybackError::Connection,
+            })
+        );
+        unit.tap(36, 36);
+        assert!(!unit.app.playback.is_active());
+    }
     unit.tap(100, 100);
     unit.step();
     check(&unit, "series-loading");
@@ -175,4 +190,83 @@ fn what_does_not_fit_is_shortened() {
     unit.app.touch(Touch::Move { x: 500, y: 270 });
     unit.settle();
     check(&unit, "series-scrolled");
+}
+
+#[test]
+fn player_screens() {
+    use crate::pages::playback::{PlaybackInfo, PlaybackScreen};
+    use crate::pages::playback_draw;
+    use crate::player::state::PlaybackError;
+    use nac_draw::{Color, Picture, Shape};
+
+    let info = PlaybackInfo {
+        title: "Amber Relay".into(),
+        subtitle: Some("S2 E2 · The Last Frequency".into()),
+        duration_ms: 46 * 60 * 1_000,
+    };
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pages");
+
+    let cases: [(&str, PlaybackScreen, bool); 8] = [
+        (
+            "player-controls",
+            PlaybackScreen::Controls {
+                paused: false,
+                loading: false,
+                frame: 0,
+                pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+                duration_ms: info.duration_ms,
+            },
+            true,
+        ),
+        (
+            "player-paused",
+            PlaybackScreen::Controls {
+                paused: true,
+                loading: false,
+                frame: 0,
+                pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+                duration_ms: info.duration_ms,
+            },
+            true,
+        ),
+        ("player-loading", PlaybackScreen::Loading { frame: 0 }, false),
+        ("player-buffering", PlaybackScreen::Buffering { frame: 2 }, true),
+        (
+            "player-phone-call",
+            PlaybackScreen::PhoneCall {
+                pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+                duration_ms: info.duration_ms,
+            },
+            true,
+        ),
+        (
+            "player-resume",
+            PlaybackScreen::Resume {
+                pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+                duration_ms: info.duration_ms,
+                on_black: false,
+            },
+            true,
+        ),
+        ("player-error", PlaybackScreen::Error { error: PlaybackError::Connection }, false),
+        ("player-parked-only", PlaybackScreen::ParkedOnly, false),
+    ];
+
+    for (name, screen, with_backdrop) in cases {
+        let mut pic = Picture::new();
+        pic.record(800, 424, |canvas| {
+            if with_backdrop {
+                // Synthetic warm-sunset video backdrop so fade/veil overlays are visually verifiable.
+                canvas
+                    .fill(Shape::rectangle((0.0, 0.0), (800.0, 424.0), 0.0), Color::rgb(0x3a2638));
+                canvas.fill(
+                    Shape::rectangle((0.0, 140.0), (800.0, 140.0), 0.0),
+                    Color::rgb(0x9a5448),
+                );
+                canvas.fill(Shape::circle((400.0, 150.0), 75.0), Color::rgb(0xd8a866));
+            }
+            playback_draw::draw(canvas, &info, &screen);
+        });
+        assert_picture(&pic, folder.join(name));
+    }
 }

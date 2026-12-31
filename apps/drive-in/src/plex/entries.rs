@@ -107,6 +107,11 @@ pub fn item(entry: &Value) -> Option<Item> {
         minutes: duration
             .filter(|_| watched_whole)
             .and_then(|ms| u32::try_from(ms.div_ceil(60_000)).ok()),
+        duration_ms: duration.filter(|_| watched_whole).unwrap_or(0),
+        view_offset_ms: duration
+            .filter(|_| watched_whole)
+            .and_then(|ms| number(entry, "viewOffset").filter(|&at| at > 0 && at < ms))
+            .unwrap_or(0),
         percent: duration.filter(|_| watched_whole).and_then(|ms| {
             let at = number(entry, "viewOffset").filter(|&at| at > 0)?;
             u8::try_from(at.min(ms).saturating_mul(100) / ms).ok()

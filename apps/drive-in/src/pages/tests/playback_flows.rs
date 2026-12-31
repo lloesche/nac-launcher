@@ -1,0 +1,424 @@
+//! End-to-end tests driving `DriveIn` itself with `--features test-decoder`:
+//! open film, Back, end of film, covered window, and 401 token renewal without unlinking.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use nac_app::{Car, SoundNotice, Window, WindowApp};
+use nac_http::{Clock, Config};
+use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
+
+use super::super::Page;
+use super::super::playback::PlaybackScreen;
+use super::{STEP, Unit};
+use crate::player::playback::{RenewedRoute, TokenRefresher};
+use crate::player::state::PlaybackError;
+use crate::player::stream::PlexTarget;
+use crate::plex::{PlayTarget, Request};
+
+#[derive(Debug)]
+struct CertValidClock;
+impl Clock for CertValidClock {
+    fn now(&self) -> SystemTime {
+        let min = UNIX_EPOCH + Duration::from_secs(nac_http::MIN_VALID_UNIX_SECS + 86_400);
+        SystemTime::now().max(min)
+    }
+}
+
+fn parked_car() -> Car {
+    Car::unknown()
+        .with(nac_app::signal::IGNITION, true)
+        .with(nac_app::signal::SPEED_KMH, 0.0)
+        .with(nac_app::signal::PARKING_BRAKE, true)
+}
+
+fn ts_pkt(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; 188] {
+    let mut pkt = [0xffu8; 188];
+    pkt[0] = 0x47;
+    pkt[1] = (if pusi { 0x40 } else { 0x00 }) | ((pid >> 8) as u8 & 0x1f);
+    pkt[2] = (pid & 0xff) as u8;
+    if payload.len() >= 184 {
+        pkt[3] = 0x10 | (cc & 0x0f);
+        pkt[4..188].copy_from_slice(&payload[..184]);
+    } else {
+        pkt[3] = 0x30 | (cc & 0x0f);
+        let pad = 183 - payload.len();
+        pkt[4] = pad as u8;
+        if pad > 0 {
+            pkt[5] = 0x00;
+        }
+        pkt[5 + pad..188].copy_from_slice(payload);
+    }
+    pkt
+}
+
+fn encode_pts(pts_90k: u64) -> [u8; 5] {
+    [
+        0x21 | (((pts_90k >> 30) & 0x07) << 1) as u8,
+        ((pts_90k >> 22) & 0xff) as u8,
+        0x01 | (((pts_90k >> 15) & 0x7f) << 1) as u8,
+        ((pts_90k >> 7) & 0xff) as u8,
+        0x01 | ((pts_90k & 0x7f) << 1) as u8,
+    ]
+}
+
+/// Builds a valid MPEG-TS segment with real 48 kHz AAC (from `TONE_48K_TS`) and H.264 IDR frames.
+fn tiny_ts() -> Vec<u8> {
+    let mut out = Vec::new();
+    let pat: [u8; 17] =
+        [0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0, 0, 0];
+    let pmt: [u8; 27] = [
+        0x00, 0x02, 0xb0, 0x17, 0x00, 0x01, 0xc1, 0x00, 0x00, 0xe1, 0x01, 0xf0, 0x00, 0x1b, 0xe1,
+        0x01, 0xf0, 0x00, 0x0f, 0xe1, 0x02, 0xf0, 0x00, 0, 0, 0, 0,
+    ];
+    out.extend_from_slice(&ts_pkt(0x0000, true, 0, &pat));
+    out.extend_from_slice(&ts_pkt(0x0100, true, 0, &pmt));
+
+    let mut demux = nac_video::demux::TsDemuxer::new();
+    let mut pkts = Vec::new();
+    demux.push(crate::player::playback::tests::TONE_48K_TS, &mut pkts);
+    demux.finish(&mut pkts);
+    let aac: Vec<_> =
+        pkts.into_iter().filter(|p| p.kind == nac_video::demux::StreamKind::AudioAac).collect();
+
+    let mut vcc = 0u8;
+    let mut acc = 0u8;
+    for i in 0u64..8 {
+        let pts = 126_000 + i * 3_600;
+        let mut vpes = vec![0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05];
+        vpes.extend_from_slice(&encode_pts(pts));
+        vpes.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00]);
+        out.extend_from_slice(&ts_pkt(0x0101, true, vcc, &vpes));
+        vcc = vcc.wrapping_add(1);
+
+        if let Some(a) = aac.get(i as usize) {
+            let mut apes = vec![0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x80, 0x80, 0x05];
+            apes.extend_from_slice(&encode_pts(a.pts_us.unwrap_or(0) * 9 / 100));
+            apes.extend_from_slice(&a.data);
+            for (ci, chunk) in apes.chunks(184).enumerate() {
+                out.extend_from_slice(&ts_pkt(0x0102, ci == 0, acc, chunk));
+                acc = acc.wrapping_add(1);
+            }
+        }
+    }
+    out
+}
+
+struct MiniPlex {
+    base_url: String,
+    http_cfg: Config,
+    done: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MiniPlex {
+    fn start(segments: usize, required_token: Option<&'static str>) -> Self {
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca.self_signed(&ca_key).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&key, &ca, &ca_key)
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = Arc::new(
+            ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                )
+                .unwrap(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let ts = Arc::new(tiny_ts());
+
+        let handle = thread::spawn(move || {
+            while !done_bg.load(Ordering::Acquire) {
+                let Ok((tcp, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = tcp.set_nonblocking(false);
+                let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+                let Ok(conn) = ServerConnection::new(Arc::clone(&tls_cfg)) else { continue };
+                let mut sock = StreamOwned::new(conn, tcp);
+                let mut buf = [0u8; 4096];
+                let Ok(n) = sock.read(&mut buf) else { continue };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path =
+                    req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
+
+                let auth_ok = match required_token {
+                    None => true,
+                    Some(tok) => req.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("x-plex-token:")
+                            && l.split_once(':').is_some_and(|(_, v)| v.trim() == tok)
+                    }),
+                };
+                if !auth_ok {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = sock.flush();
+                    continue;
+                }
+
+                let body: Vec<u8> = if path.starts_with("/video/:/transcode/universal/decision") {
+                    br#"{"MediaContainer":{"generalDecisionCode":1000}}"#.to_vec()
+                } else if path.starts_with("/video/:/transcode/universal/start.m3u8") {
+                    b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1328000\nbase/index.m3u8\n".to_vec()
+                } else if path.ends_with("/index.m3u8") {
+                    let mut m = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+                    for i in 0..segments {
+                        m.push_str(&format!("#EXTINF:0.16,\n{i:05}.ts\n"));
+                    }
+                    m.push_str("#EXT-X-ENDLIST\n");
+                    m.into_bytes()
+                } else if path.ends_with(".ts") {
+                    (*ts).clone()
+                } else {
+                    Vec::new()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes());
+                let _ = sock.write_all(&body);
+                let _ = sock.flush();
+            }
+        });
+
+        let mut cfg = Config::default().with_root_store(roots);
+        cfg.clock = Arc::new(CertValidClock);
+        Self {
+            base_url: format!("https://127.0.0.1:{port}"),
+            http_cfg: cfg,
+            done,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for MiniPlex {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn step_parked(unit: &mut Unit, car: &Car) {
+    unit.app.update(car, unit.window, STEP);
+    if unit.app.take_sound_request() == Some(true) {
+        unit.app.sound(SoundNotice::Playing);
+    }
+}
+
+fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefresher>) -> (Unit, Car) {
+    let mut unit = Unit::at_home();
+    let player = crate::player::Player::with_factories(
+        srv.http_cfg.clone(),
+        crate::player::playback::tests::fast_timing(),
+        Arc::new(|rate, _| {
+            Ok(Box::new(crate::player::playback::tests::RealTimeSink::new(
+                rate,
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+                Arc::new(AtomicBool::new(false)),
+            )))
+        }),
+        Arc::new(|| Some(Box::new(crate::player::pattern::PatternDecoder::new()))),
+    );
+    unit.app.playback.set_player(player);
+    unit.line.borrow_mut().play_target = Some(PlayTarget {
+        target: PlexTarget {
+            base_url: srv.base_url.clone(),
+            token: token.into(),
+            client_id: "unit-client".into(),
+        },
+        http: srv.http_cfg.clone(),
+        refresh: refresher,
+    });
+    let car = parked_car();
+    // Open the first series on Recommended (130, 150); episodes sit at (500, 200).
+    unit.tap(130, 150);
+    unit.settle();
+    step_parked(&mut unit, &car);
+    unit.sent();
+    (unit, car)
+}
+
+fn wait_until(unit: &mut Unit, car: &Car, timeout: Duration, pred: impl Fn(&Unit) -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        step_parked(unit, car);
+        if pred(unit) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+#[test]
+fn drive_in_open_and_back_refreshes_library() {
+    let srv = MiniPlex::start(10, None);
+    let (mut unit, car) = unit_with_server(&srv, "tok", None);
+
+    // Tap first film in the Library grid.
+    unit.tap(500, 200);
+    assert!(unit.app.playback.is_active(), "tapping a film must open playback");
+
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(5), |u| {
+            matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
+        }),
+        "film should reach playing Controls, got {:?}",
+        unit.app.playback.screen()
+    );
+
+    // Tap Back (36, 36) -> returns to library and requests fresh items.
+    unit.sent();
+    unit.tap(36, 36);
+    assert!(!unit.app.playback.is_active(), "Back must close playback");
+    step_parked(&mut unit, &car);
+    let sent = unit.sent();
+    assert!(
+        sent.iter().any(|r| {
+            matches!(
+                r,
+                Request::Episodes { .. }
+                    | Request::Seasons { .. }
+                    | Request::Items { .. }
+                    | Request::Shelves { .. }
+            )
+        }),
+        "returning from playback must ask to refresh the library, sent={sent:?}"
+    );
+    unit.app.on_stop();
+}
+
+#[test]
+fn drive_in_end_of_film_returns_to_library() {
+    let srv = MiniPlex::start(1, None);
+    let (mut unit, car) = unit_with_server(&srv, "tok", None);
+
+    unit.tap(500, 200);
+    assert!(unit.app.playback.is_active());
+
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(8), |u| !u.app.playback.is_active()),
+        "short 1-segment film must reach EOF and return to library, screen={:?}",
+        unit.app.playback.screen()
+    );
+    step_parked(&mut unit, &car);
+    let sent = unit.sent();
+    assert!(
+        sent.iter().any(|r| {
+            matches!(
+                r,
+                Request::Episodes { .. }
+                    | Request::Seasons { .. }
+                    | Request::Items { .. }
+                    | Request::Shelves { .. }
+            )
+        }),
+        "EOF return must refresh the library, sent={sent:?}"
+    );
+    unit.app.on_stop();
+}
+
+#[test]
+fn drive_in_covered_window_pauses_picture_and_resumes_when_uncovered() {
+    let srv = MiniPlex::start(20, None);
+    let (mut unit, car) = unit_with_server(&srv, "tok", None);
+
+    unit.tap(500, 200);
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(5), |u| u.app.video_frame().is_some()),
+        "playing film must produce a video frame"
+    );
+
+    // Covering the window turns picture off while keeping playback active.
+    unit.window = Window::Covered;
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(2), |u| u.app.video_frame().is_none()),
+        "covered window must stop returning video frames"
+    );
+    assert!(unit.app.playback.is_active(), "covered window must keep playback active");
+
+    // Uncovering restores picture.
+    unit.window = Window::Open;
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(5), |u| u.app.video_frame().is_some()),
+        "uncovering window must restore video frames"
+    );
+    unit.app.on_stop();
+}
+
+#[test]
+fn drive_in_401_renews_token_without_unlinking() {
+    let srv = MiniPlex::start(10, Some("fresh-token"));
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let refresh_calls_bg = Arc::clone(&refresh_calls);
+    let base_url = srv.base_url.clone();
+    let refresher: TokenRefresher = Arc::new(move |_cancel| {
+        refresh_calls_bg.fetch_add(1, Ordering::Relaxed);
+        Some(RenewedRoute { base_url: base_url.clone(), token: "fresh-token".into() })
+    });
+
+    let (mut unit, car) = unit_with_server(&srv, "stale-token", Some(refresher));
+    unit.tap(500, 200);
+
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(5), |u| {
+            matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
+        }),
+        "401 with working refresher must renew token and play, got {:?}",
+        unit.app.playback.screen()
+    );
+    assert!(refresh_calls.load(Ordering::Relaxed) >= 1, "token refresher must be called");
+    assert!(!matches!(unit.app.top, Page::Link(_)), "401 must never unlink the account");
+    unit.app.on_stop();
+}
+
+#[test]
+fn drive_in_401_without_renewal_shows_error_and_stays_linked() {
+    let srv = MiniPlex::start(10, Some("other-token"));
+    let refresher: TokenRefresher = Arc::new(|_cancel| None);
+    let (mut unit, car) = unit_with_server(&srv, "stale-token", Some(refresher));
+    unit.tap(500, 200);
+
+    assert!(
+        wait_until(&mut unit, &car, Duration::from_secs(5), |u| {
+            matches!(
+                u.app.playback.screen(),
+                Some(PlaybackScreen::Error { error: PlaybackError::ServerRefused })
+            )
+        }),
+        "unrecoverable 401 must show ServerRefused error, got {:?}",
+        unit.app.playback.screen()
+    );
+    assert!(!matches!(unit.app.top, Page::Link(_)), "server 401 must not unlink the account");
+    unit.app.on_stop();
+}

@@ -656,7 +656,9 @@ impl Nv12Shader {
             self.gl.viewport(0, 0, surf_w as i32, surf_h as i32);
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.stencil_mask(0xff);
+            self.gl.clear_stencil(0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
         }
     }
 
@@ -790,7 +792,9 @@ impl Nv12Shader {
             self.gl.disable(glow::STENCIL_TEST);
             self.gl.disable(glow::CULL_FACE);
             self.gl.clear_color(0.0, 0.0, 0.0, 1.0);
-            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.stencil_mask(0xff);
+            self.gl.clear_stencil(0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT);
 
             self.gl.use_program(Some(self.program));
             self.gl.active_texture(glow::TEXTURE0);

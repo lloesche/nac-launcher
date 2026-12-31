@@ -428,6 +428,7 @@ fn a_single_season_opens_without_its_series() {
     assert_eq!(unit.sent(), [Request::Episodes { season: "season 1".into() }]);
 }
 
+#[cfg(not(feature = "test-decoder"))]
 #[test]
 fn a_film_only_says_that_it_cannot_be_played() {
     let mut unit = many_films();
@@ -437,6 +438,21 @@ fn a_film_only_says_that_it_cannot_be_played() {
     assert!(matches!(unit.app.top, Page::Home(_)));
     unit.steps(Duration::from_secs(3));
     assert!(unit.picture() == before);
+}
+
+#[cfg(feature = "test-decoder")]
+#[test]
+fn a_film_without_a_route_opens_connection_error() {
+    let mut unit = many_films();
+    unit.tap(130, 120);
+    assert_eq!(
+        unit.app.playback.screen(),
+        Some(super::super::playback::PlaybackScreen::Error {
+            error: crate::player::state::PlaybackError::Connection,
+        })
+    );
+    unit.tap(36, 36);
+    assert!(!unit.app.playback.is_active());
 }
 
 #[test]

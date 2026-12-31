@@ -482,6 +482,46 @@ impl Desk {
         self.changed.notify_all();
     }
 
+    /// Returns the currently active server route, if connected.
+    pub fn current_route(&self) -> Option<Arc<Route>> {
+        self.lock().route.clone()
+    }
+
+    /// Reports a 401 on `old` to trigger server-token renewal through the account thread (the
+    /// same path lists use), wakes any rested search, and waits up to `timeout` (or until
+    /// `cancel` / service stop) for a fresh route.
+    pub fn renew_route(
+        &self,
+        old: &Arc<Route>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Option<Arc<Route>> {
+        if !self.lost(old, Trouble::Denied, false) {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut state = self.lock();
+        state.search.paused = false;
+        self.changed.notify_all();
+        loop {
+            if self.stop.load(Ordering::Relaxed) || cancel.load(Ordering::Acquire) {
+                return None;
+            }
+            if let Some(cur) = state.route.as_ref()
+                && !Arc::ptr_eq(cur, old)
+            {
+                return Some(Arc::clone(cur));
+            }
+            let rem = deadline.checked_duration_since(Instant::now())?;
+            if rem.is_zero() {
+                return None;
+            }
+            let wait = rem.min(Duration::from_millis(50));
+            let (next, _) = self.changed.wait_timeout(state, wait).unwrap();
+            state = next;
+        }
+    }
+
     /// Waits until `look` finds something; `None` if the service ends.
     fn wait<T>(&self, mut look: impl FnMut(&mut State, Instant) -> Look<T>) -> Option<T> {
         let mut state = self.lock();
@@ -518,6 +558,71 @@ mod tests {
         let (send, news) = mpsc::channel();
         let pauses = Pauses { first: &[], then: PAUSE };
         (Desk::new(send, pauses, Arc::default()), news)
+    }
+
+    #[test]
+    fn renew_route_wakes_rested_search_and_returns_new_address_and_token() {
+        let (desk, _news) = desk();
+        let desk = Arc::new(desk);
+        desk.put(Request::Connect { server: "home".into() });
+        let initial = search(&desk).expect("initial search");
+        desk.found(
+            initial,
+            Route { base: "https://old.example:32400".into(), token: "old-tok".into() },
+        );
+        let old = desk.current_route().expect("route connected");
+
+        // Window closed -> search is paused by pause_search().
+        desk.pause_search();
+
+        let desk_bg = Arc::clone(&desk);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let old_bg = Arc::clone(&old);
+        let waiter = std::thread::spawn(move || {
+            desk_bg.renew_route(&old_bg, Duration::from_secs(2), &cancel_bg)
+        });
+
+        // Account thread must be woken to search despite pause_search().
+        let renewal = search(&desk).expect("woken renewal search");
+        assert!(renewal.renew, "401 renewal must request fresh server credentials");
+        desk.found(
+            renewal,
+            Route { base: "https://new.example:32400".into(), token: "new-tok".into() },
+        );
+
+        let renewed = waiter.join().unwrap().expect("renew_route must return fresh route");
+        assert_eq!(renewed.base, "https://new.example:32400");
+        assert_eq!(renewed.token, "new-tok");
+    }
+
+    #[test]
+    fn renew_route_stops_promptly_when_cancelled() {
+        let (desk, _news) = desk();
+        let desk = Arc::new(desk);
+        desk.put(Request::Connect { server: "home".into() });
+        let initial = search(&desk).expect("initial search");
+        desk.found(
+            initial,
+            Route { base: "https://old.example:32400".into(), token: "old-tok".into() },
+        );
+        let old = desk.current_route().expect("route connected");
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Release);
+        });
+
+        let started = Instant::now();
+        let res = desk.renew_route(&old, Duration::from_secs(5), &cancel);
+        assert!(res.is_none(), "cancelled renew_route must return None");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancelled renew_route must exit promptly, took {:?}",
+            started.elapsed()
+        );
     }
 
     /// The search that begins within ten pauses.

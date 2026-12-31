@@ -275,7 +275,11 @@ struct CallbackState {
     libs: &'static LoadedWlEgl,
     compositor: *mut c_void,
     ivi: *mut c_void,
-    seat: *mut c_void,
+    /// All bound `wl_seat` globals: the unit's `libwayland-client` drops events from seats
+    /// outside `WL_SEAT_FILTER`, so binding only the first global misses touch whenever a
+    /// filtered seat is advertised before the allowed one (`on_seat_caps` still binds at most
+    /// one `wl_touch`).
+    seats: Vec<*mut c_void>,
     touch: *mut c_void,
     frame_cb: *mut c_void,
     frame_pending: bool,
@@ -335,21 +339,16 @@ unsafe extern "C" fn on_registry_global(
     }
     // SAFETY: Wayland guarantees `iface` is a valid NUL-terminated C string.
     let iface_str = unsafe { CStr::from_ptr(iface) }.to_str().unwrap_or("");
-    let (target_iface, bind_ver, slot): (*const WlInterface, u32, &mut *mut c_void) =
-        match iface_str {
-            "wl_compositor" if st.compositor.is_null() => (
-                st.libs.wl_compositor_iface as *const WlInterface,
-                version.min(3),
-                &mut st.compositor,
-            ),
-            "wl_ivi" if st.ivi.is_null() => {
-                (st.libs.wl_ivi_iface as *const WlInterface, version.min(1), &mut st.ivi)
-            }
-            "wl_seat" if st.seat.is_null() => {
-                (st.libs.wl_seat_iface as *const WlInterface, version.min(1), &mut st.seat)
-            }
-            _ => return,
-        };
+    let (target_iface, bind_ver): (*const WlInterface, u32) = match iface_str {
+        "wl_compositor" if st.compositor.is_null() => {
+            (st.libs.wl_compositor_iface as *const WlInterface, version.min(3))
+        }
+        "wl_ivi" if st.ivi.is_null() => {
+            (st.libs.wl_ivi_iface as *const WlInterface, version.min(1))
+        }
+        "wl_seat" => (st.libs.wl_seat_iface as *const WlInterface, version.min(1)),
+        _ => return,
+    };
     let mut args = [
         WlArgument { u: name },
         WlArgument { s: iface },
@@ -365,16 +364,24 @@ unsafe extern "C" fn on_registry_global(
             target_iface,
         )
     };
-    *slot = proxy;
-    if iface_str == "wl_seat" && !proxy.is_null() {
-        // SAFETY: `SEAT_LISTENER` is `'static` and `data` stays pinned for the session.
-        unsafe {
-            (st.libs.wl_proxy_add_listener)(
-                proxy,
-                (&raw const SEAT_LISTENER).cast::<*const c_void>(),
-                data,
-            );
+    if proxy.is_null() {
+        return;
+    }
+    match iface_str {
+        "wl_compositor" => st.compositor = proxy,
+        "wl_ivi" => st.ivi = proxy,
+        "wl_seat" => {
+            st.seats.push(proxy);
+            // SAFETY: `SEAT_LISTENER` is `'static` and `data` stays pinned for the session.
+            unsafe {
+                (st.libs.wl_proxy_add_listener)(
+                    proxy,
+                    (&raw const SEAT_LISTENER).cast::<*const c_void>(),
+                    data,
+                );
+            }
         }
+        _ => {}
     }
 }
 
@@ -528,7 +535,7 @@ impl WaylandEglBackend {
             libs,
             compositor: ptr::null_mut(),
             ivi: ptr::null_mut(),
-            seat: ptr::null_mut(),
+            seats: Vec::new(),
             touch: ptr::null_mut(),
             frame_cb: ptr::null_mut(),
             frame_pending: false,
@@ -934,8 +941,8 @@ impl Drop for WaylandEglBackend {
                 );
                 (self.libs.wl_proxy_destroy)(self.cb_state.touch);
             }
-            if !self.cb_state.seat.is_null() {
-                (self.libs.wl_proxy_destroy)(self.cb_state.seat);
+            for seat in self.cb_state.seats.drain(..) {
+                (self.libs.wl_proxy_destroy)(seat);
             }
             if !self.cb_state.ivi.is_null() {
                 (self.libs.wl_proxy_destroy)(self.cb_state.ivi);
@@ -976,8 +983,11 @@ impl TopBackend for WaylandEglBackend {
         // Bypass `FrameBusy` only for the one frame that withdraws video: while covered by another
         // page, the compositor stops sending frame callbacks, yet a brake release must blank the
         // surface immediately so uncovering cannot flash an old film picture.
-        let withdrawing_video = self.last_presented_had_video && frame.video.is_none();
-        if self.cb_state.frame_pending && !withdrawing_video {
+        if should_drop_for_frame_busy(
+            self.cb_state.frame_pending,
+            self.last_presented_had_video,
+            frame.video.is_some(),
+        ) {
             return Err(TopScreenError::FrameBusy);
         }
 
@@ -1011,5 +1021,46 @@ impl TopBackend for WaylandEglBackend {
             touches.append(&mut self.cb_state.touches);
         }
         Ok(())
+    }
+}
+
+/// Returns `true` when `present()` should return `FrameBusy`.
+///
+/// Only the single transition from video (`last_had_video = true`) to non-video
+/// (`next_has_video = false`) bypasses `frame_pending`.
+const fn should_drop_for_frame_busy(
+    frame_pending: bool,
+    last_had_video: bool,
+    next_has_video: bool,
+) -> bool {
+    frame_pending && !(last_had_video && !next_has_video)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_drop_for_frame_busy;
+
+    #[test]
+    fn frame_busy_bypass_only_applies_to_the_frame_that_withdraws_video() {
+        let mut last_had_video = false;
+        let frame_pending = true;
+
+        // Normal UI frame while busy is dropped.
+        assert!(should_drop_for_frame_busy(frame_pending, last_had_video, false));
+        // Video frame while busy is dropped.
+        assert!(should_drop_for_frame_busy(frame_pending, last_had_video, true));
+
+        // After presenting video, another video frame while busy is still dropped.
+        last_had_video = true;
+        assert!(should_drop_for_frame_busy(frame_pending, last_had_video, true));
+
+        // The single non-video frame that withdraws video bypasses `FrameBusy` and clears state.
+        assert!(!should_drop_for_frame_busy(frame_pending, last_had_video, false));
+        last_had_video = false;
+
+        // Subsequent non-video frames while still covered/busy are dropped again.
+        assert!(should_drop_for_frame_busy(frame_pending, last_had_video, false));
+        // When no frame callback is pending, nothing is dropped.
+        assert!(!should_drop_for_frame_busy(false, last_had_video, false));
     }
 }

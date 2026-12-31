@@ -16,7 +16,7 @@ mod tests;
 use nac_app::Image;
 use serde::{Deserialize, Serialize};
 
-pub use service::Service;
+pub use service::{PlayTarget, Service};
 
 /// What is kept on the unit: the link to the account and what the user chose. Nothing else is.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +156,10 @@ pub struct Item {
     /// Series and seasons: episodes not watched yet. Films and episodes: 1 or 0.
     pub unwatched: u32,
     pub minutes: Option<u32>,
+    /// Full duration in milliseconds (0 if unknown).
+    pub duration_ms: u64,
+    /// Saved resume offset in milliseconds (0 if unstarted or finished).
+    pub view_offset_ms: u64,
     /// How far it was watched, from 0 to 100; `None` if it wasn't begun or is finished.
     pub percent: Option<u8>,
     /// The server's path of the cover or still.
