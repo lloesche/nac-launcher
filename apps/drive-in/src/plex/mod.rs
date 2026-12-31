@@ -3,7 +3,7 @@
 //! The pages send a [`Request`] and get [`Event`]s back, in any order and at any time.
 
 mod account;
-mod api;
+pub(crate) mod api;
 mod desk;
 mod entries;
 mod lists;

@@ -11,6 +11,7 @@ use nac_draw::{Canvas, Nv12Frame, SubmitTiming};
 
 use crate::Health;
 use crate::car::Car;
+pub use crate::handover::SoundNotice;
 pub use crate::wayland::Touch;
 
 /// Current touchscreen window state handed to [`WindowApp::update`] on every step.
@@ -64,6 +65,20 @@ pub trait WindowApp {
     fn update(&mut self, _car: &Car, _window: Window, _elapsed: Duration) -> WindowAction {
         WindowAction::Keep
     }
+
+    /// Called when the launcher reports a change in main sound ownership (`SRC_INTERNET_STEREO`).
+    fn sound(&mut self, _notice: SoundNotice) {}
+
+    /// Optional edge-triggered sound ownership request drained after each step:
+    /// `Some(true)` sends `SOUND ON`, `Some(false)` sends `SOUND OFF`.
+    fn take_sound_request(&mut self) -> Option<bool> {
+        None
+    }
+
+    /// Called once on graceful shutdown (`SIGTERM` or `/run/prohibit_service_start`), right after
+    /// the touchscreen surface is closed and `SOUND OFF` is queued, within systemd's 3 s stop
+    /// budget.
+    fn on_stop(&mut self) {}
 
     /// The ignition was switched on: a new trip begins.
     fn ignition_on(&mut self) {}
@@ -241,7 +256,9 @@ mod runner {
                             }
                         }
                     }
-                    ServerMsg::SoundPlaying | ServerMsg::SoundPaused | ServerMsg::SoundLost => {}
+                    ServerMsg::SoundPlaying => self.app.sound(super::SoundNotice::Playing),
+                    ServerMsg::SoundPaused => self.app.sound(super::SoundNotice::Paused),
+                    ServerMsg::SoundLost => self.app.sound(super::SoundNotice::Lost),
                 }
             }
             self.take_ready_released()
@@ -266,6 +283,16 @@ mod runner {
                     self.app.touch(t);
                 }
             }
+        }
+
+        #[cfg(unix)]
+        pub(super) fn take_sound_request(&mut self) -> Option<bool> {
+            self.app.take_sound_request()
+        }
+
+        #[cfg(unix)]
+        pub(super) fn on_stop(&mut self) {
+            self.app.on_stop();
         }
 
         /// Runs one 30 Hz step (`update`, `draw`, health, watchdog).
@@ -301,18 +328,21 @@ mod runner {
             car.set_fast_poll(self.state() == Window::Open);
 
             // If the app withdraws video while covered (e.g. parking brake released), clear any
-            // pending or cached video frame immediately so uncovering cannot flash an old picture.
-            if self.state() == Window::Covered
+            // pending or cached video frame AND commit one empty frame immediately so uncovering
+            // cannot flash an old film picture. Keep `last_video_id` until `Presented` succeeds so
+            // a skipped frame retries on the next tick.
+            let need_covered_blank = self.state() == Window::Covered
                 && self.last_video_id.is_some()
-                && self.app.video_frame().is_none()
-            {
+                && self.app.video_frame().is_none();
+            if need_covered_blank {
                 self.surface.clear_video();
-                self.last_video_id = None;
             }
 
-            // Draw while Open, and also commit the first frame if Covered at SHOW so uncovering
-            // never shows a black screen.
-            let should_draw = self.state() == Window::Open || (self.held && !self.have_drawn);
+            // Draw while Open, commit the first frame if Covered at SHOW, or commit a blank frame
+            // immediately if video was withdrawn while Covered.
+            let should_draw = self.state() == Window::Open
+                || (self.held && !self.have_drawn)
+                || need_covered_blank;
             if should_draw && self.surface.can_draw() {
                 let app = &self.app;
                 self.picture.record(WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32, |canvas| {
@@ -320,7 +350,8 @@ mod runner {
                 });
                 let video = self.app.video_frame();
                 let video_id = video.as_ref().map(|v| v.id);
-                if !self.have_drawn
+                if need_covered_blank
+                    || !self.have_drawn
                     || self.surface.needs_first_frame()
                     || self.picture != self.last_picture
                     || video_id != self.last_video_id
@@ -601,6 +632,21 @@ mod unit_live {
             if let Some(elapsed) = beat.take_due(now) {
                 let outcome = step.tick(now, elapsed, &mut car, &mut systemd);
                 sensor.subscribe(&car.requested_sensor_ids());
+                if let Some(want_sound) = step.take_sound_request() {
+                    let t = Instant::now();
+                    if want_sound {
+                        if !handover.send_sound_on(t) {
+                            let _ = step
+                                .handle_handover(&[crate::runtime::handover::ServerMsg::SoundLost]);
+                        }
+                    } else {
+                        handover.send_sound_off(t);
+                    }
+                    let extra = handover.step(t);
+                    if step.handle_handover(&extra) {
+                        handover.send_released(t);
+                    }
+                }
                 if outcome.send_released {
                     handover.send_released(Instant::now());
                 }
@@ -632,11 +678,19 @@ mod unit_live {
             poll(&fds, wait.max(Duration::from_millis(1)));
         }
 
+        // Shutdown order: blank/close surface, release sound immediately, then run app teardown
+        // (e.g. final timeline + /stop within the 3 s budget) before replying RELEASED.
         step.close_surface();
+        let stop_now = Instant::now();
+        handover.send_sound_off(stop_now);
+        let _ = handover.step(stop_now);
+        step.on_stop();
         // Drop the screen/worker before sending RELEASED so the Wayland surface is guaranteed to
         // be destroyed before the launcher claims it.
         drop(step);
-        handover.send_released(Instant::now());
+        let rel_now = Instant::now();
+        handover.send_released(rel_now);
+        let _ = handover.step(rel_now);
         systemd.stopping();
         exit_code
     }
@@ -663,6 +717,7 @@ mod tests {
         clear_video_calls: usize,
         events: Vec<&'static str>,
         presents: usize,
+        last_presented_video: Option<u64>,
         fail_next_present: bool,
         fatal_on_open: bool,
     }
@@ -676,6 +731,7 @@ mod tests {
                 clear_video_calls: 0,
                 events: Vec::new(),
                 presents: 0,
+                last_presented_video: None,
                 fail_next_present: false,
                 fatal_on_open: false,
             }
@@ -720,7 +776,7 @@ mod tests {
 
         fn present(
             &mut self,
-            _video: Option<&Nv12Frame>,
+            video: Option<&Nv12Frame>,
             _picture: &Picture,
             _now: Instant,
         ) -> PresentOutcome {
@@ -730,6 +786,7 @@ mod tests {
                 return PresentOutcome::FatalError;
             }
             self.presents += 1;
+            self.last_presented_video = video.map(|v| v.id);
             self.events.push("present");
             PresentOutcome::Presented(Some(SubmitTiming::default()))
         }
@@ -1034,11 +1091,17 @@ mod tests {
             step.surface.clear_video_calls, 1,
             "withdrawing video while covered must clear the pending/cached video immediately"
         );
-        // Repeating while still covered and None does not spam clear_video.
+        assert_eq!(
+            step.surface.presents, 2,
+            "withdrawing video while covered must commit one empty frame immediately"
+        );
+        assert_eq!(step.surface.last_presented_video, None);
+        // Repeating while still covered and None does not spam clear_video or present.
         assert!(
             !step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut systemd).send_released
         );
         assert_eq!(step.surface.clear_video_calls, 1);
+        assert_eq!(step.surface.presents, 2);
     }
 
     #[test]

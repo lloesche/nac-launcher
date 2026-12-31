@@ -83,6 +83,10 @@ for id in "${BUNDLED_APPS[@]}"; do
     cp -f "$app_src/icon.png" "$app_dst/icon.png"
   fi
   cp -f "$TARGET_DIR/$target/release/$program" "$app_dst/$program"
+  if [ "$id" = "drive-in" ] && grep -q "NAC_TEST_PATTERN_DECODER_DO_NOT_SHIP" "$app_dst/$program"; then
+    echo "error: drive-in bundle binary contains test-decoder sentinel!" >&2
+    exit 1
+  fi
 done
 
 rm -rf "$OUT_DIR"

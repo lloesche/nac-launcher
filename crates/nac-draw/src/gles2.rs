@@ -462,6 +462,7 @@ impl GlesSurfaceRenderer {
             timing.submit_us = timing.submit_us.saturating_add(t_ui.elapsed().as_micros() as u64);
             Ok(timing)
         } else {
+            self.nv12.last_frame_id = None;
             let t_draw = Instant::now();
             self.ui.render(canvas, surface_size)?;
             Ok(SubmitTiming { upload_us: 0, submit_us: t_draw.elapsed().as_micros() as u64 })
@@ -646,7 +647,8 @@ impl Nv12Shader {
         Frame::new(width, height, flipped)
     }
 
-    fn clear_black(&self, surface_size: (u32, u32)) {
+    fn clear_black(&mut self, surface_size: (u32, u32)) {
+        self.last_frame_id = None;
         let (surf_w, surf_h) = surface_size;
         // SAFETY: active GLES2 context guaranteed while `render` is called.
         unsafe {

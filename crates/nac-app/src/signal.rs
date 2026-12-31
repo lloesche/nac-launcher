@@ -327,6 +327,12 @@ sensor_signals! {
 
     /// Remaining range inhibit flag (`0x221` bit 1, `SensorFramework` id `594`): `1` = inhibited.
     pub(crate) RANGE_INHIBIT (RANGE_INHIBIT_ID = 594, bit 14, gate None): bool => decode_bit_flag;
+
+    /// Parking brake engaged (`0x128` bit 30, `SensorFramework` id `384`): `true` = engaged.
+    ///
+    /// **Source:** CAN `0x128` (bit 30), `SensorFramework` id `384` (`0x180`).
+    /// **Status:** Read from the firmware; pending real-car confirmation.
+    pub PARKING_BRAKE (PARKING_BRAKE_ID = 384, bit 15, gate None): bool => decode_bit_flag;
 }
 
 /// Longitudinal acceleration in standard gravities (`g`); positive accelerating forward, negative

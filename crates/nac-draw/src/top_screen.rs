@@ -606,8 +606,9 @@ where
             s.last_heartbeat = Instant::now();
             if s.video_clear_gen != last_video_clear_gen {
                 last_video_clear_gen = s.video_clear_gen;
+                // Drop any unsent video frame, but keep `shown_video_id` as what is currently on
+                // screen so a subsequent `draw(None, same_canvas)` still presents a blank frame!
                 latest_video = None;
-                shown_video_id = None;
             }
             if let Some(new_frame) = s.pending.take() {
                 if let Some(old_latest) = latest_canvas.replace(new_frame.canvas) {
@@ -1412,5 +1413,58 @@ mod tests {
         assert!(!ts.is_hidden(), "must not report hidden before apply_view(Hidden) finishes");
         ctl.apply_delay_ms.store(0, Ordering::Release);
         assert!(wait_until(PATIENCE, || ts.is_hidden()));
+    }
+
+    #[test]
+    fn touchscreen_clear_video_still_presents_blank_frame() {
+        struct BlankBackend {
+            presented: Arc<Mutex<Vec<Option<u64>>>>,
+            open: bool,
+        }
+        impl TopBackend for BlankBackend {
+            fn rendering_state(&self) -> (bool, u64) {
+                (self.open, 1)
+            }
+            fn apply_view(&mut self, view: TopView) -> Result<(), TopScreenError> {
+                self.open = view != TopView::Hidden;
+                Ok(())
+            }
+            fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
+                self.presented.lock().unwrap().push(frame.video.map(|v| v.id));
+                Ok(SubmitTiming::default())
+            }
+            fn poll_events(&mut self, _: &mut Vec<ScreenTouch>) -> Result<(), TopScreenError> {
+                Ok(())
+            }
+        }
+
+        let presented = Arc::new(Mutex::new(Vec::new()));
+        let p2 = Arc::clone(&presented);
+        let mut ts = TouchScreen::start_with(
+            (800, 424),
+            move || Ok(BlankBackend { presented: Arc::clone(&p2), open: false }),
+            WorkerTimings::DEFAULT,
+        );
+        ts.set_open(true);
+        assert!(wait_until(PATIENCE, || ts.can_draw()));
+
+        let vid = Nv12Frame {
+            id: 1,
+            y: Arc::from(vec![16u8; 256]),
+            uv: Arc::from(vec![128u8; 128]),
+            stride: 16,
+            coded_height: 16,
+            crop: (0, 0, 16, 16),
+            dest: (0, 0, 16, 16),
+            color_space: crate::Nv12ColorSpace::Bt601,
+        };
+        assert!(ts.draw(Some(vid), |_| {}));
+        assert!(wait_until(PATIENCE, || *presented.lock().unwrap() == vec![Some(1)]));
+
+        // Withdraw video (e.g. brake released while covered): `clear_video()` followed by
+        // `draw(None, same_empty_canvas)` MUST still call `present(video = None)` to blank!
+        ts.clear_video();
+        assert!(ts.draw(None, |_| {}));
+        assert!(wait_until(PATIENCE, || *presented.lock().unwrap() == vec![Some(1), None]));
     }
 }

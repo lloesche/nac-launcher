@@ -490,6 +490,7 @@ pub(crate) struct WaylandEglBackend {
     /// `eglDestroyContext` frees all GL objects when the session closes.
     renderer: Option<ManuallyDrop<GlesSurfaceRenderer>>,
     surface_open: bool,
+    last_presented_had_video: bool,
     epoch: u64,
 }
 
@@ -575,6 +576,7 @@ impl WaylandEglBackend {
             egl_surface: EGL_NO_SURFACE,
             renderer: None,
             surface_open: false,
+            last_presented_had_video: false,
             epoch: 1,
         };
 
@@ -755,6 +757,7 @@ impl WaylandEglBackend {
         }
 
         self.cb_state.frame_pending = false;
+        self.last_presented_had_video = false;
         self.surface_open = true;
         self.epoch = self.epoch.saturating_add(1);
         Ok(())
@@ -762,6 +765,7 @@ impl WaylandEglBackend {
 
     fn destroy_surface(&mut self) {
         self.surface_open = false;
+        self.last_presented_had_video = false;
         self.cb_state.frame_pending = false;
         if !self.cb_state.frame_cb.is_null() {
             // SAFETY: `frame_cb` is a live `wl_callback` proxy.
@@ -969,7 +973,11 @@ impl TopBackend for WaylandEglBackend {
         if !self.surface_open {
             return Err(TopScreenError::PermissionLost);
         }
-        if self.cb_state.frame_pending {
+        // Bypass `FrameBusy` only for the one frame that withdraws video: while covered by another
+        // page, the compositor stops sending frame callbacks, yet a brake release must blank the
+        // surface immediately so uncovering cannot flash an old film picture.
+        let withdrawing_video = self.last_presented_had_video && frame.video.is_none();
+        if self.cb_state.frame_pending && !withdrawing_video {
             return Err(TopScreenError::FrameBusy);
         }
 
@@ -988,6 +996,7 @@ impl TopBackend for WaylandEglBackend {
             let err = self.egl_err();
             return Err(TopScreenError::Egl { call: "eglSwapBuffers", error: err });
         }
+        self.last_presented_had_video = frame.video.is_some();
         // `eglSwapBuffers` attaches, damages, and commits the surface itself (including our
         // armed `wl_surface::frame` callback); an extra `wl_surface::commit` here can race with
         // the driver's swap thread and upset pacing.

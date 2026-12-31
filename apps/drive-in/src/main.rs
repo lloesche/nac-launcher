@@ -1,7 +1,7 @@
 //! Films and series from the user's own media server, on the touchscreen.
 
 mod pages;
-mod plex;
+use drive_in::plex;
 
 use std::process::ExitCode;
 

@@ -36,7 +36,7 @@ pub use nac_draw::{
 pub use process::catch_panic;
 pub use signal::{Gear, Position, Signal, StopStart, Switch};
 pub use store::Store;
-pub use window::{Touch, Window, WindowAction, WindowApp, gles_window, window};
+pub use window::{SoundNotice, Touch, Window, WindowAction, WindowApp, gles_window, window};
 
 /// Low-level unit runtime helpers used by `nac-launcher` (not needed by regular apps).
 pub mod runtime {

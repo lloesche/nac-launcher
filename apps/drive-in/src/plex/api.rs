@@ -15,7 +15,7 @@ use super::entries::{container, name};
 use super::route::Route;
 
 /// The name the account lists the unit under.
-const PRODUCT: &str = "Drive-in for Plex";
+pub const PRODUCT: &str = "Drive-in for Plex";
 /// From this version of the server's interface on, `includeFields` means "only these".
 const INTERFACE_VERSION: &str = "1.0.0";
 
@@ -155,17 +155,8 @@ impl Api {
     }
 
     fn bytes(&self, request: Request, token: Option<&str>) -> Result<Vec<u8>, Trouble> {
-        let mut request = request
-            .header("X-Plex-Client-Identifier", &self.client_id)
-            .header("X-Plex-Product", PRODUCT)
-            .header("X-Plex-Version", app_version())
-            .header("X-Plex-Platform", "Linux")
-            .header("X-Plex-Device", "Head unit")
-            .header("X-Plex-Device-Name", PRODUCT)
-            .cancel(Arc::clone(&self.stop));
-        if let Some(token) = token {
-            request = request.header("X-Plex-Token", token);
-        }
+        let request =
+            with_plex_headers(request, &self.client_id, token).cancel(Arc::clone(&self.stop));
         self.send(request)
     }
 
@@ -179,9 +170,26 @@ impl Api {
     }
 }
 
+/// Adds the standard Plex client identity headers (`X-Plex-Client-Identifier`, `X-Plex-Product`,
+/// `X-Plex-Version`, `X-Plex-Platform`, `X-Plex-Device`, `X-Plex-Device-Name`, and optional
+/// `X-Plex-Token`) shared by browsing and playback requests.
+pub fn with_plex_headers(mut request: Request, client_id: &str, token: Option<&str>) -> Request {
+    request = request
+        .header("X-Plex-Client-Identifier", client_id)
+        .header("X-Plex-Product", PRODUCT)
+        .header("X-Plex-Version", app_version())
+        .header("X-Plex-Platform", "Linux")
+        .header("X-Plex-Device", "Head unit")
+        .header("X-Plex-Device-Name", PRODUCT);
+    if let Some(token) = token {
+        request = request.header("X-Plex-Token", token);
+    }
+    request
+}
+
 /// Reads `version = "..."` from `apps/drive-in/app.toml` (the crate's own `Cargo.toml` stays at
 /// `0.0.0` so unchanged apps keep identical binary hashes across workspace releases).
-fn app_version() -> &'static str {
+pub fn app_version() -> &'static str {
     const MANIFEST: &str = include_str!("../../app.toml");
     MANIFEST
         .lines()

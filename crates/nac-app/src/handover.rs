@@ -767,6 +767,8 @@ pub mod unix {
         app_id: String,
         conn: Option<LineConn>,
         held: bool,
+        sound_active: bool,
+        pending_sound_lost: bool,
         recover_on_hello: bool,
         retry_idx: usize,
         next_retry: Option<Instant>,
@@ -779,6 +781,8 @@ pub mod unix {
                 app_id: app_id.into(),
                 conn: None,
                 held: false,
+                sound_active: false,
+                pending_sound_lost: false,
                 recover_on_hello: false,
                 retry_idx: 0,
                 next_retry: None,
@@ -791,9 +795,15 @@ pub mod unix {
 
         pub fn step(&mut self, now: Instant) -> Vec<ServerMsg> {
             let mut msgs = Vec::new();
+            if std::mem::take(&mut self.pending_sound_lost) {
+                msgs.push(ServerMsg::SoundLost);
+            }
             if self.conn.is_none() {
                 if self.next_retry.is_none_or(|t| now >= t) {
                     self.try_connect(now);
+                }
+                if std::mem::take(&mut self.pending_sound_lost) {
+                    msgs.push(ServerMsg::SoundLost);
                 }
                 return msgs;
             }
@@ -812,10 +822,10 @@ pub mod unix {
                     match msg {
                         ServerMsg::Show => self.held = true,
                         ServerMsg::Release => self.held = false,
+                        ServerMsg::SoundLost => self.sound_active = false,
                         ServerMsg::Covered(_)
                         | ServerMsg::SoundPlaying
-                        | ServerMsg::SoundPaused
-                        | ServerMsg::SoundLost => {}
+                        | ServerMsg::SoundPaused => {}
                     }
                     msgs.push(msg);
                 }
@@ -827,9 +837,12 @@ pub mod unix {
                     self.recover_on_hello = true;
                 }
                 self.disconnect(now);
-                // Launcher restarted or vanished: treat as Release so the app destroys its surface
-                // cleanly and waits for the new launcher to send Show.
+                // Launcher restarted or vanished: treat as Release (and SoundLost if sound was
+                // active, recorded inside `disconnect`) so the app cleans up immediately.
                 msgs.push(ServerMsg::Release);
+            }
+            if std::mem::take(&mut self.pending_sound_lost) {
+                msgs.push(ServerMsg::SoundLost);
             }
             msgs
         }
@@ -838,6 +851,33 @@ pub mod unix {
             self.held = false;
             if let Some(ref mut c) = self.conn
                 && !c.queue(&ClientMsg::Released.encode())
+            {
+                self.disconnect(now);
+            }
+        }
+
+        /// Requests main sound ownership (`SRC_INTERNET_STEREO`) from the launcher.
+        /// Returns `false` if the launcher socket is not connected or the write failed (caller
+        /// should deliver [`ServerMsg::SoundLost`] to the app).
+        pub fn send_sound_on(&mut self, now: Instant) -> bool {
+            let Some(ref mut c) = self.conn else {
+                self.sound_active = false;
+                return false;
+            };
+            if !c.queue(&ClientMsg::SoundOn.encode()) {
+                self.sound_active = false;
+                self.disconnect(now);
+                return false;
+            }
+            self.sound_active = true;
+            true
+        }
+
+        /// Releases main sound ownership back to the launcher so the previous source returns.
+        pub fn send_sound_off(&mut self, now: Instant) {
+            self.sound_active = false;
+            if let Some(ref mut c) = self.conn
+                && !c.queue(&ClientMsg::SoundOff.encode())
             {
                 self.disconnect(now);
             }
@@ -871,6 +911,9 @@ pub mod unix {
         }
 
         fn disconnect(&mut self, now: Instant) {
+            if std::mem::take(&mut self.sound_active) {
+                self.pending_sound_lost = true;
+            }
             self.conn = None;
             let delay = RECONNECT_BACKOFFS[self.retry_idx.min(RECONNECT_BACKOFFS.len() - 1)];
             self.retry_idx = self.retry_idx.saturating_add(1);

@@ -6,6 +6,7 @@ members = [
     "crates/nac-http",
     "crates/nac-app",
     "crates/nac-draw",
+    "crates/nac-video",
     "crates/nac-launcher",
     "crates/nac-launcher-install",
     "crates/nac-launcher-setup",
