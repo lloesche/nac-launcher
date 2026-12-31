@@ -54,12 +54,12 @@ pub fn ignore_sighup() {
     }
 }
 
-/// Unlinks our own temporary binary in `/tmp/nac-launcher-setup-*` immediately after startup so
-/// it never leaks in RAM tmpfs even if SSH drops or the process is killed.
+/// Unlinks our own temporary binary in `/tmp/nac-launcher-setup-*` or `/run/nac-launcher/setup-*`
+/// immediately after startup so it never leaks in RAM tmpfs even if killed.
 pub fn unlink_self_if_temp() {
     if let Ok(exe) = std::env::current_exe()
         && let Some(s) = exe.to_str()
-        && s.starts_with("/tmp/nac-launcher-setup-")
+        && (s.starts_with("/tmp/nac-launcher-setup-") || s.starts_with("/run/nac-launcher/setup-"))
     {
         let _ = fs::remove_file(exe);
     }
@@ -146,15 +146,14 @@ impl UnitOps for RealUnit {
         Ok((svfs.f_bavail as u64).saturating_mul(svfs.f_frsize as u64))
     }
 
-    fn launcher_version(&self) -> Option<String> {
-        let bin = self.paths.launcher_bin();
+    fn check_binary_version(&self, bin: &Path) -> Option<String> {
         if !bin.is_file() {
             return None;
         }
         let bin_str = bin.to_str()?;
-        let out = run_cmd(bin_str, &["--version"], Duration::from_secs(3)).ok()?;
+        let out = self.run_cmd(bin_str, &["--version"], Duration::from_secs(3)).ok()?;
         let line = out.lines().find(|l| !l.trim().is_empty())?.trim();
-        let ver = line.strip_prefix("nac-launcher ").unwrap_or(line).trim();
+        let ver = line.strip_prefix("nac-launcher ")?.trim();
         if ver.is_empty() { None } else { Some(ver.to_owned()) }
     }
 
@@ -190,40 +189,45 @@ impl UnitOps for RealUnit {
 
     fn restart_service(&mut self, reload: bool) -> io::Result<()> {
         if reload {
-            run_cmd("systemctl", &["daemon-reload"], Duration::from_secs(30))?;
+            self.run_cmd("systemctl", &["daemon-reload"], Duration::from_secs(30))?;
         }
-        let _ = run_cmd("systemctl", &["reset-failed", SERVICE_NAME], Duration::from_secs(10));
-        run_cmd("systemctl", &["restart", "--no-block", SERVICE_NAME], Duration::from_secs(10))?;
+        let _ = self.run_cmd("systemctl", &["reset-failed", SERVICE_NAME], Duration::from_secs(10));
+        self.run_cmd(
+            "systemctl",
+            &["restart", "--no-block", SERVICE_NAME],
+            Duration::from_secs(10),
+        )?;
         Ok(())
     }
 
     fn stop_app_service(&mut self, app_id: &str) {
         let unit = format!("nac-app-{app_id}.service");
-        let _ = run_cmd("systemctl", &["stop", &unit], Duration::from_secs(10));
+        let _ = self.run_cmd("systemctl", &["stop", &unit], Duration::from_secs(10));
     }
 
     fn service_state(&self) -> Option<ServiceState> {
-        let show = run_cmd(
-            "systemctl",
-            &[
-                "show",
-                "-p",
-                "ActiveState",
-                "-p",
-                "SubState",
-                "-p",
-                "Result",
-                "-p",
-                "ExecMainStatus",
-                "-p",
-                "MainPID",
-                "-p",
-                "ExecMainStartTimestampMonotonic",
-                SERVICE_NAME,
-            ],
-            Duration::from_secs(5),
-        )
-        .ok()?;
+        let show = self
+            .run_cmd(
+                "systemctl",
+                &[
+                    "show",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "SubState",
+                    "-p",
+                    "Result",
+                    "-p",
+                    "ExecMainStatus",
+                    "-p",
+                    "MainPID",
+                    "-p",
+                    "ExecMainStartTimestampMonotonic",
+                    SERVICE_NAME,
+                ],
+                Duration::from_secs(5),
+            )
+            .ok()?;
         if show.trim().is_empty() {
             return None;
         }
@@ -253,19 +257,20 @@ impl UnitOps for RealUnit {
 
     fn bus_owner(&self) -> Option<BusOwner> {
         let name_arg = format!("string:{BUS_NAME}");
-        let owner_out = run_cmd(
-            "dbus-send",
-            &[
-                "--system",
-                "--print-reply",
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.GetNameOwner",
-                &name_arg,
-            ],
-            Duration::from_secs(3),
-        )
-        .ok()?;
+        let owner_out = self
+            .run_cmd(
+                "dbus-send",
+                &[
+                    "--system",
+                    "--print-reply",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.GetNameOwner",
+                    &name_arg,
+                ],
+                Duration::from_secs(3),
+            )
+            .ok()?;
         let unique_name = owner_out.lines().find_map(|line| {
             let start = line.find("string \"")? + 8;
             let end = line[start..].find('"')?;
@@ -273,19 +278,20 @@ impl UnitOps for RealUnit {
         })?;
 
         let unique_arg = format!("string:{unique_name}");
-        let pid_out = run_cmd(
-            "dbus-send",
-            &[
-                "--system",
-                "--print-reply",
-                "--dest=org.freedesktop.DBus",
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus.GetConnectionUnixProcessID",
-                &unique_arg,
-            ],
-            Duration::from_secs(3),
-        )
-        .ok()?;
+        let pid_out = self
+            .run_cmd(
+                "dbus-send",
+                &[
+                    "--system",
+                    "--print-reply",
+                    "--dest=org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus.GetConnectionUnixProcessID",
+                    &unique_arg,
+                ],
+                Duration::from_secs(3),
+            )
+            .ok()?;
         let pid = pid_out.lines().find_map(|line| {
             let rest = line.trim().strip_prefix("uint32 ")?;
             rest.trim().parse::<u32>().ok()
@@ -378,46 +384,59 @@ fn pid_is_launcher(pid: u32, launcher_bin: &Path) -> bool {
     false
 }
 
-/// Runs a short-lived command with tiny stdout (`systemctl` / `dbus-send`) under a wall-clock limit.
-fn run_cmd(program: &str, args: &[&str], timeout: Duration) -> io::Result<String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+impl RealUnit {
+    /// Runs a short-lived command with tiny stdout (`systemctl` / `dbus-send`) under a wall-clock
+    /// limit, aborting immediately if `/run/prohibit_service_start` appears during execution.
+    fn run_cmd(&self, program: &str, args: &[&str], timeout: Duration) -> io::Result<String> {
+        let shutdown_flag = self.paths.shutdown_flag();
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break Some(st);
-        }
-        if Instant::now() >= deadline {
-            break None;
-        }
-        thread::sleep(Duration::from_millis(25));
-    };
-
-    let Some(st) = status else {
-        let _ = child.kill();
-        // Reap with a short bound so a child stuck in uninterruptible sleep cannot hang setup.
-        let reap_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < reap_deadline {
-            if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                break;
+        let deadline = Instant::now() + timeout;
+        let mut aborted_shutdown = false;
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break Some(st);
+            }
+            if shutdown_flag.exists() {
+                aborted_shutdown = true;
+                break None;
+            }
+            if Instant::now() >= deadline {
+                break None;
             }
             thread::sleep(Duration::from_millis(25));
+        };
+
+        let Some(st) = status else {
+            let _ = child.kill();
+            // Reap with a short bound so a child stuck in uninterruptible sleep cannot hang setup.
+            let reap_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < reap_deadline {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            return if aborted_shutdown {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "unit is shutting down"))
+            } else {
+                Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")))
+            };
+        };
+
+        if !st.success() {
+            return Err(io::Error::other(format!("{program} exited with {st}")));
         }
-        return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{program} timed out")));
-    };
 
-    if !st.success() {
-        return Err(io::Error::other(format!("{program} exited with {st}")));
+        let mut out = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout.take(64 * 1024).read_to_end(&mut out);
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
-
-    let mut out = Vec::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(64 * 1024).read_to_end(&mut out);
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }

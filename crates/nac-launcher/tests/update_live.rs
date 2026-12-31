@@ -19,19 +19,19 @@
 //! ```text
 //! NACTWIN_TEST_MACHINE=... \
 //!   NAC_LAUNCHER_SETUP=target/armv7-unknown-linux-musleabi/release/nac-launcher-setup \
-//!   NAC_LAUNCHER_TEST_BIN=target/armv7-unknown-linux-musleabi/release/nac-launcher \
+//!   NAC_LAUNCHER_BIN=target/armv7-unknown-linux-musleabi/release/nac-launcher \
 //!   NAC_TEST_UPDATE_SERVER=target/armv7-unknown-linux-musleabi/release/examples/test_update_server \
 //!   cargo test --release -p nac-launcher --test update_live -- --ignored --nocapture --test-threads=1
 //! ```
 
-use std::env;
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use nac_apps::AppVersion;
+use nac_apps::nacb::encode_map;
 use nac_launcher::update::manifest::{SIG_HEADER_PREFIX, verify_and_parse};
-use nac_launcher::update::nacb::BUNDLE_MAGIC;
 use nac_launcher::update::status::{UpdatePhase, UpdateStatus};
 use nac_testbed::{Options, TestUnit};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
@@ -39,14 +39,6 @@ use ring::digest;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 const SERVER_PORT: u16 = 18443;
-
-fn required_binary(var: &str) -> Vec<u8> {
-    let path = env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("set {var} to the ARMv7 binary path before running live tests"));
-    fs::read(&path).unwrap_or_else(|err| panic!("read {} ({var}): {err}", path.display()))
-}
 
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -58,16 +50,9 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn encode_nacb(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(BUNDLE_MAGIC);
-    for &(rel, mode, data) in entries {
-        out.extend_from_slice(&(rel.len() as u16).to_le_bytes());
-        out.extend_from_slice(&mode.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(rel.as_bytes());
-        out.extend_from_slice(data);
-    }
-    out
+    let map: BTreeMap<String, (u32, Vec<u8>)> =
+        entries.iter().map(|&(p, m, d)| (p.to_owned(), (m, d.to_vec()))).collect();
+    encode_map(&map).expect("valid nacb entries")
 }
 
 fn sign_manifest(body: &str, kp: &Ed25519KeyPair) -> String {
@@ -128,11 +113,9 @@ fn run_update_unit(unit: &TestUnit, instance: &str) {
 }
 
 #[test]
-#[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_LAUNCHER_TEST_BIN, NAC_TEST_UPDATE_SERVER"]
+#[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_LAUNCHER_BIN, NAC_TEST_UPDATE_SERVER"]
 fn live_app_update_revert_and_failure_modes_on_unit() {
-    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
-    let launcher_bin = required_binary("NAC_LAUNCHER_TEST_BIN");
-    let server_bin = required_binary("NAC_TEST_UPDATE_SERVER");
+    let server_bin = common::required_binary("NAC_TEST_UPDATE_SERVER");
 
     // 1. Generate throwaway TLS cert for 127.0.0.1 and throwaway Ed25519 keypair.
     let mut cert_params = CertificateParams::default();
@@ -171,29 +154,14 @@ fn live_app_update_revert_and_failure_modes_on_unit() {
     verify_and_parse(signed_manifest.as_bytes(), &pub_key_arr, AppVersion::parse("0.1.0").unwrap())
         .expect("host self-check of signed manifest");
 
-    // 3. Boot fresh emulated unit and install the test-override launcher.
+    // 3. Boot fresh emulated unit and install the test-override launcher via shared `tests/common`.
     let mut unit = TestUnit::start_with(Options {
         boot_timeout: Duration::from_secs(300),
         ..Options::default()
     })
     .expect("start fresh test unit");
 
-    let launcher_bundle = encode_nacb(&[("launcher/nac-launcher", 0o755, &launcher_bin)]);
-    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(90))
-        .expect("upload nac-launcher-setup");
-    unit.put_bytes(&launcher_bundle, "/tmp/nac-launcher-live.nacb", 0o644, Duration::from_secs(90))
-        .expect("upload nac-launcher bundle");
-
-    let install = unit
-        .exec(
-            &format!(
-                "/tmp/nac-launcher-setup-live install {} </tmp/nac-launcher-live.nacb",
-                launcher_bundle.len()
-            ),
-            Duration::from_secs(120),
-        )
-        .expect("install nac-launcher");
-    assert_eq!(install.exit_code, 0, "install failed:\n{}", install.stdout);
+    common::install_launcher(&unit);
 
     // Seed demo 0.1.0 as a bundled, on-boot running service (using the real ARM32 ELF binary).
     let seed = unit

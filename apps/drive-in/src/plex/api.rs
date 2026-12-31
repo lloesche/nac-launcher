@@ -158,7 +158,7 @@ impl Api {
         let mut request = request
             .header("X-Plex-Client-Identifier", &self.client_id)
             .header("X-Plex-Product", PRODUCT)
-            .header("X-Plex-Version", env!("CARGO_PKG_VERSION"))
+            .header("X-Plex-Version", app_version())
             .header("X-Plex-Platform", "Linux")
             .header("X-Plex-Device", "Head unit")
             .header("X-Plex-Device-Name", PRODUCT)
@@ -179,6 +179,19 @@ impl Api {
     }
 }
 
+/// Reads `version = "..."` from `apps/drive-in/app.toml` (the crate's own `Cargo.toml` stays at
+/// `0.0.0` so unchanged apps keep identical binary hashes across workspace releases).
+fn app_version() -> &'static str {
+    const MANIFEST: &str = include_str!("../../app.toml");
+    MANIFEST
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("version")?.trim().strip_prefix('=')?.trim();
+            rest.strip_prefix('"')?.strip_suffix('"')
+        })
+        .unwrap_or("0.1.0")
+}
+
 fn parsed(body: &[u8]) -> Result<Value, Trouble> {
     serde_json::from_slice(body).map_err(|_| Trouble::Garbled)
 }
@@ -196,4 +209,15 @@ pub fn encoded(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::app_version;
+
+    #[test]
+    fn plex_version_comes_from_app_toml_not_zero() {
+        assert_ne!(app_version(), "0.0.0");
+        assert!(!app_version().is_empty());
+    }
 }

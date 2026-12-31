@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use nac_apps::nacb::is_bundled_app;
 use nac_apps::{AppId, AppVersion};
 use nac_http::{Client, Config as HttpConfig, Error as HttpError, RedirectPolicy, Request};
 
@@ -22,7 +23,6 @@ use crate::update::manifest::{
     ALLOWED_REDIRECT_HOSTS, AppPackage, MANIFEST_URL, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
     RELEASE_DOWNLOAD_BASE, verify_and_parse, verify_sha256,
 };
-use crate::update::nacb::is_bundled_app;
 use crate::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, UpdateStatus, read_cached_manifest, write_cached_manifest,
     write_status,

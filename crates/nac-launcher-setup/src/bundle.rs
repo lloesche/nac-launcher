@@ -1,36 +1,29 @@
-//! Streaming `NACB` archive encoder/unpacker, bundled-app management over [`nac_apps`], and atomic
-//! swap for `/mnt/mmc_ovip_rw/launcher/glibc/`.
-//!
-//! Archive format (little-endian, deterministic, zero external dependencies):
-//! - 8-byte header: `b"NACB\x01\x00\x00\x00"`
-//! - Repeated entries until EOF:
-//!   - `path_len: u16`
-//!   - `mode: u32` (Unix permission bits, e.g. `0o755` or `0o644`)
-//!   - `data_len: u64`
-//!   - `path: [u8; path_len]` (UTF-8 relative path)
-//!   - `data: [u8; data_len]`
+//! Bundled-app management over [`nac_apps`], installer bundle packing/unpacking over
+//! [`nac_apps::nacb`], and atomic swap for `/mnt/mmc_ovip_rw/launcher/glibc/`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use nac_apps::nacb::{
+    BUNDLE_MAGIC, BUNDLED_MARKER, classify_storage_err, is_arm32_elf, validate_entry_path,
+};
+
 use crate::sysfiles::fsync_dir;
-
-/// Archive header magic + format version 1.
-pub const BUNDLE_MAGIC: &[u8; 8] = b"NACB\x01\x00\x00\x00";
-
-/// Marker file placed inside every bundled app directory, holding `<app-id>\n` so copied
-/// third-party folders are never mistaken for bundled apps and power-interrupted deletions keep
-/// the marker until the very end.
-pub const BUNDLED_MARKER: &str = ".bundled";
 
 /// Minimum extra headroom required on `/mnt/mmc_ovip_rw` beyond the bundle's own size.
 pub const MIN_SPACE_HEADROOM: u64 = 16 * 1024 * 1024;
 
 /// Bounded wait for `nac_apps::AppsLock` when removing bundled app folders.
 const APPS_LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Top-level folders permitted in a full PC installer bundle.
+const FULL_BUNDLE_TOPS: &[&str] = &["launcher", "apps"];
+
+/// Top-level entries permitted in an on-car launcher update package (`install-launcher`).
+const LAUNCHER_PKG_TOPS: &[&str] = &["launcher", "nac-launcher-setup"];
 
 /// Summary of what was unpacked into the staging directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -39,56 +32,12 @@ pub struct StagedBundle {
     pub app_ids: BTreeSet<String>,
 }
 
-/// Returns `true` if `bytes` is a 32-bit little-endian ARM ELF executable/shared object.
-pub fn is_arm32_elf(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x7fELF\x01\x01") && bytes.get(18..20) == Some(&[40, 0])
-}
-
-/// Validates a relative bundle path, returning `Ok(Some(app_id))` for files inside `apps/<id>/`,
-/// `Ok(None)` for files inside `launcher/`, or `Err` for any invalid or escaping path.
-pub fn validate_rel_path(rel: &str) -> Result<Option<&str>, String> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
-        return Err(format!("invalid bundle path: {rel:?}"));
-    }
-    let mut parts = rel.split('/');
-    let Some(first) = parts.next() else {
-        return Err("empty bundle path".to_owned());
-    };
-    for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(format!("invalid bundle path component in {rel:?}"));
-        }
-    }
-    match first {
-        "launcher" => {
-            if rel == "launcher/nac-launcher"
-                || rel.strip_prefix("launcher/glibc/").is_some_and(|rest| !rest.is_empty())
-            {
-                Ok(None)
-            } else {
-                Err(format!("unexpected launcher path in bundle: {rel:?}"))
-            }
-        }
-        "apps" => {
-            let Some(app_id) = parts.next() else {
-                return Err(format!("incomplete app path: {rel:?}"));
-            };
-            if parts.next().is_none() {
-                return Err(format!("app entry must be inside apps/<id>/: {rel:?}"));
-            }
-            nac_apps::validate_app_id(app_id)
-                .map_err(|err| format!("invalid app id in bundle {app_id:?}: {err}"))?;
-            Ok(Some(app_id))
-        }
-        _ => Err(format!("unexpected top-level bundle folder in {rel:?}")),
-    }
-}
-
 /// Returns `Some(id)` iff `dir/.bundled` exists, holds a valid app id, and (when `app.toml` is
 /// still present) matches `app.toml`'s `id`. If `app.toml` was already removed during an
 /// interrupted deletion, `.bundled` alone still identifies the folder until it is deleted last.
 pub fn bundled_app_id(dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(dir.join(BUNDLED_MARKER)).ok()?;
+    let bytes = nac_apps::read_bounded(&dir.join(BUNDLED_MARKER), 128).ok()?;
+    let raw = std::str::from_utf8(&bytes).ok()?;
     let id = raw.trim();
     nac_apps::validate_app_id(id).ok()?;
     if dir.join("app.toml").exists() {
@@ -166,15 +115,22 @@ pub fn pack_bundle_dir(root: &Path, on_path: &mut dyn FnMut(&Path)) -> Result<Ve
             .insert(format!("apps/{id}/{BUNDLED_MARKER}"), (0o644, format!("{id}\n").into_bytes()));
     }
 
-    encode_map(&files)
+    nac_apps::nacb::encode_map(&files)
 }
 
-fn walk_bundle(
+/// Recursively walks `root` in deterministic sorted order, invoking `on_entry` for every visited
+/// path (`is_dir = true` for directories) and rejecting non-file/non-directory entries.
+pub fn walk_dir_sorted(
+    root: &Path,
+    on_entry: &mut dyn FnMut(&Path, &Path, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    walk_dir_sorted_inner(root, Path::new(""), on_entry)
+}
+
+fn walk_dir_sorted_inner(
     root: &Path,
     rel: &Path,
-    app_programs: &BTreeMap<String, String>,
-    on_path: &mut dyn FnMut(&Path),
-    out: &mut BTreeMap<String, (u32, Vec<u8>)>,
+    on_entry: &mut dyn FnMut(&Path, &Path, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let dir = if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) };
     let mut entries: Vec<_> = fs::read_dir(&dir)
@@ -185,26 +141,43 @@ fn walk_bundle(
 
     for entry in entries {
         let path = entry.path();
-        on_path(&path);
         let child_rel = rel.join(entry.file_name());
         let ty = entry.file_type().map_err(|err| format!("stat {}: {err}", path.display()))?;
         if ty.is_dir() {
-            walk_bundle(root, &child_rel, app_programs, on_path, out)?;
+            on_entry(&path, &child_rel, true)?;
+            walk_dir_sorted_inner(root, &child_rel, on_entry)?;
         } else if ty.is_file() {
-            let key = child_rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            validate_rel_path(&key)?;
-            let data = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
-            let mode = entry_mode(&key, app_programs);
-            out.insert(key, (mode, data));
+            on_entry(&path, &child_rel, false)?;
         } else {
             return Err(format!("unsupported entry type in bundle: {}", path.display()));
         }
     }
     Ok(())
+}
+
+fn walk_bundle(
+    root: &Path,
+    _rel: &Path,
+    app_programs: &BTreeMap<String, String>,
+    on_path: &mut dyn FnMut(&Path),
+    out: &mut BTreeMap<String, (u32, Vec<u8>)>,
+) -> Result<(), String> {
+    walk_dir_sorted(root, &mut |path, child_rel, is_dir| {
+        on_path(path);
+        if is_dir {
+            return Ok(());
+        }
+        let key = child_rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        validate_entry_path(&key, Some(FULL_BUNDLE_TOPS))?;
+        let data = fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let mode = entry_mode(&key, app_programs);
+        out.insert(key, (mode, data));
+        Ok(())
+    })
 }
 
 fn entry_mode(rel: &str, app_programs: &BTreeMap<String, String>) -> u32 {
@@ -226,7 +199,10 @@ pub fn encode_bundle(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
     let mut map: BTreeMap<String, (u32, Vec<u8>)> = BTreeMap::new();
     let mut app_ids = BTreeSet::new();
     for &(path, mode, data) in entries {
-        if let Ok(Some(id)) = validate_rel_path(path) {
+        if let Some(rest) = path.strip_prefix("apps/")
+            && let Some((id, _)) = rest.split_once('/')
+            && nac_apps::validate_app_id(id).is_ok()
+        {
             app_ids.insert(id.to_owned());
         }
         map.insert(path.to_owned(), (mode, data.to_vec()));
@@ -235,106 +211,30 @@ pub fn encode_bundle(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         map.entry(format!("apps/{id}/{BUNDLED_MARKER}"))
             .or_insert_with(|| (0o644, format!("{id}\n").into_bytes()));
     }
-    encode_map(&map).expect("valid bundle entries")
+    nac_apps::nacb::encode_map(&map).expect("valid bundle entries")
 }
 
-fn encode_map(files: &BTreeMap<String, (u32, Vec<u8>)>) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    out.extend_from_slice(BUNDLE_MAGIC);
-    for (rel, (mode, data)) in files {
-        if rel.len() > u16::MAX as usize {
-            return Err(format!("bundle path too long: {rel}"));
-        }
-        out.extend_from_slice(&(rel.len() as u16).to_le_bytes());
-        out.extend_from_slice(&mode.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(rel.as_bytes());
-        out.extend_from_slice(data);
-    }
-    Ok(out)
-}
-
-/// Streams a `NACB` bundle of exact length `expected_len` from `input` into `stage_dir`, setting
-/// explicit Unix permissions before `sync_all()` on every file.
+/// Streams a full PC installer `NACB` bundle (`launcher/` + `apps/<id>/`) of exact length
+/// `expected_len` into `stage_dir` and validates every staged app's manifest, binary, and marker.
 pub fn unpack_stream<R: Read>(
     input: &mut R,
     expected_len: usize,
     stage_dir: &Path,
 ) -> Result<StagedBundle, String> {
-    if expected_len < BUNDLE_MAGIC.len() {
-        return Err("The bundle is empty or too short.".to_owned());
+    let written =
+        nac_apps::nacb::unpack_stream(input, expected_len, stage_dir, Some(FULL_BUNDLE_TOPS), &[])?;
+    if !written.contains("launcher/nac-launcher") {
+        return Err("Bundle is missing launcher/nac-launcher.".to_owned());
     }
-    let mut counted = ExactReader { inner: input, read: 0, limit: expected_len };
-    let mut magic = [0u8; 8];
-    counted.read_exact_checked(&mut magic)?;
-    if &magic != BUNDLE_MAGIC {
-        return Err("Invalid bundle header.".to_owned());
-    }
-
-    let mut seen = BTreeSet::new();
     let mut staged = StagedBundle::default();
-    let mut has_launcher = false;
-    let mut buf = [0u8; 32 * 1024];
-
-    while counted.read < expected_len {
-        let mut hdr = [0u8; 14];
-        counted.read_exact_checked(&mut hdr)?;
-        let path_len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-        let mode = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
-        let data_len = u64::from_le_bytes([
-            hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13],
-        ]);
-
-        if path_len == 0 || path_len > 512 {
-            return Err("Invalid path length in bundle.".to_owned());
-        }
-        let mut path_bytes = vec![0u8; path_len];
-        counted.read_exact_checked(&mut path_bytes)?;
-        let rel =
-            String::from_utf8(path_bytes).map_err(|_| "Non-UTF-8 path in bundle.".to_owned())?;
-
-        let app_id = validate_rel_path(&rel)?;
-        if !seen.insert(rel.clone()) {
-            return Err(format!("Duplicate entry in bundle: {rel}"));
-        }
-        if rel == "launcher/nac-launcher" {
-            has_launcher = true;
-        } else if rel.starts_with("launcher/glibc/") {
+    for rel in &written {
+        if rel.starts_with("launcher/glibc/") {
             staged.has_glibc = true;
-        }
-        if let Some(id) = app_id {
+        } else if let Some(rest) = rel.strip_prefix("apps/")
+            && let Some((id, _)) = rest.split_once('/')
+        {
             staged.app_ids.insert(id.to_owned());
         }
-
-        let remaining_in_stream = (expected_len - counted.read) as u64;
-        if data_len > remaining_in_stream {
-            return Err(format!(
-                "Bundle entry {rel} claims {data_len} bytes but only {remaining_in_stream} remain."
-            ));
-        }
-
-        let dest = stage_dir.join(&rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                classify_storage_err("Could not create staging folder on storage", &err)
-            })?;
-        }
-        write_staged_file(&dest, mode, data_len, &mut counted, &mut buf)?;
-    }
-
-    // Ensure no trailing bytes remain on the stream.
-    let mut extra = [0u8; 1];
-    loop {
-        match input.read(&mut extra) {
-            Ok(0) => break,
-            Ok(_) => return Err(format!("Upload exceeded expected size ({expected_len} bytes).")),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(format!("Upload was interrupted [{err}].")),
-        }
-    }
-
-    if !has_launcher {
-        return Err("Bundle is missing launcher/nac-launcher.".to_owned());
     }
     for id in &staged.app_ids {
         let app_dir = stage_dir.join("apps").join(id);
@@ -350,110 +250,28 @@ pub fn unpack_stream<R: Read>(
             return Err(format!("Bundle app '{id}' is missing a valid {BUNDLED_MARKER} marker."));
         }
     }
-    fsync_dir_recursive(stage_dir);
     Ok(staged)
 }
 
-fn write_stream_to<R: Read, W: Write>(
-    dest: &mut W,
-    data_len: u64,
-    reader: &mut ExactReader<'_, R>,
-    buf: &mut [u8],
-) -> Result<(), String> {
-    let mut remaining = data_len;
-    while remaining > 0 {
-        let want = remaining.min(buf.len() as u64) as usize;
-        let n = reader.read_some(&mut buf[..want])?;
-        if n == 0 {
-            return Err(format!(
-                "Upload was interrupted (received {} of {} bytes).",
-                reader.read, reader.limit
-            ));
-        }
-        dest.write_all(&buf[..n])
-            .map_err(|err| classify_storage_err("Could not write staged file to storage", &err))?;
-        remaining -= n as u64;
+/// Streams a launcher-only `NACB` update package (`launcher/nac-launcher`, optional
+/// `launcher/glibc/...`, and optional `nac-launcher-setup` which is skipped on disk) into
+/// `stage_dir`. Rejects any `apps/...` entry. Returns `Ok(has_glibc)`.
+pub fn unpack_launcher_stream<R: Read>(
+    input: &mut R,
+    expected_len: usize,
+    stage_dir: &Path,
+) -> Result<bool, String> {
+    let written = nac_apps::nacb::unpack_stream(
+        input,
+        expected_len,
+        stage_dir,
+        Some(LAUNCHER_PKG_TOPS),
+        &["nac-launcher-setup"],
+    )?;
+    if !written.contains("launcher/nac-launcher") {
+        return Err("Package is missing launcher/nac-launcher.".to_owned());
     }
-    Ok(())
-}
-
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn write_staged_file<R: Read>(
-    dest: &Path,
-    mode: u32,
-    data_len: u64,
-    reader: &mut ExactReader<'_, R>,
-    buf: &mut [u8],
-) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(dest)
-        .map_err(|err| classify_storage_err("Could not create staged file on storage", &err))?;
-
-    write_stream_to(&mut file, data_len, reader, buf)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode & 0o777))
-            .map_err(|err| format!("Could not set permissions on {} [{err}].", dest.display()))?;
-    }
-    file.sync_all()
-        .map_err(|err| classify_storage_err("Could not flush staged file to storage", &err))?;
-    Ok(())
-}
-
-struct ExactReader<'a, R: Read> {
-    inner: &'a mut R,
-    read: usize,
-    limit: usize,
-}
-
-impl<R: Read> ExactReader<'_, R> {
-    fn read_some(&mut self, buf: &mut [u8]) -> Result<usize, String> {
-        let room = self.limit.saturating_sub(self.read);
-        if room == 0 {
-            return Ok(0);
-        }
-        let max = buf.len().min(room);
-        loop {
-            match self.inner.read(&mut buf[..max]) {
-                Ok(n) => {
-                    self.read += n;
-                    return Ok(n);
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) if err.kind() == io::ErrorKind::TimedOut => {
-                    return Err("Upload timed out on the unit.".to_owned());
-                }
-                Err(err) => return Err(format!("Upload was interrupted [{err}].")),
-            }
-        }
-    }
-
-    fn read_exact_checked(&mut self, mut buf: &mut [u8]) -> Result<(), String> {
-        while !buf.is_empty() {
-            let n = self.read_some(buf)?;
-            if n == 0 {
-                return Err(format!(
-                    "Upload was interrupted (received {} of {} bytes).",
-                    self.read, self.limit
-                ));
-            }
-            buf = &mut buf[n..];
-        }
-        Ok(())
-    }
-}
-
-pub fn classify_storage_err(context: &str, err: &io::Error) -> String {
-    if err.kind() == io::ErrorKind::StorageFull || err.raw_os_error() == Some(28) {
-        "The unit's storage is full; free space on the eMMC and try again.".to_owned()
-    } else {
-        format!("{context} [{err}].")
-    }
+    Ok(written.iter().any(|r| r.starts_with("launcher/glibc/")))
 }
 
 /// Returns `true` if `a` and `b` have the exact same set of files, Unix modes, and file contents.
@@ -597,7 +415,19 @@ pub fn remove_bundled_dir(dir: &Path) -> io::Result<()> {
 
 /// Atomically replaces `launcher/glibc` with `stage` via `.glibc.old`, skipping the swap when
 /// `live` is readable and already has identical contents.
-pub fn swap_dir_atomic(stage: &Path, live: &Path, backup: &Path) -> io::Result<bool> {
+///
+/// When `keep_backup` is `true`:
+/// - If `backup` does not exist yet, moves `live -> backup` and leaves `backup` in place until
+///   confirmed or rolled back.
+/// - If `backup` already exists (an unconfirmed previous update), preserves `backup` untouched by
+///   staging the displaced `live` into `.glibc.tmp` and removing `.glibc.tmp` after `stage -> live`
+///   succeeds.
+pub fn swap_dir_atomic(
+    stage: &Path,
+    live: &Path,
+    backup: &Path,
+    keep_backup: bool,
+) -> io::Result<bool> {
     let parent = live
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -605,24 +435,37 @@ pub fn swap_dir_atomic(stage: &Path, live: &Path, backup: &Path) -> io::Result<b
         let _ = fs::remove_dir_all(stage);
         return Ok(false);
     }
-    if backup.exists() {
-        fs::remove_dir_all(backup)?;
-        fsync_dir(parent);
-    }
+
+    let preserve_existing_backup = keep_backup && backup.exists();
+    let displaced = if preserve_existing_backup {
+        let tmp = parent.join(".glibc.tmp");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp)?;
+            fsync_dir(parent);
+        }
+        tmp
+    } else {
+        if backup.exists() {
+            fs::remove_dir_all(backup)?;
+            fsync_dir(parent);
+        }
+        backup.to_path_buf()
+    };
+
     if live.exists() {
-        fs::rename(live, backup)?;
+        fs::rename(live, &displaced)?;
         fsync_dir(parent);
     }
     if let Err(err) = fs::rename(stage, live) {
-        if backup.exists() && !live.exists() {
-            let _ = fs::rename(backup, live);
+        if displaced.exists() && !live.exists() {
+            let _ = fs::rename(&displaced, live);
             fsync_dir(parent);
         }
         return Err(err);
     }
     fsync_dir(parent);
-    if backup.exists() {
-        fs::remove_dir_all(backup)?;
+    if (!keep_backup || preserve_existing_backup) && displaced.exists() {
+        fs::remove_dir_all(&displaced)?;
         fsync_dir(parent);
     }
     Ok(true)
@@ -631,11 +474,6 @@ pub fn swap_dir_atomic(stage: &Path, live: &Path, backup: &Path) -> io::Result<b
 /// Returns `true` if `launcher/.glibc.old` exists without `launcher/glibc`.
 pub fn has_interrupted_glibc_swap(launcher_dir: &Path) -> bool {
     launcher_dir.join(".glibc.old").is_dir() && !launcher_dir.join("glibc").exists()
-}
-
-/// Recovers an interrupted `glibc` swap or removes a stray `.glibc.old` backup.
-pub fn recover_interrupted_glibc(launcher_dir: &Path) {
-    nac_apps::recover_interrupted_glibc(launcher_dir);
 }
 
 /// Removes bundled app folders (`.app`, `.bak`, and `.stg`) in `apps_dir` whose `.bundled` marker
@@ -663,13 +501,22 @@ fn remove_bundled_apps_with_wait(
     lock_wait: Duration,
     stop_app: &mut dyn FnMut(&str),
 ) -> io::Result<()> {
+    let map_step = |step: &str, p: &Path, err: io::Error| {
+        io::Error::new(err.kind(), format!("{step} {}: {err}", p.display()))
+    };
+
     let _lock = if apps_dir.is_dir() {
-        match nac_apps::AppsLock::try_acquire_for(apps_dir, lock_wait)? {
+        match nac_apps::AppsLock::try_acquire_for(apps_dir, lock_wait)
+            .map_err(|err| map_step("lock", &apps_dir.join(".lock"), err))?
+        {
             Some(lock) => Some(lock),
             None => {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "apps directory is locked by another operation",
+                    format!(
+                        "lock {}: apps directory is locked by another operation",
+                        apps_dir.display()
+                    ),
                 ));
             }
         }
@@ -680,7 +527,7 @@ fn remove_bundled_apps_with_wait(
     let entries = match fs::read_dir(apps_dir) {
         Ok(e) => Some(e),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
+        Err(err) => return Err(map_step("open", apps_dir, err)),
     };
 
     let mut unmarked_ids = BTreeSet::new();
@@ -688,7 +535,7 @@ fn remove_bundled_apps_with_wait(
 
     if let Some(entries) = entries {
         for entry in entries {
-            let entry = entry?;
+            let entry = entry.map_err(|err| map_step("read", apps_dir, err))?;
             let name = entry.file_name();
             let Some(name_str) = name.to_str() else { continue };
             if !nac_apps::is_slot_folder_name(name_str) {
@@ -726,10 +573,11 @@ fn remove_bundled_apps_with_wait(
     if let Some(settings) = settings_dir {
         let mut changed = false;
         for id in &removed_ids {
-            match fs::remove_file(settings.join(format!("{id}.toml"))) {
+            let path = settings.join(format!("{id}.toml"));
+            match fs::remove_file(&path) {
                 Ok(()) => changed = true,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+                Err(err) => return Err(map_step("remove", &path, err)),
             }
         }
         if changed {
@@ -774,17 +622,6 @@ pub fn remove_bundled_files(
     Ok(())
 }
 
-fn fsync_dir_recursive(dir: &Path) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                fsync_dir_recursive(&entry.path());
-            }
-        }
-    }
-    fsync_dir(dir);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -812,31 +649,6 @@ mod tests {
             out.extend_from_slice(data);
         }
         out
-    }
-
-    #[test]
-    fn rejects_escaping_and_invalid_paths() {
-        for bad in [
-            "",
-            "/etc/passwd",
-            "../etc/passwd",
-            "launcher/../etc/passwd",
-            "apps/demo/../../etc/passwd",
-            "launcher\\nac-launcher",
-            "launcher/unexpected",
-            "launcher/glibc",
-            "other/file",
-            "apps/BAD_ID/bin",
-            "apps/launcher/bin",
-            "apps/.hidden/bin",
-            "apps/only-id",
-            "launcher",
-        ] {
-            assert!(validate_rel_path(bad).is_err(), "expected error for {bad:?}");
-        }
-        assert_eq!(validate_rel_path("launcher/nac-launcher").unwrap(), None);
-        assert_eq!(validate_rel_path("launcher/glibc/ld-linux.so.3").unwrap(), None);
-        assert_eq!(validate_rel_path("apps/van-diesel/app.toml").unwrap(), Some("van-diesel"));
     }
 
     #[test]
@@ -869,7 +681,6 @@ mod tests {
     fn rejects_duplicate_entry_wrong_length_and_trailing_bytes() {
         let dir = temp_dir("invalid");
 
-        // Duplicate entry.
         let dup = raw_archive(&[
             ("launcher/nac-launcher", 0o755, b"a"),
             ("launcher/nac-launcher", 0o755, b"b"),
@@ -877,12 +688,10 @@ mod tests {
         let err = unpack_stream(&mut &dup[..], dup.len(), &dir).unwrap_err();
         assert!(err.contains("Duplicate"), "{err}");
 
-        // Truncated stream (wrong length).
         let ok = encode_bundle(&[("launcher/nac-launcher", 0o755, b"hello")]);
         let err = unpack_stream(&mut &ok[..ok.len() - 2], ok.len(), &dir).unwrap_err();
         assert!(err.contains("interrupted"), "{err}");
 
-        // Trailing bytes past expected length.
         let mut extra = ok.clone();
         extra.push(0x42);
         let err = unpack_stream(&mut &extra[..], ok.len(), &dir).unwrap_err();
@@ -903,13 +712,13 @@ mod tests {
         fs::create_dir_all(&stage).unwrap();
         fs::write(stage.join("a"), b"same").unwrap();
 
-        assert!(!swap_dir_atomic(&stage, &live, &backup).unwrap());
+        assert!(!swap_dir_atomic(&stage, &live, &backup, false).unwrap());
         assert!(!stage.exists());
         assert!(!backup.exists());
         assert_eq!(fs::read(live.join("a")).unwrap(), b"same");
 
         let missing_stage = dir.join("missing");
-        assert!(swap_dir_atomic(&missing_stage, &live, &backup).is_err());
+        assert!(swap_dir_atomic(&missing_stage, &live, &backup, false).is_err());
         assert!(live.is_dir(), "backup must be restored to live when stage rename fails");
         assert_eq!(fs::read(live.join("a")).unwrap(), b"same");
         assert!(!backup.exists());
@@ -925,7 +734,6 @@ mod tests {
         fs::create_dir_all(&apps).unwrap();
         fs::create_dir_all(&settings).unwrap();
 
-        // User copied `start-stop-stopper` into `my-fork-0.1.0.app` and changed app.toml id.
         let fork = apps.join("my-fork-0.1.0.app");
         fs::create_dir_all(&fork).unwrap();
         fs::write(
@@ -936,7 +744,6 @@ mod tests {
         fs::write(fork.join(BUNDLED_MARKER), b"start-stop-stopper\n").unwrap();
         assert_eq!(bundled_app_id(&fork), None);
 
-        // Bundled app in all three forms (.app, .bak, .stg), with .stg missing app.toml (interrupted).
         for folder in [
             "start-stop-stopper-0.2.0.app",
             "start-stop-stopper-0.1.0.bak",
@@ -983,7 +790,6 @@ mod tests {
         fs::create_dir_all(&apps).unwrap();
         fs::create_dir_all(&settings).unwrap();
 
-        // Owner installed their own unmarked 0.2.0.app alongside our marked 0.1.0.bak.
         let user_app = apps.join("start-stop-stopper-0.2.0.app");
         fs::create_dir_all(&user_app).unwrap();
         fs::write(
@@ -1039,26 +845,5 @@ mod tests {
         assert!(app.is_dir(), "locked folder must not be deleted");
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn full_emmc_while_unpacking_reports_storage_full() {
-        struct FullWriter;
-        impl Write for FullWriter {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::from(io::ErrorKind::StorageFull))
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let payload = b"0123456789abcdef";
-        let mut slice = &payload[..];
-        let mut reader = ExactReader { inner: &mut slice, read: 0, limit: payload.len() };
-        let mut buf = [0u8; 64];
-        let err = write_stream_to(&mut FullWriter, payload.len() as u64, &mut reader, &mut buf)
-            .unwrap_err();
-        assert!(err.contains("storage is full"), "{err}");
     }
 }

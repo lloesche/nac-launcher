@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+pub mod nacb;
+
 /// Maximum length of an app identifier.
 pub const MAX_APP_ID_LEN: usize = 64;
 
@@ -1037,7 +1039,8 @@ fn fsync_tree(dir: &Path) -> io::Result<()> {
 }
 
 /// Recovers an interrupted `launcher/glibc` directory swap left by a power cut, or removes a
-/// stray `.glibc.old` backup when `glibc` is already present.
+/// stray `.glibc.old` backup when `glibc` is already present and no launcher update is pending
+/// confirmation (`.nac-launcher.prev` absent).
 pub fn recover_interrupted_glibc(launcher_dir: &Path) {
     let live = launcher_dir.join("glibc");
     let backup = launcher_dir.join(".glibc.old");
@@ -1046,14 +1049,67 @@ pub fn recover_interrupted_glibc(launcher_dir: &Path) {
     }
     if !live.exists() {
         let _ = fs::rename(&backup, &live);
-    } else {
+        fsync_dir(launcher_dir);
+    } else if !launcher_dir.join(".nac-launcher.prev").exists() {
         let _ = fs::remove_dir_all(&backup);
+        fsync_dir(launcher_dir);
+    }
+}
+
+/// Confirms a pending launcher update by deleting `.nac-launcher.prev` and `.glibc.old` and
+/// flushing `launcher_dir`.
+pub fn confirm_launcher_update(launcher_dir: &Path) {
+    let prev = launcher_dir.join(".nac-launcher.prev");
+    if prev.exists() {
+        let _ = fs::remove_file(&prev);
+    }
+    let glibc_old = launcher_dir.join(".glibc.old");
+    if glibc_old.exists() {
+        let _ = fs::remove_dir_all(&glibc_old);
     }
     fsync_dir(launcher_dir);
 }
 
+/// Restores `.nac-launcher.prev` -> `nac-launcher` and (if present) `.glibc.old` -> `glibc`.
+///
+/// Returns `Ok(true)` if `.nac-launcher.prev` was restored, or `Ok(false)` if no previous binary
+/// existed.
+pub fn rollback_launcher_update(launcher_dir: &Path) -> io::Result<bool> {
+    let prev = launcher_dir.join(".nac-launcher.prev");
+    if !prev.is_file() {
+        return Ok(false);
+    }
+    let glibc_old = launcher_dir.join(".glibc.old");
+    if glibc_old.is_dir() {
+        let live_glibc = launcher_dir.join("glibc");
+        let stale_glibc = launcher_dir.join(".glibc.bad");
+        if stale_glibc.exists() {
+            let _ = fs::remove_dir_all(&stale_glibc);
+        }
+        if live_glibc.exists() {
+            fs::rename(&live_glibc, &stale_glibc)?;
+            fsync_dir(launcher_dir);
+        }
+        if let Err(err) = fs::rename(&glibc_old, &live_glibc) {
+            if stale_glibc.exists() && !live_glibc.exists() {
+                let _ = fs::rename(&stale_glibc, &live_glibc);
+                fsync_dir(launcher_dir);
+            }
+            return Err(err);
+        }
+        fsync_dir(launcher_dir);
+        if stale_glibc.exists() {
+            let _ = fs::remove_dir_all(&stale_glibc);
+            fsync_dir(launcher_dir);
+        }
+    }
+    fs::rename(&prev, launcher_dir.join("nac-launcher"))?;
+    fsync_dir(launcher_dir);
+    Ok(true)
+}
+
 /// Flushes directory metadata to storage on Unix (best-effort no-op on other platforms).
-fn fsync_dir(dir: &Path) {
+pub fn fsync_dir(dir: &Path) {
     #[cfg(unix)]
     if let Ok(d) = File::open(dir) {
         let _ = d.sync_all();

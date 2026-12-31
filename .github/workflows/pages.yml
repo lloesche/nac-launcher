@@ -3,8 +3,9 @@ name: Pages
 # Publishes `site/` together with the signed `update.toml` from the newest tagged release.
 #
 # - Runs when `site/` or this workflow changes on `main`.
-# - Runs on manual `release: [published]` (non-prerelease) and via `workflow_call` at the end of
-#   `release.yml` for tagged releases.
+# - Runs on manual `release: [published]` (non-prerelease) and via `workflow_run` on `main` after
+#   a successful `Release` workflow run (so the `github-pages` environment's `main`-only rule is
+#   satisfied without running on a tag ref).
 # - Can be started manually via `workflow_dispatch`.
 #
 # If no non-prerelease tagged release exists yet, `site/` is published alone. Any API or download
@@ -17,7 +18,9 @@ on:
       - .github/workflows/pages.yml
   release:
     types: [published]
-  workflow_call:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
   workflow_dispatch:
 
 permissions: {}
@@ -29,7 +32,12 @@ concurrency:
 jobs:
   build:
     name: Build site
-    if: github.event_name != 'release' || !github.event.release.prerelease
+    if: >-
+      (github.event_name != 'release' || !github.event.release.prerelease) &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         startsWith(github.event.workflow_run.head_branch, 'v')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

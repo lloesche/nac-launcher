@@ -303,6 +303,63 @@ pub fn parse_uptime_secs(proc_uptime: &str) -> Option<u64> {
     whole.parse().ok()
 }
 
+/// Lock file held exclusively by `nac-launcher-setup` while installing or updating.
+pub const SETUP_LOCK_PATH: &str = "/run/nac-launcher-install.lock";
+
+/// How long a launcher must run outside safe mode before confirming a power-cut-interrupted
+/// update and removing `.nac-launcher.prev` and `.glibc.old`.
+pub const UPDATE_CONFIRM_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn try_acquire_setup_lock(lock_path: &Path) -> Option<File> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+/// Confirms a power-cut-interrupted launcher update by deleting `.nac-launcher.prev` and
+/// `.glibc.old` under `lock_path`. Returns `false` (leaving files untouched) if `nac-launcher-setup`
+/// currently holds the lock or if no backup files are present. Intended to run off the main loop.
+pub fn try_confirm_launcher_update(launcher_dir: &Path, lock_path: &Path) -> bool {
+    let Some(_lock) = try_acquire_setup_lock(lock_path) else {
+        return false;
+    };
+    if !launcher_dir.join(".nac-launcher.prev").exists()
+        && !launcher_dir.join(".glibc.old").exists()
+    {
+        return false;
+    }
+    nac_apps::confirm_launcher_update(launcher_dir);
+    true
+}
+
+/// Rolls back a power-cut-interrupted launcher update when the launcher enters safe mode while
+/// `.nac-launcher.prev` exists. Returns `false` (leaving files untouched) if `nac-launcher-setup`
+/// currently holds `lock_path` or no `.nac-launcher.prev` exists.
+pub fn try_rollback_launcher_update_on_safe_mode(launcher_dir: &Path, lock_path: &Path) -> bool {
+    let Some(_lock) = try_acquire_setup_lock(lock_path) else {
+        return false;
+    };
+    match nac_apps::rollback_launcher_update(launcher_dir) {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(err) => {
+            nac_app::runtime::log(format_args!(
+                "nac-launcher: rollback of unconfirmed update failed: {err}"
+            ));
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,5 +479,75 @@ mod tests {
         let errs = sync_unit_files(&dir, std::slice::from_ref(&app), DEFAULT_LAUNCHER_BIN);
         assert!(errs.contains(&app.id));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn confirm_launcher_update_skips_when_setup_lock_held_and_cleans_when_free() {
+        let root = std::env::temp_dir().join(format!("nac_confirm_upd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ldir = root.join("launcher");
+        let lock_path = root.join("setup.lock");
+        fs::create_dir_all(ldir.join(".glibc.old")).unwrap();
+        fs::write(ldir.join("nac-launcher"), b"v2").unwrap();
+        fs::write(ldir.join(".nac-launcher.prev"), b"v1").unwrap();
+        fs::write(ldir.join(".glibc.old/lib"), b"glibc-v1").unwrap();
+
+        // While setup holds the lock, confirmation must do nothing.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+        assert!(!try_confirm_launcher_update(&ldir, &lock_path));
+        assert!(ldir.join(".nac-launcher.prev").is_file());
+        assert!(ldir.join(".glibc.old").is_dir());
+        drop(held);
+
+        // Once the lock is free, confirmation deletes both backups.
+        assert!(try_confirm_launcher_update(&ldir, &lock_path));
+        assert!(!ldir.join(".nac-launcher.prev").exists());
+        assert!(!ldir.join(".glibc.old").exists());
+        assert_eq!(fs::read(ldir.join("nac-launcher")).unwrap(), b"v2");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn safe_mode_rollback_skips_when_setup_lock_held_and_restores_prev_and_glibc() {
+        let root = std::env::temp_dir().join(format!("nac_safe_rb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ldir = root.join("launcher");
+        let lock_path = root.join("setup.lock");
+        fs::create_dir_all(ldir.join("glibc")).unwrap();
+        fs::create_dir_all(ldir.join(".glibc.old")).unwrap();
+        fs::write(ldir.join("nac-launcher"), b"v2-broken").unwrap();
+        fs::write(ldir.join(".nac-launcher.prev"), b"v1-good").unwrap();
+        fs::write(ldir.join("glibc/lib"), b"glibc-v2").unwrap();
+        fs::write(ldir.join(".glibc.old/lib"), b"glibc-v1").unwrap();
+
+        // While setup holds the lock, safe-mode rollback must do nothing.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        held.try_lock().unwrap();
+        assert!(!try_rollback_launcher_update_on_safe_mode(&ldir, &lock_path));
+        assert_eq!(fs::read(ldir.join("nac-launcher")).unwrap(), b"v2-broken");
+        drop(held);
+
+        // Once the lock is free, rollback restores both previous launcher and previous glibc.
+        assert!(try_rollback_launcher_update_on_safe_mode(&ldir, &lock_path));
+        assert_eq!(fs::read(ldir.join("nac-launcher")).unwrap(), b"v1-good");
+        assert_eq!(fs::read(ldir.join("glibc/lib")).unwrap(), b"glibc-v1");
+        assert!(!ldir.join(".nac-launcher.prev").exists());
+        assert!(!ldir.join(".glibc.old").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

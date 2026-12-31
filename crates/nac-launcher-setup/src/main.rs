@@ -12,7 +12,9 @@ fn main() -> ExitCode {
     use nac_launcher_setup::linux::{
         RealUnit, TimedFdReader, UnitLock, ignore_sighup, unlink_self_if_temp,
     };
-    use nac_launcher_setup::{Paths, collect_status, run_install, run_uninstall};
+    use nac_launcher_setup::{
+        Paths, collect_status, run_install, run_install_launcher, run_uninstall,
+    };
 
     unlink_self_if_temp();
 
@@ -53,7 +55,7 @@ fn main() -> ExitCode {
             emit_line("DONE ok wm=0 Status read.");
             ExitCode::SUCCESS
         }
-        [cmd, len_str] if cmd == "install" => {
+        [cmd, len_str] if cmd == "install" || cmd == "install-launcher" => {
             let Some(lock) = acquire_exclusive(&paths) else {
                 return ExitCode::FAILURE;
             };
@@ -68,17 +70,30 @@ fn main() -> ExitCode {
                 Duration::from_secs(90),
                 Duration::from_secs(30),
             );
-            let res = run_install(
-                &paths,
-                &mut unit,
-                expected_len,
-                reader,
-                &mut || {
-                    ignore_sighup();
-                    emit_line("DETACHED");
-                },
-                &mut |msg| emit_line(&format!("PROGRESS {}", sanitize(msg))),
-            );
+            let mut on_detached = || {
+                ignore_sighup();
+                emit_line("DETACHED");
+            };
+            let mut on_progress = |msg: &str| emit_line(&format!("PROGRESS {}", sanitize(msg)));
+            let res = if cmd == "install-launcher" {
+                run_install_launcher(
+                    &paths,
+                    &mut unit,
+                    expected_len,
+                    reader,
+                    &mut on_detached,
+                    &mut on_progress,
+                )
+            } else {
+                run_install(
+                    &paths,
+                    &mut unit,
+                    expected_len,
+                    reader,
+                    &mut on_detached,
+                    &mut on_progress,
+                )
+            };
             drop(lock);
             emit_result(&res)
         }

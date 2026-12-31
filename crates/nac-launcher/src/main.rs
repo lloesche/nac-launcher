@@ -186,9 +186,10 @@ mod unix_main {
     use nac_launcher::render::draw_page;
     use nac_launcher::settings::LauncherSettings;
     use nac_launcher::units::{
-        DEFAULT_LAUNCHER_BIN, OS_RELEASE_PATH, RUNTIME_DIR, SYSTEMD_RUN_DIR, check_firmware,
-        orphan_unit_ids, parse_uptime_secs, remove_unit_file, sync_unit_files,
-        sync_unit_files_checked, write_result,
+        DEFAULT_LAUNCHER_BIN, OS_RELEASE_PATH, RUNTIME_DIR, SETUP_LOCK_PATH, SYSTEMD_RUN_DIR,
+        UPDATE_CONFIRM_DELAY, check_firmware, orphan_unit_ids, parse_uptime_secs, remove_unit_file,
+        sync_unit_files, sync_unit_files_checked, try_confirm_launcher_update,
+        try_rollback_launcher_update_on_safe_mode, write_result,
     };
     use nac_launcher::update::installer::{APPS_DIR, scan_update_inventory};
     use nac_launcher::update::status::{
@@ -432,6 +433,23 @@ mod unix_main {
             }
         }
 
+        let launcher_dir = PathBuf::from("/mnt/mmc_ovip_rw/launcher");
+        let setup_lock = PathBuf::from(SETUP_LOCK_PATH);
+        if launcher.memory().safe_mode
+            && try_rollback_launcher_update_on_safe_mode(&launcher_dir, &setup_lock)
+        {
+            let mut cleared = launcher.memory().clone();
+            cleared.starts.clear();
+            cleared.safe_mode = false;
+            save_memory(&state_path, &cleared);
+            log(format_args!(
+                "nac-launcher: safe mode with unconfirmed update; restored previous launcher and \
+                 exiting"
+            ));
+            return ExitCode::FAILURE;
+        }
+        let mut update_confirm_spawned = launcher.memory().safe_mode;
+
         let mut window = Window::new(PAGE_WINDOW_PATH, LAYOUT.width, LAYOUT.height);
         let mut handover = HandoverServer::bind(WINDOW_SOCK_PATH);
         let mut ignition = Ignition::new(Instant::now());
@@ -595,6 +613,19 @@ mod unix_main {
             }
 
             systemd.watchdog(now);
+
+            if !update_confirm_spawned
+                && now.saturating_duration_since(start_instant) >= UPDATE_CONFIRM_DELAY
+            {
+                update_confirm_spawned = true;
+                let dir = launcher_dir.clone();
+                let lock = setup_lock.clone();
+                std::thread::spawn(move || {
+                    if try_confirm_launcher_update(&dir, &lock) {
+                        log(format_args!("nac-launcher: confirmed previous update after 60 s"));
+                    }
+                });
+            }
 
             let mut fds = Vec::with_capacity(6);
             if let Some(fd) = bus.poll_fd() {

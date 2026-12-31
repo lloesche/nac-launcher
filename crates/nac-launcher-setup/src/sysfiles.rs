@@ -9,7 +9,7 @@
 //!
 //! A rollback is simply [`apply`] called with `(now, wanted(&now, Target::Original).0)`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -366,11 +366,7 @@ fn split_fields_with_offsets(line: &str) -> Vec<(&str, usize)> {
 }
 
 /// Flushes directory metadata to storage (best-effort on filesystems that don't support dir fsync).
-pub fn fsync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = d.sync_all();
-    }
-}
+pub use nac_apps::fsync_dir;
 
 /// Retries remounting `/` read-only up to 5 times, deciding from the real mount state every time.
 fn restore_ro<O: UnitOps>(paths: &Paths, ops: &mut O) {

@@ -17,10 +17,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nac_apps::AppId;
+use nac_apps::nacb::encode_map;
 use nac_http::{Clock, Config as HttpConfig, RedirectPolicy, Resolver};
 use nac_launcher::update::installer::{ServiceControl, UnitInstaller};
 use nac_launcher::update::manifest::{ALLOWED_REDIRECT_HOSTS, AppPackage, SIG_HEADER_PREFIX};
-use nac_launcher::update::nacb::BUNDLE_MAGIC;
 use nac_launcher::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, read_cached_manifest, read_status,
 };
@@ -308,16 +308,9 @@ fn encode_signed_manifest(payload: &str, sig: &[u8; 64]) -> String {
 }
 
 fn encode_nacb(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(BUNDLE_MAGIC);
-    for &(path, mode, data) in entries {
-        out.extend_from_slice(&(path.len() as u16).to_le_bytes());
-        out.extend_from_slice(&mode.to_le_bytes());
-        out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        out.extend_from_slice(path.as_bytes());
-        out.extend_from_slice(data);
-    }
-    out
+    let map: std::collections::BTreeMap<String, (u32, Vec<u8>)> =
+        entries.iter().map(|&(p, m, d)| (p.to_owned(), (m, d.to_vec()))).collect();
+    encode_map(&map).expect("valid nacb entries")
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -827,4 +820,34 @@ fn check_treats_manifest_404_as_no_updates_published_yet() {
     );
     assert!(read_cached_manifest(&dir).is_none());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_packer_output_passes_launcher_validate_manifest() {
+    let root = temp_runtime("packer-manifest-contract");
+    let bundle = root.join("bundle");
+    fs::create_dir_all(bundle.join("launcher/glibc")).unwrap();
+    fs::create_dir_all(bundle.join("apps/demo")).unwrap();
+    let mut elf = vec![0u8; 64];
+    elf[0..6].copy_from_slice(b"\x7fELF\x01\x01");
+    elf[18..20].copy_from_slice(&[40, 0]);
+    fs::write(bundle.join("launcher/nac-launcher"), &elf).unwrap();
+    fs::write(bundle.join("launcher/glibc/ld-linux.so.3"), &elf).unwrap();
+    fs::write(
+        bundle.join("apps/demo/app.toml"),
+        "id = \"demo\"\nversion = \"0.2.0\"\nname = \"Demo\"\nprogram = \"demo\"\nkind = \"task\"\n",
+    )
+    .unwrap();
+    fs::write(bundle.join("apps/demo/demo"), &elf).unwrap();
+    let setup = root.join("nac-launcher-setup");
+    fs::write(&setup, &elf).unwrap();
+    let out = root.join("out");
+
+    nac_launcher_setup::packages::build_release_packages("0.2.0", &bundle, &setup, &out, None)
+        .unwrap();
+    let raw = fs::read_to_string(out.join("update-body.toml")).unwrap();
+    let parsed: nac_launcher::update::manifest::UpdateManifest = toml::from_str(&raw).unwrap();
+    nac_launcher::update::manifest::validate_manifest(&parsed).unwrap();
+
+    let _ = fs::remove_dir_all(&root);
 }

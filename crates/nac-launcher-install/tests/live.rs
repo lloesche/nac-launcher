@@ -391,6 +391,53 @@ const ARM_EXIT_1_ELF: &[u8] = &[
     0x00, 0x00, 0x00, 0xef, // svc #0
 ];
 
+/// Minimal 167-byte static 32-bit ARM EABI ELF that answers `nac-launcher 0.0.0-bad\n` (exit 0)
+/// when invoked with an argument (`--version`, `argc > 1`) and exits 1 otherwise (`argc <= 1`).
+/// Used to exercise post-swap runtime rollback past the pre-live `--version` check.
+const ARM_VERSION_THEN_EXIT_1_ELF: &[u8] = &[
+    // ELF32 header (52 bytes)
+    0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, // e_ident
+    2, 0, // e_type = ET_EXEC
+    40, 0, // e_machine = EM_ARM
+    1, 0, 0, 0, // e_version = 1
+    0x54, 0x00, 0x01, 0x00, // e_entry = 0x00010054
+    52, 0, 0, 0, // e_phoff = 52
+    0, 0, 0, 0, // e_shoff = 0
+    0x00, 0x00, 0x00, 0x05, // e_flags = EF_ARM_EABI_VER5
+    52, 0, // e_ehsize = 52
+    32, 0, // e_phentsize = 32
+    1, 0, // e_phnum = 1
+    0, 0, 0, 0, 0, 0, // e_shentsize, e_shnum, e_shstrndx
+    // Program header (32 bytes): PT_LOAD
+    1, 0, 0, 0, // p_type = PT_LOAD
+    0, 0, 0, 0, // p_offset = 0
+    0x00, 0x00, 0x01, 0x00, // p_vaddr = 0x00010000
+    0x00, 0x00, 0x01, 0x00, // p_paddr = 0x00010000
+    167, 0, 0, 0, // p_filesz = 167
+    167, 0, 0, 0, // p_memsz = 167
+    5, 0, 0, 0, // p_flags = PF_R | PF_X
+    0x00, 0x10, 0x00, 0x00, // p_align = 0x1000
+    // ARM instructions at offset 0x54 (60 bytes):
+    0x00, 0x00, 0x9d, 0xe5, // 0x54: ldr r0, [sp]         (argc)
+    0x01, 0x00, 0x50, 0xe3, // 0x58: cmp r0, #1
+    0x08, 0x00, 0x00, 0xda, // 0x5c: ble fail (0x84)
+    0x01, 0x00, 0xa0, 0xe3, // 0x60: mov r0, #1         (stdout)
+    0x24, 0x10, 0x8f, 0xe2, // 0x64: add r1, pc, #36    (msg at 0x90)
+    0x17, 0x20, 0xa0, 0xe3, // 0x68: mov r2, #23        (len)
+    0x04, 0x70, 0xa0, 0xe3, // 0x6c: mov r7, #4         (SYS_write)
+    0x00, 0x00, 0x00, 0xef, // 0x70: svc #0
+    0x00, 0x00, 0xa0, 0xe3, // 0x74: mov r0, #0
+    0x01, 0x70, 0xa0, 0xe3, // 0x78: mov r7, #1         (SYS_exit)
+    0x00, 0x00, 0x00, 0xef, // 0x7c: svc #0
+    0x00, 0x00, 0xa0, 0xe1, // 0x80: nop
+    0x01, 0x00, 0xa0, 0xe3, // 0x84: fail: mov r0, #1
+    0x01, 0x70, 0xa0, 0xe3, // 0x88: mov r7, #1         (SYS_exit)
+    0x00, 0x00, 0x00, 0xef, // 0x8c: svc #0
+    // Message at offset 0x90 (23 bytes): "nac-launcher 0.0.0-bad\n"
+    b'n', b'a', b'c', b'-', b'l', b'a', b'u', b'n', b'c', b'h', b'e', b'r', b' ', b'0', b'.', b'0',
+    b'.', b'0', b'-', b'b', b'a', b'd', b'\n',
+];
+
 #[test]
 #[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_TEST_LAUNCHER"]
 fn update_good_and_broken_restores_previous_launcher() {
@@ -401,7 +448,8 @@ fn update_good_and_broken_restores_previous_launcher() {
 
     let b1 = test_bundle(&v1);
     let b2 = test_bundle(&v2);
-    let b_bad = test_bundle(ARM_EXIT_1_ELF);
+    let b_bad_version = test_bundle(ARM_EXIT_1_ELF);
+    let b_bad_runtime = test_bundle(ARM_VERSION_THEN_EXIT_1_ELF);
 
     let unit = start_unit();
     ensure_root_ro(&unit);
@@ -441,22 +489,49 @@ fn update_good_and_broken_restores_previous_launcher() {
         .trim()
         .to_owned();
 
-    // 3. Broken update (exits 1): fails and restores v2 automatically.
+    // 3a. Broken update (exits 1 on --version): rejected by pre-live `--version` check before
+    //     touching v2.
     unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
-        .expect("re-upload setup for broken update");
-    unit.put_bytes(&b_bad, "/tmp/bundle-bad.nacb", 0o644, Duration::from_secs(30))
-        .expect("upload broken bundle");
-    let out3 = unit
+        .expect("re-upload setup for pre-live rejection");
+    unit.put_bytes(&b_bad_version, "/tmp/bundle-bad-ver.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload broken-version bundle");
+    let out3a = unit
         .exec(
-            &format!("/tmp/nac-launcher-setup-live install {} </tmp/bundle-bad.nacb", b_bad.len()),
+            &format!(
+                "/tmp/nac-launcher-setup-live install {} </tmp/bundle-bad-ver.nacb",
+                b_bad_version.len()
+            ),
             Duration::from_secs(120),
         )
-        .expect("broken update");
-    assert_ne!(out3.exit_code, 0, "broken update must fail:\n{}", out3.stdout);
+        .expect("broken-version update");
+    assert_ne!(out3a.exit_code, 0, "broken-version update must fail:\n{}", out3a.stdout);
     assert!(
-        out3.stdout.contains("The previous launcher is running again."),
-        "expected rollback to previous launcher:\n{}",
-        out3.stdout
+        out3a.stdout.contains("--version"),
+        "expected pre-live --version rejection:\n{}",
+        out3a.stdout
+    );
+    assert_eq!(root_mount_mode(&unit), "ro");
+
+    // 3b. Broken update that passes `--version` but exits 1 under systemd: swapped in, fails to
+    //     start, and genuinely rolls back to v2.
+    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
+        .expect("re-upload setup for post-swap rollback");
+    unit.put_bytes(&b_bad_runtime, "/tmp/bundle-bad-run.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload broken-runtime bundle");
+    let out3b = unit
+        .exec(
+            &format!(
+                "/tmp/nac-launcher-setup-live install {} </tmp/bundle-bad-run.nacb",
+                b_bad_runtime.len()
+            ),
+            Duration::from_secs(120),
+        )
+        .expect("broken-runtime update");
+    assert_ne!(out3b.exit_code, 0, "broken-runtime update must fail:\n{}", out3b.stdout);
+    assert!(
+        out3b.stdout.contains("The previous launcher is running again."),
+        "expected post-swap rollback to previous launcher:\n{}",
+        out3b.stdout
     );
     assert_eq!(root_mount_mode(&unit), "ro");
     let restored_md5 = unit
@@ -476,6 +551,144 @@ fn update_good_and_broken_restores_previous_launcher() {
         "STATUS state=installed running=yes wm=swapped writable=no",
         "previous launcher must stay running after failed update",
     );
+}
+
+#[test]
+#[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_TEST_LAUNCHER"]
+fn install_launcher_good_exits_after_version_and_dies_after_10s() {
+    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
+    let v1 = required_binary("NAC_TEST_LAUNCHER");
+    let mut v2 = v1.clone();
+    v2.extend_from_slice(b"v2-pad");
+    let mut v3 = v1.clone();
+    v3.extend_from_slice(b"v3-pad");
+
+    let b1 = test_bundle(&v1);
+    let pkg_v2 = encode_bundle(&[
+        ("nac-launcher-setup", 0o755, &setup_bin),
+        ("launcher/nac-launcher", 0o755, &v2),
+        ("launcher/glibc/ld-linux.so.3", 0o755, b"ld-test-v2"),
+    ]);
+    let pkg_bad_after_ver =
+        encode_bundle(&[("launcher/nac-launcher", 0o755, ARM_VERSION_THEN_EXIT_1_ELF)]);
+    let pkg_v3 = encode_bundle(&[("launcher/nac-launcher", 0o755, &v3)]);
+
+    let unit = start_unit();
+    ensure_root_ro(&unit);
+
+    // 1. Seed unit with v1 via full `install`.
+    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
+        .expect("upload setup");
+    unit.put_bytes(&b1, "/tmp/bundle-v1.nacb", 0o644, Duration::from_secs(30)).expect("upload b1");
+    let out1 = unit
+        .exec(
+            &format!("/tmp/nac-launcher-setup-live install {} </tmp/bundle-v1.nacb", b1.len()),
+            Duration::from_secs(120),
+        )
+        .expect("install v1");
+    assert_eq!(out1.exit_code, 0, "install v1 failed:\n{}", out1.stdout);
+    assert_eq!(root_mount_mode(&unit), "ro");
+
+    // 2. Good `install-launcher` (v2): waits 45 s stability, keeps `/` ro, skips nac-launcher-setup
+    //    on disk, updates binary + glibc.
+    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
+        .expect("re-upload setup");
+    unit.put_bytes(&pkg_v2, "/tmp/pkg-v2.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload pkg_v2");
+    let out2 = unit
+        .exec(
+            &format!(
+                "/tmp/nac-launcher-setup-live install-launcher {} </tmp/pkg-v2.nacb",
+                pkg_v2.len()
+            ),
+            Duration::from_secs(150),
+        )
+        .expect("install-launcher v2");
+    assert_eq!(out2.exit_code, 0, "install-launcher v2 failed:\n{}", out2.stdout);
+    assert!(out2.stdout.contains("DONE ok wm=0"), "stdout:\n{}", out2.stdout);
+    assert_eq!(root_mount_mode(&unit), "ro");
+    let check_v2 = unit
+        .exec(
+            "test ! -e /mnt/mmc_ovip_rw/launcher/nac-launcher-setup && \
+             test ! -e /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev && \
+             test ! -e /mnt/mmc_ovip_rw/launcher/.glibc.old && \
+             md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(10),
+        )
+        .expect("check v2");
+    assert_eq!(check_v2.exit_code, 0, "v2 post-check failed: {}", check_v2.stdout);
+    let v2_md5 = check_v2.stdout.trim().to_owned();
+
+    // 3. `install-launcher` with binary that passes `--version` and exits 1 immediately: rolls back
+    //    to v2.
+    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
+        .expect("re-upload setup");
+    unit.put_bytes(&pkg_bad_after_ver, "/tmp/pkg-bad.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload pkg_bad");
+    let out3 = unit
+        .exec(
+            &format!(
+                "/tmp/nac-launcher-setup-live install-launcher {} </tmp/pkg-bad.nacb",
+                pkg_bad_after_ver.len()
+            ),
+            Duration::from_secs(120),
+        )
+        .expect("install-launcher bad");
+    assert_ne!(out3.exit_code, 0, "bad install-launcher must fail:\n{}", out3.stdout);
+    assert!(
+        out3.stdout.contains("The previous launcher is running again."),
+        "expected rollback to v2:\n{}",
+        out3.stdout
+    );
+    assert_eq!(root_mount_mode(&unit), "ro");
+
+    // 4. `install-launcher` with v3 killed 10 s after startup (inside the 45 s stability window):
+    //    must detect the death and roll back to v2.
+    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(30))
+        .expect("re-upload setup");
+    unit.put_bytes(&pkg_v3, "/tmp/pkg-v3.nacb", 0o644, Duration::from_secs(30))
+        .expect("upload pkg_v3");
+    let out4 = unit
+        .exec(
+            &format!(
+                r#"(
+                old_pid=$(systemctl show -p MainPID --value ovip-pi-wb-0-0.service 2>/dev/null || \
+                          systemctl show -p MainPID ovip-pi-wb-0-0.service | sed 's/^MainPID=//')
+                (
+                    for i in $(seq 1 40); do
+                        cur=$(systemctl show -p MainPID ovip-pi-wb-0-0.service | sed 's/^MainPID=//')
+                        if [ -n "$cur" ] && [ "$cur" != "0" ] && [ "$cur" != "$old_pid" ]; then
+                            sleep 10
+                            kill -9 "$cur" 2>/dev/null || true
+                            exit 0
+                        fi
+                        sleep 1
+                    done
+                ) &
+                /tmp/nac-launcher-setup-live install-launcher {} </tmp/pkg-v3.nacb
+                )"#,
+                pkg_v3.len()
+            ),
+            Duration::from_secs(150),
+        )
+        .expect("install-launcher killed at 10s");
+    assert_ne!(out4.exit_code, 0, "10s-killed install-launcher must fail:\n{}", out4.stdout);
+    assert!(
+        out4.stdout.contains("The previous launcher is running again."),
+        "expected rollback to v2 after 10s crash:\n{}",
+        out4.stdout
+    );
+    assert_eq!(root_mount_mode(&unit), "ro");
+    let final_md5 = unit
+        .exec(
+            "md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(10),
+        )
+        .expect("md5 final")
+        .stdout
+        .trim()
+        .to_owned();
+    assert_eq!(final_md5, v2_md5, "v2 must be restored after 10s crash");
 }
 
 fn assert_no_leftovers(unit: &TestUnit) {

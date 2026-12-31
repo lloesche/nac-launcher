@@ -383,19 +383,42 @@ binary copied to `/tmp` over SSH and removed on exit) and the unit bundle (`laun
   app id (`<id>\n`). A folder without a matching marker is treated as user-installed: `install`
   leaves it untouched with a warning if an id collides, and `uninstall` keeps it and its settings.
 - **Staging and order.** `install` removes any leftover `.stage` folder before checking free space,
-  streams the bundle into `/mnt/mmc_ovip_rw/launcher/.stage/`, and verifies the full length before
-  changing anything. Changed `glibc/` is swapped into place and changed bundled apps are installed
-  via `nac-apps` (`.stg` → `.app`, moving the previous version to `.bak`; unchanged folders are
-  skipped). Retired bundled apps are stopped (`nac-app-<id>.service`) and removed in all three slot
-  forms (`.app`, `.bak`, `.stg`), then `nac-launcher` is placed and the two system-partition files
-  are updated in one read-write window.
+  streams the bundle into `/mnt/mmc_ovip_rw/launcher/.stage/` through the shared `nac_apps::nacb`
+  unpacker, and verifies the full length before changing anything. Before touching any live file,
+  setup runs `<stage>/launcher/nac-launcher --version` (3 s limit); because `--version` runs before
+  D-Bus and Wayland, this proves the binary executes and matches the unit's architecture (no more).
+  Changed `glibc/` is swapped into place and changed bundled apps are installed via `nac-apps`
+  (`.stg` → `.app`, moving the previous version to `.bak`; unchanged folders are skipped). Retired
+  bundled apps are stopped (`nac-app-<id>.service`) and removed in all three slot forms (`.app`,
+  `.bak`, `.stg`), then `nac-launcher` is placed and the two system-partition files are updated in
+  one read-write window.
+- **On-car launcher updates (`install-launcher <len>`).** For self-updates from the car's screen,
+  `nac-launcher-setup install-launcher <len>` accepts a launcher-only `NACB` package
+  (`launcher/nac-launcher`, optional `launcher/glibc/...`, and optional `nac-launcher-setup` which
+  is skipped on disk), rejects any `apps/...` entry, runs the same pre-live `--version` check,
+  never touches `apps/`, `settings/`, or `/etc/windowmanager.conf`, skips `systemctl daemon-reload`
+  unless `99-launcher.conf` changed, waits 45 seconds (longer than `WatchdogSec=30`) before
+  deleting `.nac-launcher.prev` and `.glibc.old`, and reports progress and completion with the
+  same `DETACHED` / `PROGRESS` / `WARN` / `DONE` line protocol. The launcher self-update caller
+  will run `nac-update@.service` with `KillMode=process` and `TimeoutStopSec=15` (`setup` is
+  protected by `KillMode=process` only as a child of the update worker); the unit's normal shutdown
+  reaches `UNMOUNT_FS` in 11–14 s and powers off in 14–18 s, and setup polls
+  `/run/prohibit_service_start` every 25 ms even while waiting on `systemctl` so it restores
+  `.nac-launcher.prev` and `.glibc.old` on eMMC within a second. If a power cut interrupts
+  confirmation, `nac-launcher` itself settles the leftovers under `/run/nac-launcher-install.lock`
+  (skipping whenever setup holds the lock): after running cleanly outside safe mode for 60 seconds
+  it removes `.nac-launcher.prev` and `.glibc.old` on a background thread (never on the main loop);
+  if it enters safe mode while `.nac-launcher.prev` is present, it restores `.nac-launcher.prev`
+  and `.glibc.old`, clears its start count, and exits so systemd starts the previous launcher.
 - **Uninstall and rollback.** `uninstall` restores the system partition first, checks that the
   original browser runs, stops each bundled app service, removes `launcher/`, all bundled app
   folders (`.app`, `.bak`, `.stg`, deleting `.bundled` last so an interrupted removal is still
   recognised on retry), and their `/mnt/mmc_ovip_rw/settings/<id>.toml` files plus
   `settings/launcher.toml`; user apps and their settings stay. A failed update rolls back to the
-  previous `nac-launcher`; a failed first install reverts the system partition and cleans up the
-  newly placed launcher, runtime, and bundled apps.
+  previous `nac-launcher` (preserving an existing `.nac-launcher.prev` across an unconfirmed power
+  cut so rollback always returns to the last confirmed binary); a failed first install reverts the
+  system partition and cleans up the newly placed launcher, runtime, and bundled apps without
+  deleting user settings.
 
 ### When things go wrong
 

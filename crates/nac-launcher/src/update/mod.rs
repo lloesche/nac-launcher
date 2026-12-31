@@ -10,7 +10,6 @@
 
 pub mod installer;
 pub mod manifest;
-pub mod nacb;
 pub mod status;
 pub mod worker;
 

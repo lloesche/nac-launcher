@@ -3,6 +3,8 @@
 pub mod bundle;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(not(target_arch = "arm"))]
+pub mod packages;
 pub mod sysfiles;
 
 use std::fs;
@@ -11,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::bundle::{
-    MIN_SPACE_HEADROOM, has_interrupted_glibc_swap, install_bundled_app, recover_interrupted_glibc,
-    remove_bundled_apps, remove_bundled_files, swap_dir_atomic, unpack_stream,
+    MIN_SPACE_HEADROOM, has_interrupted_glibc_swap, install_bundled_app, remove_bundled_apps,
+    remove_bundled_files, swap_dir_atomic, unpack_launcher_stream, unpack_stream,
 };
 use crate::sysfiles::{Target, fsync_dir, is_still_writable, wm_label};
 
@@ -27,6 +29,14 @@ pub const BUS_NAME: &str = "conn.brw.Browser1000000";
 
 /// Wait limit for starting and verifying the launcher or original browser.
 const START_WAIT_LIMIT: Duration = Duration::from_secs(35);
+
+/// Stability window for PC installs, uninstalls, and rollback verification.
+const PC_STABILITY_SECS: usize = 3;
+
+/// Stability window for on-car `install-launcher` updates: exceeds `WatchdogSec=30` so a new
+/// launcher that crashes after startup or stops petting the watchdog is rolled back before
+/// `.nac-launcher.prev` and `.glibc.old` are deleted.
+const UPDATE_STABILITY_SECS: usize = 45;
 
 /// Instructions shown whenever the system partition could not be returned to read-only.
 const RESTART_HINT: &str = "Switch the ignition off, lock the car and wait until the screens have been dark for some \
@@ -153,7 +163,10 @@ pub trait UnitOps {
     fn root_mount(&self) -> io::Result<MountMode>;
     fn emmc_is_rw(&self) -> io::Result<bool>;
     fn emmc_free_bytes(&self) -> io::Result<u64>;
-    fn launcher_version(&self) -> Option<String>;
+    /// Runs `bin --version` (3 s limit) and returns the parsed version string if it exits 0 with
+    /// a `nac-launcher <ver>` line. Used both for `status` and as a pre-live check proving a
+    /// staged launcher binary executes and matches the unit's architecture (before D-Bus/Wayland).
+    fn check_binary_version(&self, bin: &Path) -> Option<String>;
     fn remount(&mut self, mode: MountMode) -> io::Result<()>;
     fn is_shutting_down(&self) -> bool;
     /// Current `CLOCK_MONOTONIC` timestamp in microseconds (same clock as systemd's
@@ -225,46 +238,54 @@ fn check_firmware(paths: &Paths) -> Result<(), String> {
     }
 }
 
-/// Runs `install`, reading a `NACB` bundle of `expected_len` bytes from `input` into eMMC staging,
-/// swapping changed `glibc/` and bundled `apps/` folders first, placing `nac-launcher`, updating
-/// the system partition, restarting the service, verifying stability, and rolling back on failure.
-pub fn run_install<O: UnitOps, R: Read>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallMode {
+    Full,
+    LauncherOnly,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InstallPlan {
+    mode: InstallMode,
+    installed: bool,
+    had_prev: bool,
+    prev_existed: bool,
+}
+
+impl InstallPlan {
+    fn is_full(self) -> bool {
+        self.mode == InstallMode::Full
+    }
+
+    fn stability_secs(self) -> usize {
+        match self.mode {
+            InstallMode::Full => PC_STABILITY_SECS,
+            InstallMode::LauncherOnly => UPDATE_STABILITY_SECS,
+        }
+    }
+}
+
+fn preflight_install<O: UnitOps>(
     paths: &Paths,
-    ops: &mut O,
+    ops: &O,
     expected_len: usize,
-    mut input: R,
-    on_detached: &mut dyn FnMut(),
-    on_progress: &mut dyn FnMut(&str),
-) -> ActionResult {
-    if let Err(msg) = check_firmware(paths) {
-        return ActionResult::fail(paths, ops, msg, Vec::new());
+    mode: InstallMode,
+) -> Result<PathBuf, String> {
+    check_firmware(paths)?;
+    if mode == InstallMode::LauncherOnly
+        && (!paths.dropin().is_file() || !paths.launcher_bin().is_file())
+    {
+        return Err(
+            "The launcher is not installed on this unit; install it from a PC first.".to_owned()
+        );
     }
     if ops.is_shutting_down() {
-        return ActionResult::fail(
-            paths,
-            ops,
-            "The unit is shutting down; try again after the next start.".to_owned(),
-            Vec::new(),
-        );
+        return Err("The unit is shutting down; try again after the next start.".to_owned());
     }
     match ops.emmc_is_rw() {
         Ok(true) => {}
-        Ok(false) => {
-            return ActionResult::fail(
-                paths,
-                ops,
-                "The unit's storage partition is not writable.".to_owned(),
-                Vec::new(),
-            );
-        }
-        Err(err) => {
-            return ActionResult::fail(
-                paths,
-                ops,
-                format!("Could not check the unit's storage partition [{err}]."),
-                Vec::new(),
-            );
-        }
+        Ok(false) => return Err("The unit's storage partition is not writable.".to_owned()),
+        Err(err) => return Err(format!("Could not check the unit's storage partition [{err}].")),
     }
 
     // Delete any leftover staging folder from an interrupted upload before checking free space
@@ -280,52 +301,95 @@ pub fn run_install<O: UnitOps, R: Read>(
         Ok(free) => {
             let need_mb = needed.div_ceil(1024 * 1024);
             let free_mb = free / (1024 * 1024);
-            return ActionResult::fail(
-                paths,
-                ops,
-                format!(
-                    "Not enough free space on the unit's storage ({free_mb} MiB free, need at \
-                     least {need_mb} MiB)."
-                ),
-                Vec::new(),
-            );
+            return Err(format!(
+                "Not enough free space on the unit's storage ({free_mb} MiB free, need at \
+                 least {need_mb} MiB)."
+            ));
         }
         Err(err) => {
-            return ActionResult::fail(
-                paths,
-                ops,
-                format!("Could not check free space on the unit's storage [{err}]."),
-                Vec::new(),
-            );
+            return Err(format!("Could not check free space on the unit's storage [{err}]."));
         }
     }
 
-    if let Err(err) = fs::create_dir_all(paths.launcher_dir())
-        .and_then(|()| fs::create_dir_all(paths.apps_dir()))
-        .and_then(|()| fs::create_dir_all(paths.settings_dir()))
-    {
-        return ActionResult::fail(
-            paths,
-            ops,
-            format!("Could not prepare folders on the unit's storage [{err}]."),
-            Vec::new(),
-        );
-    }
+    fs::create_dir_all(paths.launcher_dir())
+        .and_then(|()| {
+            if mode == InstallMode::Full {
+                fs::create_dir_all(paths.apps_dir())?;
+                fs::create_dir_all(paths.settings_dir())?;
+            }
+            Ok(())
+        })
+        .map_err(|err| format!("Could not prepare folders on the unit's storage [{err}]."))?;
 
     // Recover any interrupted glibc swap left by a power cut before staging new files.
-    recover_interrupted_glibc(&paths.launcher_dir());
+    nac_apps::recover_interrupted_glibc(&paths.launcher_dir());
 
-    // Stream and validate the complete bundle into `launcher/.stage/`.
-    if let Err(err) = fs::create_dir_all(&stage) {
-        return ActionResult::fail(
-            paths,
-            ops,
-            format!("Could not create staging folder on storage [{err}]."),
-            Vec::new(),
-        );
-    }
+    fs::create_dir_all(&stage)
+        .map_err(|err| format!("Could not create staging folder on storage [{err}]."))?;
+    Ok(stage)
+}
 
-    let staged = match unpack_stream(&mut input, expected_len, &stage) {
+/// Runs `install`, reading a full PC installer `NACB` bundle (`launcher/` + `apps/`) of
+/// `expected_len` bytes from `input` into eMMC staging, verifying `--version` on the staged
+/// launcher binary, swapping changed `glibc/` and bundled `apps/` folders first, placing
+/// `nac-launcher`, updating the system partition, restarting the service, verifying stability, and
+/// rolling back on failure.
+pub fn run_install<O: UnitOps, R: Read>(
+    paths: &Paths,
+    ops: &mut O,
+    expected_len: usize,
+    input: R,
+    on_detached: &mut dyn FnMut(),
+    on_progress: &mut dyn FnMut(&str),
+) -> ActionResult {
+    run_install_inner(paths, ops, expected_len, input, InstallMode::Full, on_detached, on_progress)
+}
+
+/// Runs `install-launcher`, reading a launcher-only `NACB` update package (`launcher/nac-launcher`,
+/// optional `launcher/glibc/...`, optional `nac-launcher-setup` ignored on disk) of exact length
+/// `expected_len` from `input`. Rejects any `apps/...` entry, never touches `apps/`, `settings/`,
+/// or `/etc/windowmanager.conf` (including on rollback), verifies `--version` before touching the
+/// live binary, and rolls back to `.nac-launcher.prev` (and `.glibc.old` if present) if the new
+/// launcher does not stay running for 45 seconds (> `WatchdogSec=30`).
+pub fn run_install_launcher<O: UnitOps, R: Read>(
+    paths: &Paths,
+    ops: &mut O,
+    expected_len: usize,
+    input: R,
+    on_detached: &mut dyn FnMut(),
+    on_progress: &mut dyn FnMut(&str),
+) -> ActionResult {
+    run_install_inner(
+        paths,
+        ops,
+        expected_len,
+        input,
+        InstallMode::LauncherOnly,
+        on_detached,
+        on_progress,
+    )
+}
+
+fn run_install_inner<O: UnitOps, R: Read>(
+    paths: &Paths,
+    ops: &mut O,
+    expected_len: usize,
+    mut input: R,
+    mode: InstallMode,
+    on_detached: &mut dyn FnMut(),
+    on_progress: &mut dyn FnMut(&str),
+) -> ActionResult {
+    let stage = match preflight_install(paths, ops, expected_len, mode) {
+        Ok(s) => s,
+        Err(msg) => return ActionResult::fail(paths, ops, msg, Vec::new()),
+    };
+
+    let staged = match mode {
+        InstallMode::Full => unpack_stream(&mut input, expected_len, &stage),
+        InstallMode::LauncherOnly => unpack_launcher_stream(&mut input, expected_len, &stage)
+            .map(|has_glibc| bundle::StagedBundle { has_glibc, app_ids: Default::default() }),
+    };
+    let staged = match staged {
         Ok(s) => s,
         Err(msg) => {
             let _ = fs::remove_dir_all(&stage);
@@ -333,25 +397,41 @@ pub fn run_install<O: UnitOps, R: Read>(
         }
     };
 
+    // Pre-live sanity check: running `--version` before touching live files proves the binary
+    // executes and matches the unit's architecture (before D-Bus or Wayland initialization).
+    if ops.check_binary_version(&stage.join("launcher/nac-launcher")).is_none() {
+        let _ = fs::remove_dir_all(&stage);
+        return ActionResult::fail(
+            paths,
+            ops,
+            "The new launcher binary failed its pre-install --version check; nothing was changed."
+                .to_owned(),
+            Vec::new(),
+        );
+    }
+
     // Upload is verified: ignore HUP and finish on the unit even if SSH drops now.
     on_detached();
-    on_progress("Upload complete; installing runtime, apps, and launcher.");
+    on_progress(match mode {
+        InstallMode::Full => "Upload complete; installing runtime, apps, and launcher.",
+        InstallMode::LauncherOnly => "Package verified; updating launcher.",
+    });
 
     let mut warnings = Vec::new();
     let installed = paths.dropin().is_file();
-    if !installed && paths.launcher_prev().exists() {
-        let _ = fs::remove_file(paths.launcher_prev());
-        fsync_dir(&paths.launcher_dir());
+    if !installed {
+        nac_apps::confirm_launcher_update(&paths.launcher_dir());
     }
     let prev_existed = installed && paths.launcher_prev().is_file();
     let had_prev = installed && (prev_existed || paths.launcher_bin().is_file());
+    let plan = InstallPlan { mode, installed, had_prev, prev_existed };
 
     let (wm_changed, dropin_changed) =
-        match install_staged(paths, ops, &stage, &staged, had_prev, prev_existed, &mut warnings) {
+        match install_staged(paths, ops, &stage, &staged, plan, &mut warnings) {
             Ok(changed) => changed,
             Err(msg) => {
                 let _ = fs::remove_dir_all(&stage);
-                if !installed {
+                if plan.is_full() && !plan.installed {
                     let _ = cleanup_bundled(paths, ops, false);
                 }
                 return ActionResult::fail(paths, ops, msg, warnings);
@@ -359,25 +439,29 @@ pub fn run_install<O: UnitOps, R: Read>(
         };
 
     if ops.is_shutting_down() {
-        return handle_mid_shutdown(paths, ops, had_prev, warnings);
+        return handle_mid_shutdown(paths, ops, plan.had_prev, warnings);
     }
 
     on_progress("Starting the launcher.");
-    match restart_and_wait(ops, true, dropin_changed, "Could not start the launcher", on_progress) {
+    match restart_and_wait(
+        ops,
+        true,
+        dropin_changed,
+        plan.stability_secs(),
+        "Could not start the launcher",
+        on_progress,
+    ) {
         WaitOutcome::Stable => {
-            let _ = fs::remove_file(paths.launcher_prev());
-            fsync_dir(&paths.launcher_dir());
-            ActionResult::ok(
-                paths,
-                ops,
-                "The launcher is installed and running.".to_owned(),
-                wm_changed,
-                warnings,
-            )
+            nac_apps::confirm_launcher_update(&paths.launcher_dir());
+            let ok_msg = match plan.mode {
+                InstallMode::Full => "The launcher is installed and running.",
+                InstallMode::LauncherOnly => "The launcher is updated and running.",
+            };
+            ActionResult::ok(paths, ops, ok_msg.to_owned(), wm_changed, warnings)
         }
-        WaitOutcome::ShuttingDown => handle_mid_shutdown(paths, ops, had_prev, warnings),
+        WaitOutcome::ShuttingDown => handle_mid_shutdown(paths, ops, plan.had_prev, warnings),
         WaitOutcome::TimedOut(reason) | WaitOutcome::Failed(reason) => {
-            rollback_install(paths, ops, had_prev, warnings, reason, on_progress)
+            rollback_install(paths, ops, plan, warnings, reason, on_progress)
         }
     }
 }
@@ -390,42 +474,52 @@ fn install_staged<O: UnitOps>(
     ops: &mut O,
     stage: &Path,
     staged: &bundle::StagedBundle,
-    had_prev: bool,
-    prev_existed: bool,
+    plan: InstallPlan,
     warnings: &mut Vec<String>,
 ) -> Result<(bool, bool), String> {
-    // 1. Exchange glibc and bundled apps FIRST (skipping unchanged folders) so the launcher sees
-    //    the new apps on its single restart.
-    if staged.has_glibc {
-        let stage_glibc = stage.join("launcher/glibc");
-        swap_dir_atomic(&stage_glibc, &paths.glibc_dir(), &paths.glibc_old())
-            .map_err(|err| format!("Could not update the runtime libraries on storage [{err}]."))?;
-    }
-
-    for id in &staged.app_ids {
-        let stage_app = stage.join("apps").join(id);
-        if let Some(warning) = install_bundled_app(&paths.apps_dir(), &stage_app, id)? {
-            warnings.push(warning);
-        }
-    }
-
-    remove_bundled_apps(&paths.apps_dir(), None, Some(&staged.app_ids), &mut |id| {
-        ops.stop_app_service(id);
-    })
-    .map_err(|err| format!("Could not clean up retired apps on storage [{err}]."))?;
-
-    // 2. Back up any previously installed launcher and move the new binary into place.
-    if had_prev && !prev_existed {
+    // 1. Back up any previously installed launcher BEFORE swapping glibc so `.nac-launcher.prev`
+    //    is always present if a glibc swap or binary commit fails halfway.
+    if plan.had_prev && !plan.prev_existed {
         fs::hard_link(paths.launcher_bin(), paths.launcher_prev())
             .map_err(|err| format!("Could not back up the existing launcher [{err}]."))?;
         fsync_dir(&paths.launcher_dir());
     }
 
+    // 2. Exchange glibc (preserving any existing `.glibc.old` from an unconfirmed prior update)
+    //    and (for full install) bundled apps FIRST (skipping unchanged folders) so the launcher
+    //    sees the new apps on its single restart.
+    if staged.has_glibc {
+        let stage_glibc = stage.join("launcher/glibc");
+        if let Err(err) =
+            swap_dir_atomic(&stage_glibc, &paths.glibc_dir(), &paths.glibc_old(), plan.had_prev)
+        {
+            if !plan.prev_existed {
+                let _ = fs::remove_file(paths.launcher_prev());
+                fsync_dir(&paths.launcher_dir());
+            }
+            return Err(format!("Could not update the runtime libraries on storage [{err}]."));
+        }
+    }
+
+    if plan.is_full() {
+        for id in &staged.app_ids {
+            let stage_app = stage.join("apps").join(id);
+            if let Some(warning) = install_bundled_app(&paths.apps_dir(), &stage_app, id)? {
+                warnings.push(warning);
+            }
+        }
+
+        remove_bundled_apps(&paths.apps_dir(), None, Some(&staged.app_ids), &mut |id| {
+            ops.stop_app_service(id);
+        })
+        .map_err(|err| format!("Could not clean up retired apps on storage [{err}]."))?;
+    }
+
+    // 3. Move the new launcher binary into place.
     let staged_launcher = stage.join("launcher/nac-launcher");
     if let Err(err) = commit_binary(&staged_launcher, &paths.launcher_bin()) {
-        if !prev_existed {
-            let _ = fs::remove_file(paths.launcher_prev());
-            fsync_dir(&paths.launcher_dir());
+        if plan.had_prev {
+            let _ = restore_prev_binary(paths);
         }
         return Err(format!("Could not place the launcher on storage [{err}]."));
     }
@@ -434,25 +528,37 @@ fn install_staged<O: UnitOps>(
     fsync_dir(&paths.launcher_dir());
 
     // 3. Apply system-partition changes in one writable phase.
+    //    `install-launcher` never modifies `/etc/windowmanager.conf`.
     let before_files = match sysfiles::read(paths) {
         Ok(f) => f,
         Err(err) => {
-            if had_prev {
+            if plan.had_prev {
                 let _ = restore_prev_binary(paths);
             }
             return Err(format!("Could not read system files [{err}]."));
         }
     };
-    let (wanted_files, wm_warning) = sysfiles::wanted(&before_files, Target::Installed);
-    if let Some(w) = wm_warning {
-        warnings.push(w);
-    }
+    let wanted_files = if plan.is_full() {
+        let (w, wm_warning) = sysfiles::wanted(&before_files, Target::Installed);
+        if let Some(warn) = wm_warning {
+            warnings.push(warn);
+        }
+        w
+    } else {
+        sysfiles::SystemFiles {
+            dropin: Some(sysfiles::DROPIN_CONTENT.to_vec()),
+            window_manager: before_files.window_manager.clone(),
+        }
+    };
     let wm_changed = before_files.window_manager != wanted_files.window_manager;
     let dropin_changed = before_files.dropin != wanted_files.dropin;
 
     if let Err(msg) = sysfiles::apply(paths, ops, &before_files, &wanted_files) {
-        if had_prev {
+        if plan.had_prev {
             let _ = restore_prev_binary(paths);
+            return Err(msg);
+        }
+        if !plan.is_full() {
             return Err(msg);
         }
         let revert_note = match sysfiles::read(paths) {
@@ -530,6 +636,7 @@ pub fn run_uninstall<O: UnitOps>(
         ops,
         false,
         dropin_changed,
+        PC_STABILITY_SECS,
         "Could not start the original browser",
         on_progress,
     ) {
@@ -636,7 +743,7 @@ pub fn collect_status<O: UnitOps>(paths: &Paths, ops: &O) -> StatusInfo {
 
     let mut details = Vec::new();
     details.push(format!("fw={firmware}"));
-    if let Some(ver) = ops.launcher_version() {
+    if let Some(ver) = ops.check_binary_version(&paths.launcher_bin()) {
         details.push(format!("ver={ver}"));
     }
     match &svc {
@@ -678,9 +785,11 @@ fn commit_binary(tmp: &Path, dest: &Path) -> io::Result<()> {
 }
 
 fn restore_prev_binary(paths: &Paths) -> io::Result<()> {
-    fs::rename(paths.launcher_prev(), paths.launcher_bin())?;
-    fsync_dir(&paths.launcher_dir());
-    Ok(())
+    if nac_apps::rollback_launcher_update(&paths.launcher_dir())? {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no previous launcher binary"))
+    }
 }
 
 enum WaitOutcome {
@@ -694,11 +803,15 @@ fn restart_and_wait<O: UnitOps>(
     ops: &mut O,
     want_launcher: bool,
     reload: bool,
+    stability_secs: usize,
     start_err_prefix: &str,
     on_progress: &mut dyn FnMut(&str),
 ) -> WaitOutcome {
     let restart_at_us = ops.monotonic_micros();
     if let Err(err) = ops.restart_service(reload) {
+        if ops.is_shutting_down() {
+            return WaitOutcome::ShuttingDown;
+        }
         return WaitOutcome::Failed(format!("{start_err_prefix} [{err}]"));
     }
     on_progress(if want_launcher {
@@ -706,16 +819,17 @@ fn restart_and_wait<O: UnitOps>(
     } else {
         "Checking that the original browser stays running."
     });
-    wait_for_stable(ops, restart_at_us, want_launcher, START_WAIT_LIMIT)
+    wait_for_stable(ops, restart_at_us, want_launcher, START_WAIT_LIMIT, stability_secs)
 }
 
 /// Waits up to wall-clock `start_limit` for a service instance started at or after `restart_at_us`
-/// to claim `BUS_NAME`, match `want_launcher`, and keep the same owner for 3 seconds.
+/// to claim `BUS_NAME`, match `want_launcher`, and keep the same owner for `stability_secs`.
 fn wait_for_stable<O: UnitOps>(
     ops: &mut O,
     restart_at_us: u64,
     want_launcher: bool,
     start_limit: Duration,
+    stability_secs: usize,
 ) -> WaitOutcome {
     let start_at = ops.elapsed();
     let mut first_owner: Option<BusOwner> = None;
@@ -763,11 +877,11 @@ fn wait_for_stable<O: UnitOps>(
         ));
     };
 
-    // Stability window: 3 seconds, ending with a confirmed tick (`misses == 0`). One slow
-    // systemctl/D-Bus reply is tolerated; a different owner or a real stopped state fails.
+    // Stability window: `stability_secs` seconds, ending with a confirmed tick (`misses == 0`).
+    // One slow systemctl/D-Bus reply is tolerated; a different owner or a real stopped state fails.
     let mut misses = 0usize;
     let mut tick = 0usize;
-    while tick < 3 || misses > 0 {
+    while tick < stability_secs || misses > 0 {
         tick += 1;
         ops.sleep(Duration::from_secs(1));
         if ops.is_shutting_down() {
@@ -833,16 +947,22 @@ fn handle_mid_shutdown<O: UnitOps>(
 fn rollback_install<O: UnitOps>(
     paths: &Paths,
     ops: &mut O,
-    had_prev: bool,
+    plan: InstallPlan,
     warnings: Vec<String>,
     reason: String,
     on_progress: &mut dyn FnMut(&str),
 ) -> ActionResult {
     on_progress("The new launcher did not start cleanly; rolling back.");
 
-    if had_prev && restore_prev_binary(paths).is_ok() {
-        match restart_and_wait(ops, true, false, "Could not restart previous launcher", on_progress)
-        {
+    if plan.had_prev && restore_prev_binary(paths).is_ok() {
+        match restart_and_wait(
+            ops,
+            true,
+            false,
+            PC_STABILITY_SECS,
+            "Could not restart previous launcher",
+            on_progress,
+        ) {
             WaitOutcome::Stable => {
                 return ActionResult::fail(
                     paths,
@@ -865,8 +985,36 @@ fn rollback_install<O: UnitOps>(
                     warnings,
                 );
             }
-            WaitOutcome::TimedOut(_) | WaitOutcome::Failed(_) => {}
+            WaitOutcome::TimedOut(_) | WaitOutcome::Failed(_) => {
+                // On-car `install-launcher` keeps the restored previous launcher and drop-in on a
+                // double failure instead of removing `99-launcher.conf` and falling back to the
+                // original browser.
+                if !plan.is_full() {
+                    return ActionResult::fail(
+                        paths,
+                        ops,
+                        format!(
+                            "The new launcher failed [{reason}], and the restored previous \
+                             launcher did not start either. The previous launcher was kept; \
+                             restart the unit or use nac-launcher-install from a PC."
+                        ),
+                        warnings,
+                    );
+                }
+            }
         }
+    }
+
+    if !plan.is_full() {
+        return ActionResult::fail(
+            paths,
+            ops,
+            format!(
+                "The new launcher failed [{reason}], and the previous launcher could not be \
+                 restored. Use nac-launcher-install from a PC to recover."
+            ),
+            warnings,
+        );
     }
 
     let now_files = match sysfiles::read(paths) {
@@ -888,15 +1036,15 @@ fn rollback_install<O: UnitOps>(
 
     match sysfiles::apply(paths, ops, &now_files, &orig_files) {
         Ok(()) => {
-            // If this was a first install (or previous launcher also failed), remove bundled apps
-            // and launcher/glibc so a failed first install leaves no partial runtime or apps,
-            // while keeping any user settings intact (only `uninstall` deletes settings).
+            // For a failed full install, remove bundled apps and launcher/glibc while keeping
+            // user settings intact (only `uninstall` deletes settings).
             let _ = cleanup_bundled(paths, ops, false);
             if matches!(
                 restart_and_wait(
                     ops,
                     false,
                     dropin_changed,
+                    PC_STABILITY_SECS,
                     "Could not start original browser",
                     on_progress,
                 ),
@@ -979,6 +1127,7 @@ WindowManagerService 200 180
         root_mode: MountMode,
         free_bytes: u64,
         version: Option<String>,
+        fail_staged_version: bool,
         fail_ro: bool,
         fail_rw_calls: usize,
         rw_calls: usize,
@@ -1001,6 +1150,7 @@ WindowManagerService 200 180
         svc_always_none: bool,
         bus_always_none: bool,
         crash_loop: bool,
+        die_after_secs: Option<usize>,
         on_remount: Option<RemountHook>,
     }
 
@@ -1029,6 +1179,7 @@ WindowManagerService 200 180
                 root_mode,
                 free_bytes: 256 * 1024 * 1024,
                 version: Some("0.1.0+abc1234".to_owned()),
+                fail_staged_version: false,
                 fail_ro: false,
                 fail_rw_calls: 0,
                 rw_calls: 0,
@@ -1058,6 +1209,7 @@ WindowManagerService 200 180
                 svc_always_none: false,
                 bus_always_none: false,
                 crash_loop: false,
+                die_after_secs: None,
                 on_remount: None,
             };
             (unit, dir)
@@ -1076,8 +1228,14 @@ WindowManagerService 200 180
             let penalty = if self.paths.stage_dir().exists() { 200 * 1024 * 1024 } else { 0 };
             Ok(self.free_bytes.saturating_sub(penalty))
         }
-        fn launcher_version(&self) -> Option<String> {
-            if self.paths.launcher_bin().is_file() { self.version.clone() } else { None }
+        fn check_binary_version(&self, bin: &Path) -> Option<String> {
+            if !bin.is_file() {
+                return None;
+            }
+            if self.fail_staged_version && bin.starts_with(self.paths.stage_dir()) {
+                return None;
+            }
+            self.version.clone()
         }
         fn remount(&mut self, mode: MountMode) -> io::Result<()> {
             self.remount_calls.push(mode);
@@ -1200,6 +1358,16 @@ WindowManagerService 200 180
                 && let Some((_, next)) = self.pending_svc.take()
             {
                 self.svc = next;
+            }
+            if let Some(n) = self.die_after_secs
+                && self.svc.exe_is_launcher
+                && self.svc.active
+                && self.ticks >= n
+            {
+                self.die_after_secs = None;
+                self.svc.active = false;
+                self.svc.failed = true;
+                self.svc.diag = format!("ActiveState=failed Result=watchdog after {n}s");
             }
             if let Some(n) = self.shutdown_after_ticks
                 && self.ticks >= n
@@ -1704,6 +1872,78 @@ WindowManagerService 200 180
     }
 
     #[test]
+    fn install_launcher_updates_launcher_and_glibc_only_and_rejects_apps_and_bad_version() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let b1 = simple_bundle(b"launcher-v1");
+        assert!(run_install(&paths, &mut unit, b1.len(), &b1[..], &mut || {}, &mut |_| {}).ok);
+        unit.remount_calls.clear();
+        unit.reload_calls = 0;
+
+        // 1. Rejects any `apps/...` entry before touching live files.
+        let with_app = simple_bundle(b"launcher-v2");
+        let bad_res = run_install_launcher(
+            &paths,
+            &mut unit,
+            with_app.len(),
+            &with_app[..],
+            &mut || {},
+            &mut |_| {},
+        );
+        assert!(!bad_res.ok);
+        assert!(bad_res.message.contains("unexpected top-level"), "{}", bad_res.message);
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v1");
+
+        // 2. Rejects a staged binary failing `--version` before touching live binary or glibc.
+        let pkg = encode_bundle(&[
+            ("nac-launcher-setup", 0o755, b"setup-v2"),
+            ("launcher/nac-launcher", 0o755, b"launcher-v2"),
+            ("launcher/glibc/ld-linux.so.3", 0o755, b"ld-v2"),
+        ]);
+        unit.fail_staged_version = true;
+        let ver_res =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(!ver_res.ok);
+        assert!(ver_res.message.contains("--version"), "{}", ver_res.message);
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v1");
+        assert_eq!(fs::read(paths.glibc_dir().join("ld-linux.so.3")).unwrap(), b"ld-v1");
+
+        // 3. Succeeds when valid: updates launcher + glibc, skips daemon-reload and `/`, keeps apps.
+        unit.fail_staged_version = false;
+        let ok_res =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(ok_res.ok, "{ok_res:?}");
+        assert!(!ok_res.wm_changed);
+        assert!(unit.remount_calls.is_empty());
+        assert_eq!(unit.reload_calls, 0);
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v2");
+        assert_eq!(fs::read(paths.glibc_dir().join("ld-linux.so.3")).unwrap(), b"ld-v2");
+        assert!(!paths.launcher_dir().join("nac-launcher-setup").exists());
+        assert!(paths.apps_dir().join("start-stop-stopper-0.1.0.app").is_dir());
+
+        // 4. Double failure during `install-launcher` keeps the restored previous launcher and
+        //    drop-in WITHOUT touching `apps/`, `settings/`, or `windowmanager.conf`.
+        let launcher_toml = paths.settings_dir().join("launcher.toml");
+        fs::write(&launcher_toml, b"[autostart]\n").unwrap();
+        unit.crash_loop = true;
+        let pkg3 = encode_bundle(&[("launcher/nac-launcher", 0o755, b"launcher-v3-crash")]);
+        let dbl_res =
+            run_install_launcher(&paths, &mut unit, pkg3.len(), &pkg3[..], &mut || {}, &mut |_| {});
+        assert!(!dbl_res.ok);
+        assert!(dbl_res.message.contains("previous launcher was kept"), "{}", dbl_res.message);
+        assert!(paths.dropin().is_file(), "drop-in kept on double failure");
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v2");
+        assert_eq!(fs::read(paths.wm_conf()).unwrap(), SWAPPED_WM, "windowmanager.conf untouched");
+        assert!(
+            paths.apps_dir().join("start-stop-stopper-0.1.0.app").is_dir(),
+            "bundled apps untouched by install-launcher rollback"
+        );
+        assert!(launcher_toml.is_file(), "settings untouched by install-launcher rollback");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn crash_loop_on_first_install_rolls_back_and_cleans_bundled_apps() {
         let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
         unit.crash_loop = true;
@@ -1856,5 +2096,134 @@ WindowManagerService 200 180
         let (restored, warn2) = sysfiles::wanted(&installed, Target::Original);
         assert!(warn2.is_none());
         assert_eq!(restored.window_manager.as_deref(), Some(STOCK_WM));
+    }
+
+    #[test]
+    fn install_launcher_rolls_back_on_crash_at_10s() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let b1 = simple_bundle(b"launcher-v1");
+        assert!(run_install(&paths, &mut unit, b1.len(), &b1[..], &mut || {}, &mut |_| {}).ok);
+        unit.remount_calls.clear();
+
+        let pkg = encode_bundle(&[
+            ("launcher/nac-launcher", 0o755, b"launcher-v2-crash10"),
+            ("launcher/glibc/ld-linux.so.3", 0o755, b"ld-v2"),
+            ("launcher/glibc/libc.so.6", 0o644, b"libc-v2"),
+        ]);
+        unit.die_after_secs = Some(10);
+        let res =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(!res.ok);
+        assert!(res.message.contains("previous launcher is running again"), "{}", res.message);
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v1");
+        assert_eq!(fs::read(paths.glibc_dir().join("ld-linux.so.3")).unwrap(), b"ld-v1");
+        assert!(!paths.launcher_prev().exists());
+        assert!(!paths.glibc_old().exists());
+        assert!(unit.remount_calls.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_launcher_rolls_back_on_watchdog_kill_at_30s() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let b1 = simple_bundle(b"launcher-v1");
+        assert!(run_install(&paths, &mut unit, b1.len(), &b1[..], &mut || {}, &mut |_| {}).ok);
+
+        let pkg = encode_bundle(&[
+            ("launcher/nac-launcher", 0o755, b"launcher-v2-watchdog30"),
+            ("launcher/glibc/ld-linux.so.3", 0o755, b"ld-v2"),
+            ("launcher/glibc/libc.so.6", 0o644, b"libc-v2"),
+        ]);
+        unit.die_after_secs = Some(30);
+        let res =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(!res.ok);
+        assert!(res.message.contains("previous launcher is running again"), "{}", res.message);
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v1");
+        assert_eq!(fs::read(paths.glibc_dir().join("ld-linux.so.3")).unwrap(), b"ld-v1");
+        assert!(!paths.glibc_old().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_launcher_double_failure_keeps_restored_launcher_and_dropin() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let b1 = simple_bundle(b"launcher-v1");
+        assert!(run_install(&paths, &mut unit, b1.len(), &b1[..], &mut || {}, &mut |_| {}).ok);
+        unit.remount_calls.clear();
+
+        let pkg = encode_bundle(&[("launcher/nac-launcher", 0o755, b"launcher-v2-bad")]);
+        // Fail both the new launcher and the restored previous launcher.
+        unit.fail_next_launcher = true;
+        unit.crash_loop = true;
+        let res =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(!res.ok);
+        assert!(res.message.contains("previous launcher was kept"), "{}", res.message);
+        assert!(paths.dropin().is_file(), "drop-in must stay after double failure in car");
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v1");
+        assert!(unit.remount_calls.is_empty(), "must not remount / on double failure");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_second_update_preserves_confirmed_prev_and_glibc_old() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let b1 = simple_bundle(b"launcher-v1");
+        assert!(run_install(&paths, &mut unit, b1.len(), &b1[..], &mut || {}, &mut |_| {}).ok);
+
+        // Simulate a power cut during update v1 -> v2: v2 is live, v1 is in `.nac-launcher.prev`
+        // and `.glibc.old`.
+        fs::write(paths.launcher_prev(), b"launcher-v1").unwrap();
+        fs::write(paths.launcher_bin(), b"launcher-v2-unconfirmed").unwrap();
+        fs::create_dir_all(paths.glibc_old()).unwrap();
+        fs::write(paths.glibc_old().join("ld-linux.so.3"), b"ld-v1").unwrap();
+        fs::write(paths.glibc_dir().join("ld-linux.so.3"), b"ld-v2-unconfirmed").unwrap();
+
+        // Now a third update v3 fails at 10 s: rollback MUST restore confirmed v1 (both binary and
+        // glibc), NOT unconfirmed v2.
+        let pkg3 = encode_bundle(&[
+            ("launcher/nac-launcher", 0o755, b"launcher-v3-bad"),
+            ("launcher/glibc/ld-linux.so.3", 0o755, b"ld-v3"),
+        ]);
+        unit.die_after_secs = Some(10);
+        let res =
+            run_install_launcher(&paths, &mut unit, pkg3.len(), &pkg3[..], &mut || {}, &mut |_| {});
+        assert!(!res.ok);
+        assert!(res.message.contains("previous launcher is running again"), "{}", res.message);
+        assert_eq!(fs::read(paths.launcher_bin()).unwrap(), b"launcher-v1");
+        assert_eq!(fs::read(paths.glibc_dir().join("ld-linux.so.3")).unwrap(), b"ld-v1");
+        assert!(!paths.launcher_prev().exists());
+        assert!(!paths.glibc_old().exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_launcher_refuses_unit_without_installed_launcher() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let pkg = encode_bundle(&[("launcher/nac-launcher", 0o755, b"launcher-v1")]);
+
+        // Neither drop-in nor binary exists.
+        let res =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(!res.ok);
+        assert!(res.message.contains("not installed"), "{}", res.message);
+        assert!(!paths.dropin().exists());
+        assert!(!paths.launcher_bin().exists());
+
+        // Drop-in exists, but launcher binary is missing.
+        fs::write(paths.dropin(), sysfiles::DROPIN_CONTENT).unwrap();
+        let res2 =
+            run_install_launcher(&paths, &mut unit, pkg.len(), &pkg[..], &mut || {}, &mut |_| {});
+        assert!(!res2.ok);
+        assert!(res2.message.contains("not installed"), "{}", res2.message);
+        assert!(!paths.launcher_bin().exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
