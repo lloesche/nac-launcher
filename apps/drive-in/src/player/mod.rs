@@ -23,7 +23,8 @@ use nac_video::decoder::VideoDecoder;
 use av_sync::SyncDecision;
 use playback::{AudioSink, PlaybackSession, StoppingSession, TokenRefresher, WorkerTiming};
 use state::{
-    PlayerEffect, PlayerEvent, PlayerMachine, PlayerState, SafetyGate, SessionError, SessionStatus,
+    PlaybackError, PlayerEffect, PlayerEvent, PlayerMachine, PlayerState, SafetyGate, SessionError,
+    SessionStatus, SoundStatus,
 };
 use stream::{PlayItem, PlexStream, PlexTarget};
 
@@ -68,6 +69,9 @@ impl AudioSink for Box<dyn AudioSink> {
     fn clock_sample(&self) -> Option<nac_video::audio::AudioClockSample> {
         (**self).clock_sample()
     }
+    fn buffered_duration(&self) -> Duration {
+        (**self).buffered_duration()
+    }
 }
 
 /// One controller owning the state machine, active session, one derived picture, and stopping
@@ -89,7 +93,7 @@ pub struct Player {
     displayed_pts_us: Option<u64>,
     picture_visible: bool,
     pending_sound_request: Option<bool>,
-    back_to_link: bool,
+    sound_asked_at: Option<Instant>,
 }
 
 impl Player {
@@ -133,7 +137,7 @@ impl Player {
             displayed_pts_us: None,
             picture_visible: false,
             pending_sound_request: None,
-            back_to_link: false,
+            sound_asked_at: None,
         }
     }
 
@@ -174,8 +178,10 @@ impl Player {
         self.pending_sound_request.take()
     }
 
-    pub fn take_back_to_link(&mut self) -> bool {
-        std::mem::take(&mut self.back_to_link)
+    /// Refreshes the target URL/token and token refresher (used on Retry / Resume).
+    pub fn update_target(&mut self, target: PlexTarget, refresh_token: Option<TokenRefresher>) {
+        self.target = Some(target);
+        self.refresh_token = refresh_token;
     }
 
     pub fn start(
@@ -242,12 +248,12 @@ impl Player {
 
     /// Single visibility input (`Window::Open` = `true`, `Covered` / `Closed` = `false`).
     /// Decoding depends ONLY on visibility (and safety + Active), NOT on `runs()`.
-    /// On uncovering while the film is actively running, drops any pre-cover picture so an old
-    /// frame is never shown while waiting for the next keyframe.
+    /// On uncovering while active and not user-paused (playing, loading, or paused by a call),
+    /// drops any pre-cover picture so an old frame is never shown while waiting for a fresh one.
     pub fn on_picture_visible(&mut self, visible: bool) {
         let uncovered = !self.picture_visible && visible;
         self.picture_visible = visible;
-        if uncovered && matches!(self.machine.state(), PlayerState::Active(a) if a.runs()) {
+        if uncovered && matches!(self.machine.state(), PlayerState::Active(a) if !a.user_paused) {
             self.current_frame = None;
             self.displayed_pts_us = None;
         }
@@ -265,6 +271,28 @@ impl Player {
         if let Some(status) = self.current.as_ref().map(PlaybackSession::status) {
             let fx = self.machine.handle(PlayerEvent::Session(status));
             self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
+        }
+        // Fail cleanly if the launcher never answers `SOUND ON` within `sound_ask_timeout`
+        // (e.g. an older launcher that does not support the sound handover yet).
+        if matches!(
+            self.machine.state(),
+            PlayerState::Active(a) if a.sound == SoundStatus::Asked
+        ) {
+            let since = *self.sound_asked_at.get_or_insert_with(Instant::now);
+            if since.elapsed() >= self.timing.sound_ask_timeout {
+                self.sound_asked_at = None;
+                let fx = self.machine.handle(PlayerEvent::Session(SessionStatus {
+                    position_ms: self.machine.position_ms(),
+                    error: Some(SessionError::Fatal(
+                        PlaybackError::Audio,
+                        "launcher did not answer SOUND ON within timeout".into(),
+                    )),
+                    ..Default::default()
+                }));
+                self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
+            }
+        } else {
+            self.sound_asked_at = None;
         }
         self.sync_decode_video();
         self.pace_video_frame();
@@ -374,7 +402,7 @@ impl Player {
                             Err(msg) => {
                                 let fx2 =
                                     self.machine.handle(PlayerEvent::Session(SessionStatus {
-                                        error: Some(SessionError::Fatal(msg)),
+                                        error: Some(SessionError::Fatal(PlaybackError::Other, msg)),
                                         ..Default::default()
                                     }));
                                 self.apply_effects(fx2, stop_deadline);
@@ -392,7 +420,6 @@ impl Player {
                         self.stopping.push(s.begin_stop(stop_deadline));
                     }
                 }
-                PlayerEffect::BackToLink => self.back_to_link = true,
             }
         }
     }
@@ -408,7 +435,8 @@ mod tests {
     use nac_video::decoder::{DecodedFrame, DecoderError};
 
     use super::playback::tests::{
-        RealTimeSink, ServerOpts, TONE_48K_TS, fast_timing, sample_item, spawn_server,
+        RealTimeSink, ServerOpts, TONE_48K_TS, fast_timing, reference_pcm, sample_item,
+        spawn_server,
     };
     use super::*;
 
@@ -966,15 +994,41 @@ mod tests {
 
     #[test]
     fn full_compressed_video_queue_skips_to_keyframe_without_stalling_sound() {
-        // 160 video frames in one segment (> 128 packet cap) with IDR every 20 frames;
+        // 12 segments × 12 × 36 KiB = 5.18 MiB of compressed H.264 AUs (> 4 MiB queue byte cap,
+        // each segment ~440 KiB with interleaved 0.5 s AAC) with IDR every 12 frames;
         // StrictCheckingDecoder fails if any non-keyframe gap is ever fed to it.
-        let big_seg = make_av_ts_with_opts(160, 20, 64, 0);
-        let srv = spawn_server(ServerOpts { segments: vec![big_seg], ..Default::default() });
+        let segs: Vec<Vec<u8>> = (0..12)
+            .map(|i| make_av_ts_with_opts(12, 12, 36 * 1024, (i as u64) * 500_000))
+            .collect();
+        let srv = spawn_server(ServerOpts { segments: segs, ..Default::default() });
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let rec_check = Arc::clone(&recorded);
         let fail = Arc::new(AtomicBool::new(false));
         let decoded_count = Arc::new(AtomicUsize::new(0));
         let dc_bg = Arc::clone(&decoded_count);
+        let max_pts_seen = Arc::new(AtomicU64::new(0));
+        let mp_bg = Arc::clone(&max_pts_seen);
+
+        struct TrackingStrictDecoder {
+            inner: StrictCheckingDecoder,
+            max_pts: Arc<AtomicU64>,
+        }
+        impl VideoDecoder for TrackingStrictDecoder {
+            fn decode(
+                &mut self,
+                au: &[u8],
+                pts_us: Option<u64>,
+                is_keyframe: bool,
+            ) -> Result<Vec<DecodedFrame>, DecoderError> {
+                if let Some(p) = pts_us {
+                    self.max_pts.fetch_max(p, Ordering::Relaxed);
+                }
+                self.inner.decode(au, pts_us, is_keyframe)
+            }
+            fn reset(&mut self) {
+                self.inner.reset();
+            }
+        }
 
         let sink_factory: SinkFactory = Arc::new(move |rate, _| {
             Ok(Box::new(RealTimeSink::with_speed(
@@ -985,10 +1039,13 @@ mod tests {
             )))
         });
         let dec_factory: DecoderFactory = Arc::new(move || {
-            Some(Box::new(StrictCheckingDecoder {
-                expected_seq: None,
-                decoded_count: Arc::clone(&dc_bg),
-                decode_delay: Duration::from_millis(5),
+            Some(Box::new(TrackingStrictDecoder {
+                inner: StrictCheckingDecoder {
+                    expected_seq: None,
+                    decoded_count: Arc::clone(&dc_bg),
+                    decode_delay: Duration::from_millis(25),
+                },
+                max_pts: Arc::clone(&mp_bg),
             }))
         });
 
@@ -1013,11 +1070,15 @@ mod tests {
             None,
         );
 
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut max_shown_pts = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             player.step();
             if let Some(true) = player.take_sound_request() {
                 player.on_sound(SoundNotice::Playing);
+            }
+            if let Some(p) = player.displayed_pts_us() {
+                max_shown_pts = max_shown_pts.max(p);
             }
             if matches!(player.state(), PlayerState::Idle) {
                 break;
@@ -1029,8 +1090,14 @@ mod tests {
         }
 
         assert!(matches!(player.state(), PlayerState::Idle));
-        assert!(rec_check.lock().unwrap().len() >= 40_000);
-        assert!(decoded_count.load(Ordering::Relaxed) >= 1);
+        assert!(rec_check.lock().unwrap().len() >= 100_000);
+        // Segment 10 starts at PTS 1.4 s + 5.0 s = 6.4 s (past the 4 MiB overflow).
+        assert!(
+            max_pts_seen.load(Ordering::Relaxed) >= 6_400_000,
+            "expected a picture from after the 4 MiB overflow (pts >= 6.4s), got {}",
+            max_pts_seen.load(Ordering::Relaxed)
+        );
+        assert!(max_shown_pts >= 6_400_000);
 
         player.shutdown(Instant::now() + Duration::from_secs(2));
         srv.done.store(true, Ordering::Release);
@@ -1175,6 +1242,570 @@ mod tests {
         assert!(
             post_uncover_pts > pre_cover_pts,
             "post-uncover picture ({post_uncover_pts}) must be newer than pre-cover ({pre_cover_pts})"
+        );
+
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn stuck_pulseaudio_sink_fails_even_while_video_is_waiting() {
+        struct StuckSink;
+        impl AudioSink for StuckSink {
+            fn cork(&mut self, _: bool) -> Result<(), nac_video::audio::AudioError> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), nac_video::audio::AudioError> {
+                Ok(())
+            }
+            fn writable_bytes(&self) -> Result<usize, nac_video::audio::AudioError> {
+                Ok(0)
+            }
+            fn write_pcm(
+                &mut self,
+                _: &[i16],
+                _: Option<u64>,
+            ) -> Result<(), nac_video::audio::AudioError> {
+                Ok(())
+            }
+            fn clock_sample(&self) -> Option<nac_video::audio::AudioClockSample> {
+                None
+            }
+        }
+
+        let av_ts = make_av_ts(12);
+        let srv = spawn_server(ServerOpts { segments: vec![av_ts; 4], ..Default::default() });
+        let decoded_count = Arc::new(AtomicUsize::new(0));
+        let dc_bg = Arc::clone(&decoded_count);
+        let mut timing = fast_timing();
+        timing.sink_stall_limit = Duration::from_millis(120);
+
+        let sink_factory: SinkFactory = Arc::new(|_, _| Ok(Box::new(StuckSink)));
+        let dec_factory: DecoderFactory = Arc::new(move || {
+            Some(Box::new(StrictCheckingDecoder {
+                expected_seq: None,
+                decoded_count: Arc::clone(&dc_bg),
+                decode_delay: Duration::from_millis(15),
+            }))
+        });
+
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            timing,
+            sink_factory,
+            dec_factory,
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.on_picture_visible(true);
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            player.step();
+            if let Some(true) = player.take_sound_request() {
+                player.on_sound(SoundNotice::Playing);
+            }
+            if matches!(player.state(), PlayerState::Stopped { error: Some(_) }) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            matches!(player.state(), PlayerState::Stopped { error: Some(_) }),
+            "stuck PulseAudio must fail even while video frames are waiting"
+        );
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn paused_seek_preview_waits_for_frame_and_stops_at_byte_limit() {
+        // Part 1: decoder needs 4 input AUs before outputting its first frame on paused seek.
+        struct DelayedPreviewDecoder {
+            needed: usize,
+            fed: Arc<AtomicUsize>,
+        }
+        impl VideoDecoder for DelayedPreviewDecoder {
+            fn decode(
+                &mut self,
+                _: &[u8],
+                pts_us: Option<u64>,
+                _: bool,
+            ) -> Result<Vec<DecodedFrame>, DecoderError> {
+                let n = self.fed.fetch_add(1, Ordering::Relaxed) + 1;
+                if n < self.needed {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![DecodedFrame {
+                    pts_us,
+                    frame: Nv12Frame {
+                        id: 0,
+                        y: Arc::from(vec![16u8; 16 * 16]),
+                        uv: Arc::from(vec![128u8; 16 * 8]),
+                        stride: 16,
+                        coded_height: 16,
+                        crop: (0, 0, 16, 16),
+                        dest: (0, 0, 16, 16),
+                        color_space: Nv12ColorSpace::Bt709,
+                    },
+                }])
+            }
+            fn reset(&mut self) {
+                self.fed.store(0, Ordering::Relaxed);
+            }
+        }
+
+        let seg = make_av_ts(12);
+        let srv = spawn_server(ServerOpts { segments: vec![seg; 4], ..Default::default() });
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let fed = Arc::new(AtomicUsize::new(0));
+        let fed_bg = Arc::clone(&fed);
+
+        let sink_factory: SinkFactory = Arc::new(move |rate, _| {
+            Ok(Box::new(RealTimeSink::with_speed(
+                rate,
+                Arc::clone(&recorded),
+                Arc::clone(&fail),
+                1,
+            )))
+        });
+        let dec_factory: DecoderFactory = Arc::new(move || {
+            Some(Box::new(DelayedPreviewDecoder { needed: 4, fed: Arc::clone(&fed_bg) }))
+        });
+
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            fast_timing(),
+            sink_factory,
+            dec_factory,
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.on_picture_visible(true);
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && player.current_video_frame().is_none() {
+            player.step();
+            if let Some(true) = player.take_sound_request() {
+                player.on_sound(SoundNotice::Playing);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let before_id = player.current_video_frame().expect("initial frame").id;
+
+        // Pause, then seek: must keep feeding until the 4th AU produces a NEW preview frame!
+        player.pause();
+        player.seek(30_000);
+        let seek_dl = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < seek_dl {
+            player.step();
+            if player.current_video_frame().is_some_and(|f| f.id > before_id) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            player.current_video_frame().is_some_and(|f| f.id > before_id),
+            "paused seek must keep feeding AUs until decoder outputs a preview frame"
+        );
+        assert!(fed.load(Ordering::Relaxed) >= 4);
+
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+
+        // Part 2: audio-only stream (no video ever arrives) on paused seek must stop at the
+        // preview cap instead of draining all 100 segments.
+        let srv2 = spawn_server(ServerOpts {
+            segments: vec![TONE_48K_TS.to_vec(); 100],
+            ..Default::default()
+        });
+        let rec2 = Arc::new(Mutex::new(Vec::new()));
+        let fail2 = Arc::new(AtomicBool::new(false));
+        let fed2 = Arc::new(AtomicUsize::new(0));
+        let fed2_bg = Arc::clone(&fed2);
+        let sf2: SinkFactory = Arc::new(move |rate, _| {
+            Ok(Box::new(RealTimeSink::with_speed(rate, Arc::clone(&rec2), Arc::clone(&fail2), 1)))
+        });
+        let df2: DecoderFactory = Arc::new(move || {
+            Some(Box::new(DelayedPreviewDecoder { needed: usize::MAX, fed: Arc::clone(&fed2_bg) }))
+        });
+        let mut p2 = Player::with_factories(
+            Config::default().with_root_store(srv2.roots.clone()),
+            fast_timing(),
+            sf2,
+            df2,
+        );
+        p2.on_safety(SafetyGate { safe: true, reason: None });
+        p2.on_picture_visible(true);
+        p2.start(
+            PlexTarget {
+                base_url: srv2.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+        let dl2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl2 {
+            p2.step();
+            if let Some(true) = p2.take_sound_request() {
+                p2.on_sound(SoundNotice::Playing);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        p2.pause();
+        p2.seek(10_000);
+        for _ in 0..40 {
+            p2.step();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(p2.state(), PlayerState::Active(_)), "must stay paused cleanly");
+        let peak_pcm = p2.current.as_ref().map_or(0, PlaybackSession::preview_pcm_peak);
+        // 4 s stereo @ 48 kHz = 384_000 samples cap (+ at most one 64 KiB slice / segment overshoot).
+        assert!(peak_pcm > 0, "paused-seek preview must decode at least one slice");
+        assert!(
+            peak_pcm <= 48_000 * 2 * 5,
+            "paused-seek preview decoded {peak_pcm} PCM samples (must stop at ~4 s cap, not all 100 segments)"
+        );
+        p2.shutdown(Instant::now() + Duration::from_secs(2));
+        srv2.done.store(true, Ordering::Release);
+        srv2.handle.join().unwrap();
+    }
+
+    #[test]
+    fn sound_ask_timeout_fails_with_audio_error() {
+        let srv = spawn_server(ServerOpts::default());
+        let rec = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let sink_factory: SinkFactory = Arc::new(move |rate, _| {
+            Ok(Box::new(RealTimeSink::with_speed(rate, Arc::clone(&rec), Arc::clone(&fail), 1)))
+        });
+        let dec_factory: DecoderFactory = Arc::new(|| None);
+        let mut timing = fast_timing();
+        timing.sound_ask_timeout = Duration::from_millis(120);
+
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            timing,
+            sink_factory,
+            dec_factory,
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+
+        // Intentionally never answer `take_sound_request()` (simulating an older launcher).
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            player.step();
+            if matches!(player.state(), PlayerState::Stopped { .. }) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            *player.state(),
+            PlayerState::Stopped { error: Some(PlaybackError::Audio) },
+            "unanswered SOUND ON must fail cleanly after timeout"
+        );
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn eof_waits_for_sink_buffered_duration_drain() {
+        use nac_video::audio::{AudioClockSample, AudioError};
+        // Sink reports non-zero buffered duration until released by the test, proving EOF
+        // does not fire while PulseAudio still holds unplayed audio, then finishes promptly
+        // once `buffered_duration()` reaches zero.
+        struct HoldingSink {
+            hold: Arc<AtomicBool>,
+        }
+        impl AudioSink for HoldingSink {
+            fn cork(&mut self, _: bool) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn writable_bytes(&self) -> Result<usize, AudioError> {
+                Ok(64 * 1024)
+            }
+            fn write_pcm(&mut self, _: &[i16], _: Option<u64>) -> Result<(), AudioError> {
+                Ok(())
+            }
+            fn clock_sample(&self) -> Option<AudioClockSample> {
+                Some(AudioClockSample { pts_us: 0, at: Instant::now() })
+            }
+            fn buffered_duration(&self) -> Duration {
+                if self.hold.load(Ordering::Acquire) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::ZERO
+                }
+            }
+        }
+
+        let srv = spawn_server(ServerOpts::default());
+        let hold = Arc::new(AtomicBool::new(true));
+        let hold_bg = Arc::clone(&hold);
+        let sink_factory: SinkFactory =
+            Arc::new(move |_, _| Ok(Box::new(HoldingSink { hold: Arc::clone(&hold_bg) })));
+        let dec_factory: DecoderFactory = Arc::new(|| None);
+        let mut timing = fast_timing();
+        timing.eof_drain = Duration::from_secs(2);
+
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            timing,
+            sink_factory,
+            dec_factory,
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(250) {
+            player.step();
+            if let Some(true) = player.take_sound_request() {
+                player.on_sound(SoundNotice::Playing);
+            }
+            assert!(
+                !matches!(player.state(), PlayerState::Idle),
+                "must not end at EOF while sink.buffered_duration() > 0"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        hold.store(false, Ordering::Release);
+        let released_at = Instant::now();
+        let dl = released_at + Duration::from_millis(300);
+        while Instant::now() < dl {
+            player.step();
+            if matches!(player.state(), PlayerState::Idle) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(player.state(), PlayerState::Idle),
+            "must end within 300 ms once sink.buffered_duration() reaches zero"
+        );
+
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn restart_after_404_drops_in_flight_segment_and_reanchors_pts() {
+        // Initial stream starts at PTS ~1.4 s; segment 1 returns 404 once; restarted stream
+        // starts at PTS ~0.0 s (different base!) and must keep position_ms monotonic without
+        // replaying buffered segments twice.
+        let init_seg = make_av_ts_with_opts(12, 12, 64, 5_000_000);
+        let restart_seg = make_av_ts_with_opts(12, 12, 64, 0);
+        let srv = spawn_server(ServerOpts {
+            segments: vec![init_seg; 3],
+            fail_seg1_404_once: true,
+            restart_segments: Some(vec![restart_seg]),
+            ..Default::default()
+        });
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_check = Arc::clone(&recorded);
+        let fail = Arc::new(AtomicBool::new(false));
+        let sink_factory: SinkFactory = Arc::new(move |rate, _| {
+            Ok(Box::new(RealTimeSink::with_speed(
+                rate,
+                Arc::clone(&recorded),
+                Arc::clone(&fail),
+                10,
+            )))
+        });
+        let dec_factory: DecoderFactory = Arc::new(|| None);
+
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            fast_timing(),
+            sink_factory,
+            dec_factory,
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.on_picture_visible(true);
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            10_000,
+            None,
+        );
+
+        let mut max_pos = 10_000u64;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            player.step();
+            if let Some(true) = player.take_sound_request() {
+                player.on_sound(SoundNotice::Playing);
+            }
+            let pos = player.position_ms();
+            assert!(
+                pos + 50 >= max_pos,
+                "position_ms must not jump backwards after 404 restart ({pos} < {max_pos})"
+            );
+            max_pos = max_pos.max(pos);
+            if matches!(player.state(), PlayerState::Idle) {
+                break;
+            }
+            if let PlayerState::Stopped { error: Some(e) } = player.state() {
+                panic!("404 restart failed: {e}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(matches!(player.state(), PlayerState::Idle));
+        assert!(srv.playlist_hits.load(Ordering::Relaxed) >= 2, "must have restarted session");
+        // At most 2 segments (seg 0 + restarted seg 0), never 4!
+        let one_seg_samples = reference_pcm(TONE_48K_TS).len();
+        assert!(
+            rec_check.lock().unwrap().len() <= one_seg_samples * 2 + 4096,
+            "restarted stream must not replay already-buffered segments"
+        );
+
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn player_assigns_monotonic_frame_ids_across_sessions() {
+        // Decoder always emits id = 0; Player must assign strictly increasing unique IDs even
+        // across separate sessions.
+        struct ZeroIdDecoder;
+        impl VideoDecoder for ZeroIdDecoder {
+            fn decode(
+                &mut self,
+                _: &[u8],
+                pts_us: Option<u64>,
+                is_keyframe: bool,
+            ) -> Result<Vec<DecodedFrame>, DecoderError> {
+                if !is_keyframe {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![DecodedFrame {
+                    pts_us,
+                    frame: Nv12Frame {
+                        id: 0,
+                        y: Arc::from(vec![16u8; 16 * 16]),
+                        uv: Arc::from(vec![128u8; 16 * 8]),
+                        stride: 16,
+                        coded_height: 16,
+                        crop: (0, 0, 16, 16),
+                        dest: (0, 0, 16, 16),
+                        color_space: Nv12ColorSpace::Bt709,
+                    },
+                }])
+            }
+            fn reset(&mut self) {}
+        }
+
+        let seg = make_av_ts(12);
+        let srv = spawn_server(ServerOpts { segments: vec![seg; 2], ..Default::default() });
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let fail = Arc::new(AtomicBool::new(false));
+        let sink_factory: SinkFactory = Arc::new(move |rate, _| {
+            Ok(Box::new(RealTimeSink::with_speed(
+                rate,
+                Arc::clone(&recorded),
+                Arc::clone(&fail),
+                1,
+            )))
+        });
+        let dec_factory: DecoderFactory = Arc::new(|| Some(Box::new(ZeroIdDecoder)));
+
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            fast_timing(),
+            sink_factory,
+            dec_factory,
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.on_picture_visible(true);
+
+        let mut run_once = || -> u64 {
+            player.start(
+                PlexTarget {
+                    base_url: srv.base_url.clone(),
+                    token: "tok".into(),
+                    client_id: "cid".into(),
+                },
+                sample_item(),
+                0,
+                None,
+            );
+            let dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < dl && player.current_video_frame().is_none() {
+                player.step();
+                if let Some(true) = player.take_sound_request() {
+                    player.on_sound(SoundNotice::Playing);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let id = player.current_video_frame().expect("frame").id;
+            player.stop();
+            id
+        };
+
+        let id1 = run_once();
+        let id2 = run_once();
+        assert!(
+            id1 > 0 && id2 > id1,
+            "Player must assign monotonic IDs across sessions ({id1} -> {id2})"
         );
 
         player.shutdown(Instant::now() + Duration::from_secs(2));

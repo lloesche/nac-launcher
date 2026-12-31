@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::playback::{SharedControl, TokenRefresher, WorkerTiming};
 use super::queue::{FETCH_LOW_WATER_BYTES, StreamQueue};
-use super::state::SessionError;
+use super::state::{PlaybackError, SessionError};
 use super::stream::{MediaPlaylist, PlayItem, PlexStream, StreamError, TimelineState};
 
 struct OutageTracker {
@@ -39,17 +39,23 @@ impl OutageTracker {
 
 fn try_refresh_on_401(
     stream: &mut PlexStream,
+    control: &SharedControl,
     refresh_token: &Option<TokenRefresher>,
     refreshed_once: &mut bool,
+    media_url: &mut Option<String>,
+    playlist: &mut Option<MediaPlaylist>,
 ) -> bool {
     if *refreshed_once {
         return false;
     }
     *refreshed_once = true;
     if let Some(cb) = refresh_token
-        && let Some(new_tok) = cb()
+        && let Some(route) = cb(&control.stop)
     {
-        stream.set_token(new_tok);
+        if stream.set_route(route.base_url, route.token) {
+            *media_url = None;
+            *playlist = None;
+        }
         return true;
     }
     false
@@ -127,14 +133,21 @@ pub(crate) fn run_stream_worker(
                     break;
                 }
                 Err(StreamError::Unauthorized) => {
-                    if try_refresh_on_401(&mut stream, &refresh_token, &mut refreshed_401) {
+                    if try_refresh_on_401(
+                        &mut stream,
+                        &control,
+                        &refresh_token,
+                        &mut refreshed_401,
+                        &mut media_url,
+                        &mut playlist,
+                    ) {
                         continue;
                     }
                     control.set_error(SessionError::Unauthorized);
                     break;
                 }
                 Err(StreamError::Refused(m)) => {
-                    control.set_error(SessionError::Fatal(m));
+                    control.set_error(SessionError::Fatal(PlaybackError::ServerRefused, m));
                     break;
                 }
                 Err(err) => {
@@ -179,6 +192,9 @@ pub(crate) fn run_stream_worker(
                     break;
                 }
                 Err(StreamError::SessionGone) => {
+                    if control.seek_request.lock().unwrap().is_some() {
+                        continue;
+                    }
                     // Rate-limited restart bounded by the 60 s outage budget (never spin on 404/410).
                     if !backoff_or_fail(
                         &control,
@@ -188,6 +204,9 @@ pub(crate) fn run_stream_worker(
                         StreamError::SessionGone,
                     ) {
                         break;
+                    }
+                    if control.seek_request.lock().unwrap().is_some() {
+                        continue;
                     }
                     restart_session(
                         &mut stream,
@@ -203,14 +222,21 @@ pub(crate) fn run_stream_worker(
                     continue;
                 }
                 Err(StreamError::Unauthorized) => {
-                    if try_refresh_on_401(&mut stream, &refresh_token, &mut refreshed_401) {
+                    if try_refresh_on_401(
+                        &mut stream,
+                        &control,
+                        &refresh_token,
+                        &mut refreshed_401,
+                        &mut media_url,
+                        &mut playlist,
+                    ) {
                         continue;
                     }
                     control.set_error(SessionError::Unauthorized);
                     break;
                 }
                 Err(StreamError::Playlist(m)) => {
-                    control.set_error(SessionError::Fatal(m));
+                    control.set_error(SessionError::Fatal(PlaybackError::ServerRefused, m));
                     break;
                 }
                 Err(err) => {
@@ -239,6 +265,9 @@ pub(crate) fn run_stream_worker(
                     break;
                 }
                 Err(StreamError::SessionGone) => {
+                    if control.seek_request.lock().unwrap().is_some() {
+                        continue;
+                    }
                     if !backoff_or_fail(
                         &control,
                         &mut outage,
@@ -247,6 +276,9 @@ pub(crate) fn run_stream_worker(
                         StreamError::SessionGone,
                     ) {
                         break;
+                    }
+                    if control.seek_request.lock().unwrap().is_some() {
+                        continue;
                     }
                     restart_session(
                         &mut stream,
@@ -261,7 +293,14 @@ pub(crate) fn run_stream_worker(
                     );
                 }
                 Err(StreamError::Unauthorized) => {
-                    if try_refresh_on_401(&mut stream, &refresh_token, &mut refreshed_401) {
+                    if try_refresh_on_401(
+                        &mut stream,
+                        &control,
+                        &refresh_token,
+                        &mut refreshed_401,
+                        &mut media_url,
+                        &mut playlist,
+                    ) {
                         continue;
                     }
                     control.set_error(SessionError::Unauthorized);
@@ -277,7 +316,10 @@ pub(crate) fn run_stream_worker(
             fetched_all = true;
             queue.set_eof();
         } else if last_new_seg.elapsed() >= timing.stagnation_limit {
-            control.set_error(SessionError::Fatal("playlist stopped advancing".into()));
+            control.set_error(SessionError::Fatal(
+                PlaybackError::Connection,
+                "playlist stopped advancing".into(),
+            ));
             break;
         } else {
             control.wait_retry(timing.playlist_poll);
@@ -301,9 +343,9 @@ fn restart_session(
     last_new_seg: &mut Instant,
 ) {
     queue.clear();
+    *current_offset_ms = control.request_restart();
     *restart_seq += 1;
     stream.set_session_id(format!("drivein-re-{}-{}", std::process::id(), *restart_seq));
-    *current_offset_ms = control.position_ms.load(Ordering::Acquire);
     *media_url = None;
     *playlist = None;
     *next_seg = 0;
@@ -319,7 +361,7 @@ fn backoff_or_fail(
 ) -> bool {
     let rem = outage.on_error(control.user_paused.load(Ordering::Acquire), timing.outage_limit);
     if rem.is_zero() {
-        control.set_error(SessionError::Fatal(err.to_string()));
+        control.set_error(SessionError::Fatal(PlaybackError::Connection, err.to_string()));
         return false;
     }
     control.wait_retry((*retry_delay).min(rem));

@@ -37,13 +37,42 @@ impl SafetyGate {
     }
 }
 
+/// User-facing failure category for [`PlayerState::Stopped`].
+///
+/// Internal details (PulseAudio, HTTP, or decoder diagnostics) are logged separately and never
+/// shown directly on the head-unit screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaybackError {
+    Connection,
+    ServerRefused,
+    Audio,
+    Other,
+}
+
+impl PlaybackError {
+    pub const fn user_message(self) -> &'static str {
+        match self {
+            Self::Connection => "Connection lost.",
+            Self::ServerRefused => "The server couldn't play this film on this device.",
+            Self::Audio => "Couldn't switch sound to this film.",
+            Self::Other => "Couldn't play this film.",
+        }
+    }
+}
+
+impl std::fmt::Display for PlaybackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.user_message())
+    }
+}
+
 /// Terminal error reported by the active [`super::playback::PlaybackSession`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionError {
     /// Server rejected the token (even after a one-time refresh).
     Unauthorized,
-    /// Unrecoverable network, playlist, audio, or decoder failure.
-    Fatal(String),
+    /// Unrecoverable network, playlist, audio, or decoder failure (category + log detail).
+    Fatal(PlaybackError, String),
 }
 
 /// Point-in-time snapshot polled from the active [`super::playback::PlaybackSession`].
@@ -132,7 +161,7 @@ pub enum ActiveLabel {
 pub enum PlayerState {
     Idle,
     Active(ActiveState),
-    Stopped { error: Option<String> },
+    Stopped { error: Option<PlaybackError> },
 }
 
 /// Events fed into [`PlayerMachine::handle`].
@@ -172,7 +201,6 @@ pub enum PlayerEffect {
         offset_ms: u64,
     },
     StopSession,
-    BackToLink,
 }
 
 /// Pure state machine coordinating sound ownership, safety gate, and workers.
@@ -219,8 +247,9 @@ impl PlayerMachine {
                     if !different_film {
                         out.push(PlayerEffect::DropPicture);
                     }
-                    self.state =
-                        PlayerState::Stopped { error: self.gate.reason.map(str::to_owned) };
+                    self.current_item_key = Some(item_key);
+                    self.position_ms = offset_ms;
+                    self.state = PlayerState::Stopped { error: None };
                     return out;
                 }
                 if let PlayerState::Active(prev) = self.state {
@@ -263,18 +292,22 @@ impl PlayerMachine {
                 };
                 self.position_ms = status.position_ms;
                 if let Some(err) = status.error {
-                    match err {
+                    let kind = match err {
                         SessionError::Unauthorized => {
-                            out.push(PlayerEffect::DropPicture);
-                            self.tear_down_active(prev, &mut out);
-                            self.state = PlayerState::Idle;
-                            out.push(PlayerEffect::BackToLink);
+                            nac_app::runtime::log(format_args!(
+                                "drive-in: playback unauthorized after token refresh"
+                            ));
+                            PlaybackError::ServerRefused
                         }
-                        SessionError::Fatal(msg) => {
-                            self.tear_down_active(prev, &mut out);
-                            self.state = PlayerState::Stopped { error: Some(msg) };
+                        SessionError::Fatal(kind, detail) => {
+                            nac_app::runtime::log(format_args!(
+                                "drive-in: playback failed ({kind:?}): {detail}"
+                            ));
+                            kind
                         }
-                    }
+                    };
+                    self.tear_down_active(prev, &mut out);
+                    self.state = PlayerState::Stopped { error: Some(kind) };
                     return out;
                 }
                 if status.ended {

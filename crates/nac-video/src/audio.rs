@@ -401,8 +401,10 @@ mod pulse {
         stream: *mut c_void,
         stream_connected: bool,
         sample_rate: u32,
-        /// Total audio duration written into PulseAudio since open or last `flush()`.
-        written_us: u64,
+        /// Microsecond base captured on `flush()` so frame-based accounting starts fresh.
+        written_base_us: u64,
+        /// Exact stereo frames written since `written_base_us` (avoids 44.1 kHz truncation drift).
+        written_frames: u64,
         /// `(pts_us, written_us_at_anchor)` updated on first PTS and on PTS jumps (> 200 ms).
         clock_anchor: Option<(u64, u64)>,
         last_written_pts_us: Option<u64>,
@@ -426,7 +428,8 @@ mod pulse {
                 stream: ptr::null_mut(),
                 stream_connected: false,
                 sample_rate: sample_rate.max(1),
-                written_us: 0,
+                written_base_us: 0,
+                written_frames: 0,
                 clock_anchor: None,
                 last_written_pts_us: None,
             };
@@ -600,11 +603,18 @@ mod pulse {
             }
         }
 
+        fn written_us(&self) -> u64 {
+            let delta = (u128::from(self.written_frames).saturating_mul(1_000_000)
+                / u128::from(self.sample_rate)) as u64;
+            self.written_base_us.saturating_add(delta)
+        }
+
         /// Drops buffered audio inside PulseAudio (used on seek so stale audio does not play out)
         /// and resets the PTS anchor to the current stream position.
         pub fn flush(&mut self) -> Result<(), AudioError> {
-            let pa_now = self.raw_stream_time_us().unwrap_or(self.written_us);
-            self.written_us = pa_now;
+            let pa_now = self.raw_stream_time_us().unwrap_or_else(|| self.written_us());
+            self.written_base_us = pa_now;
+            self.written_frames = 0;
             self.clock_anchor = None;
             self.last_written_pts_us = None;
             // SAFETY: stream is valid and mainloop is locked.
@@ -630,15 +640,15 @@ mod pulse {
             samples: &[i16],
             pts_us: Option<u64>,
         ) -> Result<(), AudioError> {
-            let frame_us =
-                ((samples.len() / 2) as u64).saturating_mul(1_000_000) / (self.sample_rate as u64);
+            let frames = (samples.len() / 2) as u64;
+            let frame_us = frames.saturating_mul(1_000_000) / u64::from(self.sample_rate);
             if let Some(p) = pts_us {
                 let jumped = match self.last_written_pts_us {
                     None => true,
                     Some(prev) => p.abs_diff(prev) > 200_000,
                 };
                 if jumped || self.clock_anchor.is_none() {
-                    self.clock_anchor = Some((p, self.written_us));
+                    self.clock_anchor = Some((p, self.written_us()));
                 }
                 self.last_written_pts_us = Some(p.saturating_add(frame_us));
             }
@@ -663,7 +673,7 @@ mod pulse {
             if rc < 0 {
                 Err(AudioError::Pulse(format!("pa_stream_write failed: {rc}")))
             } else {
-                self.written_us = self.written_us.saturating_add(frame_us);
+                self.written_frames = self.written_frames.saturating_add(frames);
                 Ok(())
             }
         }
@@ -686,6 +696,14 @@ mod pulse {
             let pa_now = self.raw_stream_time_us()?;
             let pts_us = anchor_pts.saturating_add(pa_now.saturating_sub(anchor_written));
             Some(AudioClockSample { pts_us, at: Instant::now() })
+        }
+
+        /// Returns the remaining unplayed audio duration currently buffered in PulseAudio.
+        pub fn buffered_duration(&self) -> std::time::Duration {
+            let Some(pa_now) = self.raw_stream_time_us() else {
+                return std::time::Duration::ZERO;
+            };
+            std::time::Duration::from_micros(self.written_us().saturating_sub(pa_now))
         }
     }
 
@@ -752,6 +770,10 @@ impl PulseOutput {
 
     pub fn clock_sample(&self) -> Option<AudioClockSample> {
         None
+    }
+
+    pub fn buffered_duration(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
     }
 }
 

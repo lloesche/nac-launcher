@@ -154,9 +154,13 @@ impl PlexStream {
         Self { client, target, session_id, stop }
     }
 
-    /// Updates the Plex token after a mid-film 401 refresh.
-    pub fn set_token(&mut self, token: String) {
+    /// Updates the server base URL and Plex token after a mid-film 401 refresh.
+    /// Returns `true` if the server base URL changed.
+    pub fn set_route(&mut self, base_url: String, token: String) -> bool {
+        let changed = self.target.base_url.trim_end_matches('/') != base_url.trim_end_matches('/');
+        self.target.base_url = base_url;
         self.target.token = token;
+        changed
     }
 
     /// Replaces the Plex transcode session ID (used on in-session seek).
