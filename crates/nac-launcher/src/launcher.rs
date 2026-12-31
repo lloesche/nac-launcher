@@ -344,6 +344,10 @@ impl Launcher {
         self.visible
     }
 
+    pub fn is_booted(&self) -> bool {
+        self.memory.booted
+    }
+
     /// Returns how often the shell should poll systemd for unit snapshots.
     pub fn unit_poll_interval(&self) -> Duration {
         if self.visible

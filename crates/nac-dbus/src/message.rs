@@ -8,6 +8,9 @@ pub(crate) const METHOD_RETURN: u8 = 2;
 pub(crate) const ERROR: u8 = 3;
 pub(crate) const SIGNAL: u8 = 4;
 
+/// D-Bus header flag: do not auto-start a service that is not already running.
+pub(crate) const NO_AUTO_START: u8 = 0x02;
+
 /// Fixed header prefix: endianness, type, flags, version, body_len, serial, fields_len.
 pub(crate) const FIXED_LEN: usize = 16;
 
@@ -40,10 +43,12 @@ pub(crate) struct RawMessage {
 /// Outgoing message header fields for [`encode_message`].
 pub(crate) struct Header<'a> {
     pub kind: u8,
+    pub flags: u8,
     pub serial: Serial,
     pub path: Option<&'a str>,
     pub interface: Option<&'a str>,
     pub member: Option<&'a str>,
+    pub error_name: Option<&'a str>,
     pub reply_to: Option<Serial>,
     pub destination: Option<&'a str>,
 }
@@ -52,10 +57,12 @@ impl<'a> Header<'a> {
     pub(crate) fn new(kind: u8, serial: Serial) -> Self {
         Self {
             kind,
+            flags: 0,
             serial,
             path: None,
             interface: None,
             member: None,
+            error_name: None,
             reply_to: None,
             destination: None,
         }
@@ -236,6 +243,15 @@ pub(crate) fn encode_message(hdr: &Header<'_>, body: &Body) -> Result<Vec<u8>, E
             Ok(())
         })?;
     }
+    if let Some(error_name) = hdr.error_name {
+        if error_name.is_empty() {
+            return Err(Error::Protocol("empty error name"));
+        }
+        push_header(&mut fields, field::ERROR_NAME, "s", |v| {
+            v.string(error_name)?;
+            Ok(())
+        })?;
+    }
     if let Some(reply_to) = hdr.reply_to {
         push_header(&mut fields, field::REPLY_SERIAL, "u", |v| {
             v.uint32(reply_to.0);
@@ -265,7 +281,7 @@ pub(crate) fn encode_message(hdr: &Header<'_>, body: &Body) -> Result<Vec<u8>, E
         return Err(Error::Protocol("message exceeds maximum size"));
     }
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&[b'l', hdr.kind, 0, 1]);
+    out.extend_from_slice(&[b'l', hdr.kind, hdr.flags, 1]);
     out.extend_from_slice(&(body.bytes().len() as u32).to_le_bytes());
     out.extend_from_slice(&hdr.serial.0.to_le_bytes());
     out.extend_from_slice(&(fields.bytes().len() as u32).to_le_bytes());

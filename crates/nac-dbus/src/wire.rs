@@ -82,6 +82,14 @@ impl Body {
         self
     }
 
+    /// Appends a D-Bus signed 16-bit integer (`n`).
+    pub fn int16(&mut self, value: i16) -> &mut Self {
+        self.align(2);
+        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.signature.push('n');
+        self
+    }
+
     /// Appends a D-Bus unsigned 16-bit integer (`q`).
     pub fn uint16(&mut self, value: u16) -> &mut Self {
         self.align(2);
@@ -375,6 +383,20 @@ impl<'a> Reader<'a> {
             1 => Ok(true),
             _ => Err(Error::Protocol("invalid boolean value")),
         }
+    }
+
+    /// Reads a D-Bus signed 16-bit integer (`n`).
+    pub fn int16(&mut self) -> Result<i16, Error> {
+        self.align(2)?;
+        let raw = self.take(2)?;
+        Ok(i16::from_le_bytes([raw[0], raw[1]]))
+    }
+
+    /// Reads a D-Bus unsigned 16-bit integer (`q`).
+    pub fn uint16(&mut self) -> Result<u16, Error> {
+        self.align(2)?;
+        let raw = self.take(2)?;
+        Ok(u16::from_le_bytes([raw[0], raw[1]]))
     }
 
     /// Reads a D-Bus signed 32-bit integer (`i`).

@@ -87,6 +87,29 @@ its own Wayland surface before sending `SHOW`, the app destroys its surface (and
 worker to confirm hidden) before replying `RELEASED`, and if an app crashes (socket EOF) or hangs
 on `RELEASE` (2 s timeout) the launcher stops a hung app and reclaims the touchscreen by itself.
 
+Sound ownership uses the same `/run/nac-launcher/window.sock` channel (`SOUND ON` / `SOUND OFF`
+from app to launcher; `SOUND PLAYING` / `SOUND PAUSED` / `SOUND LOST` from launcher to app). The
+launcher queues for `com.contiautomotive.internet` on the system bus (following `NameAcquired` and
+`NameLost`), waits until the unit has booted before contacting `AudioManager`, addresses
+`AudioManager` only by its current unique bus name with `NO_AUTO_START` and at most one call in
+flight, answers `GetSources` and `AsyncSetSourceState`, and treats `GetListMainConnections` as the
+single source of truth (`CS_CONNECTED` -> `SOUND PLAYING`, `CS_SUSPENDED` -> `SOUND PAUSED` while
+keeping the app wanted, absent -> `SOUND LOST`). At most one `AudioManager.Connect(54, 1)` is sent
+per `SOUND ON`; if source 54 disappears before reaching `CS_CONNECTED` (for example because the user
+picked the radio again), the app receives `SOUND LOST` without stealing sound back. When a second
+app requests `SOUND ON`, the newest app wins: the first receives `SOUND LOST` and ownership
+transfers to the second without disconnecting `AudioManager`. When nobody wants sound, any remaining
+source 54 is disconnected with growing pauses between rounds after the first so the radio returns.
+
+App contract for PulseAudio playback: `AudioManager` only completes `SRC_INTERNET_STEREO` once it
+finds a matching PulseAudio client, and it matches the *client's* property list rather than the
+stream's. An app therefore sets `application.process.binary=internet` on its PulseAudio context
+before connecting, opens its stream paused (corked), then sends `SOUND ON`, and uncorks the stream
+only after receiving `SOUND PLAYING`. On `SOUND PAUSED` or `SOUND LOST`, the app corks its stream;
+after `SOUND LOST`, it must never send `SOUND ON` again automatically, only when the user chooses
+to resume. Sending `SOUND ON` without a matching PulseAudio stream ends in `SOUND LOST` after the
+3 s connect timeout and restores the radio.
+
 ## The library
 
 ### The loop
@@ -459,6 +482,11 @@ binary copied to `/tmp` over SSH and removed on exit) and the unit bundle (`laun
 | the firmware isn't 21.08.90.52 | the page says so, and no app starts |
 | the unit shuts down (the file above, or the portal's `sgnShutDown`) | the launcher tells systemd to stop the apps and exits, within a second |
 | the launcher alone is stopped (SIGTERM) | it exits, and the apps run on |
+| an app holding sound crashes (`kill -9`) | the launcher sees socket EOF, disconnects source 54, and the radio returns |
+| the launcher crashes while an app holds sound | the app sees socket EOF; the restarted launcher checks `GetListMainConnections` and disconnects orphan source 54 so the radio returns |
+| a phone call or ringtone suspends sound | the launcher passes `SOUND PAUSED` without disconnecting and sends `SOUND PLAYING` when `AudioManager` resumes it (or disconnects if the app leaves while paused) |
+| the user switches to the radio or another main source | `AudioManager` drops source 54 and the launcher sends `SOUND LOST` |
+| `AudioManager` restarts or is absent | the launcher drops stale calls, sends `SOUND LOST`, stays idle without polling while no owner exists, and talks only to the new unique bus name with `NO_AUTO_START` |
 
 ## Tests
 

@@ -46,21 +46,43 @@ pub fn is_valid_app_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Sound state notice sent from `nac-launcher` to an app over `/run/nac-launcher/window.sock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundNotice {
+    Playing,
+    Paused,
+    Lost,
+}
+
 /// Message sent from `nac-launcher` to a windowed app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerMsg {
     Show,
     Release,
     Covered(bool),
+    SoundPlaying,
+    SoundPaused,
+    SoundLost,
 }
 
 impl ServerMsg {
+    pub fn from_sound(notice: SoundNotice) -> Self {
+        match notice {
+            SoundNotice::Playing => Self::SoundPlaying,
+            SoundNotice::Paused => Self::SoundPaused,
+            SoundNotice::Lost => Self::SoundLost,
+        }
+    }
+
     pub fn encode(self) -> &'static [u8] {
         match self {
             Self::Show => b"SHOW\n",
             Self::Release => b"RELEASE\n",
             Self::Covered(true) => b"COVERED 1\n",
             Self::Covered(false) => b"COVERED 0\n",
+            Self::SoundPlaying => b"SOUND PLAYING\n",
+            Self::SoundPaused => b"SOUND PAUSED\n",
+            Self::SoundLost => b"SOUND LOST\n",
         }
     }
 
@@ -70,6 +92,9 @@ impl ServerMsg {
             "RELEASE" => Some(Self::Release),
             "COVERED 1" => Some(Self::Covered(true)),
             "COVERED 0" => Some(Self::Covered(false)),
+            "SOUND PLAYING" => Some(Self::SoundPlaying),
+            "SOUND PAUSED" => Some(Self::SoundPaused),
+            "SOUND LOST" => Some(Self::SoundLost),
             _ => None,
         }
     }
@@ -85,6 +110,8 @@ pub enum ClientMsg {
         had_window: bool,
     },
     Released,
+    SoundOn,
+    SoundOff,
 }
 
 impl ClientMsg {
@@ -93,13 +120,18 @@ impl ClientMsg {
             Self::Hello { id, had_window: false } => format!("HELLO {id}\n").into_bytes(),
             Self::Hello { id, had_window: true } => format!("HELLO {id} HELD\n").into_bytes(),
             Self::Released => b"RELEASED\n".to_vec(),
+            Self::SoundOn => b"SOUND ON\n".to_vec(),
+            Self::SoundOff => b"SOUND OFF\n".to_vec(),
         }
     }
 
     pub fn parse(line: &str) -> Option<Self> {
         let trimmed = line.trim();
-        if trimmed == "RELEASED" {
-            return Some(Self::Released);
+        match trimmed {
+            "RELEASED" => return Some(Self::Released),
+            "SOUND ON" => return Some(Self::SoundOn),
+            "SOUND OFF" => return Some(Self::SoundOff),
+            _ => {}
         }
         let rest = trimmed.strip_prefix("HELLO ")?.trim();
         let mut parts = rest.split_whitespace();
@@ -454,6 +486,14 @@ pub mod unix {
         id: Option<String>,
     }
 
+    /// Sound request or disconnect observed on a handover socket peer.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SoundEvent {
+        On(u64),
+        Off(u64),
+        Disconnected(u64),
+    }
+
     /// Non-blocking Unix socket server wrapping [`HandoverHost`] for `nac-launcher`.
     ///
     /// Intentionally has no `Drop` removing the socket path so an exiting old launcher cannot
@@ -466,6 +506,7 @@ pub mod unix {
         next_conn_id: u64,
         peers: BTreeMap<u64, PeerConn>,
         host: HandoverHost,
+        sound_events: Vec<SoundEvent>,
     }
 
     impl HandoverServer {
@@ -478,9 +519,23 @@ pub mod unix {
                 next_conn_id: 1,
                 peers: BTreeMap::new(),
                 host: HandoverHost::new(),
+                sound_events: Vec::new(),
             };
             server.try_bind(Instant::now());
             server
+        }
+
+        /// Drains sound requests and peer disconnects observed since the last call.
+        pub fn take_sound_events(&mut self) -> Vec<SoundEvent> {
+            std::mem::take(&mut self.sound_events)
+        }
+
+        /// Sends `SOUND PLAYING`, `SOUND PAUSED`, or `SOUND LOST` to peer `cid`, if still connected.
+        pub fn send_sound(&mut self, cid: u64, notice: super::SoundNotice) {
+            let msg = ServerMsg::from_sound(notice);
+            if let Some(peer) = self.peers.get_mut(&cid) {
+                let _ = peer.conn.queue(msg.encode());
+            }
         }
 
         fn try_bind(&mut self, now: Instant) {
@@ -617,6 +672,7 @@ pub mod unix {
                             // BEFORE registering the new one so `HandoverHost` never deadlocks.
                             if let Some(old_cid) = self.find_cid(&id) {
                                 self.peers.remove(&old_cid);
+                                self.sound_events.push(SoundEvent::Disconnected(old_cid));
                                 let acts = self.host.on_disconnect(&id);
                                 to_stop.extend(self.apply_io_actions(&acts, on_surface));
                             }
@@ -631,6 +687,12 @@ pub mod unix {
                                 let acts = self.host.on_released(&id);
                                 to_stop.extend(self.apply_io_actions(&acts, on_surface));
                             }
+                        }
+                        ClientMsg::SoundOn => {
+                            self.sound_events.push(SoundEvent::On(cid));
+                        }
+                        ClientMsg::SoundOff => {
+                            self.sound_events.push(SoundEvent::Off(cid));
                         }
                     }
                 }
@@ -655,12 +717,14 @@ pub mod unix {
             on_surface: &mut impl FnMut(SurfaceCmd),
             to_stop: &mut Vec<String>,
         ) {
-            if let Some(peer) = self.peers.remove(&cid)
-                && let Some(id) = peer.id
-                && self.find_cid(&id).is_none()
-            {
-                let acts = self.host.on_disconnect(&id);
-                to_stop.extend(self.apply_io_actions(&acts, on_surface));
+            if let Some(peer) = self.peers.remove(&cid) {
+                self.sound_events.push(SoundEvent::Disconnected(cid));
+                if let Some(id) = peer.id
+                    && self.find_cid(&id).is_none()
+                {
+                    let acts = self.host.on_disconnect(&id);
+                    to_stop.extend(self.apply_io_actions(&acts, on_surface));
+                }
             }
         }
 
@@ -748,7 +812,10 @@ pub mod unix {
                     match msg {
                         ServerMsg::Show => self.held = true,
                         ServerMsg::Release => self.held = false,
-                        ServerMsg::Covered(_) => {}
+                        ServerMsg::Covered(_)
+                        | ServerMsg::SoundPlaying
+                        | ServerMsg::SoundPaused
+                        | ServerMsg::SoundLost => {}
                     }
                     msgs.push(msg);
                 }
@@ -1021,5 +1088,19 @@ mod tests {
             ClientMsg::parse("HELLO plex-player HELD"),
             Some(ClientMsg::Hello { id: "plex-player".into(), had_window: true })
         );
+    }
+
+    #[test]
+    fn sound_messages_round_trip() {
+        assert_eq!(ClientMsg::SoundOn.encode(), b"SOUND ON\n");
+        assert_eq!(ClientMsg::parse("SOUND ON"), Some(ClientMsg::SoundOn));
+        assert_eq!(ClientMsg::SoundOff.encode(), b"SOUND OFF\n");
+        assert_eq!(ClientMsg::parse("SOUND OFF"), Some(ClientMsg::SoundOff));
+        assert_eq!(ServerMsg::SoundPlaying.encode(), b"SOUND PLAYING\n");
+        assert_eq!(ServerMsg::parse("SOUND PLAYING"), Some(ServerMsg::SoundPlaying));
+        assert_eq!(ServerMsg::SoundPaused.encode(), b"SOUND PAUSED\n");
+        assert_eq!(ServerMsg::parse("SOUND PAUSED"), Some(ServerMsg::SoundPaused));
+        assert_eq!(ServerMsg::SoundLost.encode(), b"SOUND LOST\n");
+        assert_eq!(ServerMsg::parse("SOUND LOST"), Some(ServerMsg::SoundLost));
     }
 }

@@ -5,8 +5,8 @@ use std::io::{self, Read, Write};
 use std::time::Instant;
 
 use crate::message::{
-    ERROR, Header, METHOD_CALL, METHOD_RETURN, RawMessage, SIGNAL, encode_message, message_len,
-    parse_message,
+    ERROR, Header, METHOD_CALL, METHOD_RETURN, NO_AUTO_START, RawMessage, SIGNAL, encode_message,
+    message_len, parse_message,
 };
 use crate::wire::Body;
 use crate::{
@@ -130,6 +130,27 @@ impl<S: Read + Write> Connection<S> {
         body: &Body,
         deadline: Instant,
     ) -> Result<Serial, Error> {
+        self.call_with_flags(method, body, 0, deadline)
+    }
+
+    /// Queues an outgoing method call with `NO_AUTO_START` set so the bus daemon will not
+    /// D-Bus-activate an unstarted service.
+    pub fn call_no_auto_start(
+        &mut self,
+        method: Method<'_>,
+        body: &Body,
+        deadline: Instant,
+    ) -> Result<Serial, Error> {
+        self.call_with_flags(method, body, NO_AUTO_START, deadline)
+    }
+
+    fn call_with_flags(
+        &mut self,
+        method: Method<'_>,
+        body: &Body,
+        flags: u8,
+        deadline: Instant,
+    ) -> Result<Serial, Error> {
         if self.phase != Phase::Ready {
             return Err(Error::Protocol("connection is not ready"));
         }
@@ -139,6 +160,7 @@ impl<S: Read + Write> Connection<S> {
         let serial = self.alloc_serial();
         let bytes = encode_message(
             &Header {
+                flags,
                 path: Some(method.path),
                 interface: Some(method.interface),
                 member: Some(method.member),
@@ -165,6 +187,31 @@ impl<S: Read + Write> Connection<S> {
                 ..Header::new(METHOD_RETURN, serial)
             },
             body,
+        )?;
+        self.enqueue_tx(&bytes)
+    }
+
+    /// Sends a D-Bus `ERROR` reply to an incoming [`MethodCall`].
+    pub fn reply_error(
+        &mut self,
+        to: &MethodCall,
+        error_name: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        if self.phase != Phase::Ready {
+            return Err(Error::Protocol("connection is not ready"));
+        }
+        let serial = self.alloc_serial();
+        let mut body = Body::new();
+        body.string(message)?;
+        let bytes = encode_message(
+            &Header {
+                error_name: Some(error_name),
+                reply_to: Some(to.serial),
+                destination: to.sender.as_deref(),
+                ..Header::new(ERROR, serial)
+            },
+            &body,
         )?;
         self.enqueue_tx(&bytes)
     }
@@ -991,5 +1038,34 @@ mod tests {
             conn.call(m, &Body::new(), t0 + Duration::from_secs(10)),
             Err(Error::QueueFull)
         ));
+    }
+
+    #[test]
+    fn call_no_auto_start_sets_header_flag_bit() {
+        let t0 = Instant::now();
+        let mut conn =
+            Connection::new(MemoryStream::new(), Mode::Peer, 0, t0 + Duration::from_secs(2));
+        conn.drive(t0).unwrap();
+        conn.stream_mut().take_tx();
+        conn.stream_mut().push_rx(b"OK 0123\r\n");
+        conn.drive(t0).unwrap();
+        assert!(matches!(conn.pop_event(), Some(Event::Ready)));
+        conn.stream_mut().take_tx();
+
+        let m = Method {
+            destination: ":1.25",
+            path: "/com/contiautomotive/Multimedia/AudioManager",
+            interface: "org.genivi.audiomanager.CommandInterface",
+            member: "GetListMainConnections",
+        };
+        conn.call(m, &Body::new(), t0 + Duration::from_secs(1)).unwrap();
+        conn.drive(t0).unwrap();
+        let normal = conn.stream_mut().take_tx();
+        assert_eq!(normal[2], 0x00, "regular call must not set NO_AUTO_START");
+
+        conn.call_no_auto_start(m, &Body::new(), t0 + Duration::from_secs(1)).unwrap();
+        conn.drive(t0).unwrap();
+        let no_auto = conn.stream_mut().take_tx();
+        assert_eq!(no_auto[2], NO_AUTO_START, "call_no_auto_start must set flag 0x02");
     }
 }

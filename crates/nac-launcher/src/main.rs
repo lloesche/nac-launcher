@@ -172,7 +172,7 @@ mod unix_main {
     use std::time::{Duration, Instant};
 
     use nac_app::Store;
-    use nac_app::runtime::handover::unix::HandoverServer;
+    use nac_app::runtime::handover::unix::{HandoverServer, SoundEvent};
     use nac_app::runtime::handover::{SurfaceCmd, WINDOW_SOCK_PATH};
     use nac_app::runtime::wayland::unix::Window;
     use nac_app::runtime::wayland::{SingleTouch, Touch};
@@ -525,6 +525,18 @@ mod unix_main {
                 let to_stop =
                     shell.handover.step(now, &mut |cmd| apply_surface_cmd(shell.window, cmd));
                 should_exit |= shell.stop_hung_windows(&mut launcher, to_stop, now, uptime);
+                for sev in shell.handover.take_sound_events() {
+                    match sev {
+                        SoundEvent::On(cid) => shell.bus.sound_on(cid, now),
+                        SoundEvent::Off(cid) | SoundEvent::Disconnected(cid) => {
+                            shell.bus.sound_off_or_disconnect(cid, now);
+                        }
+                    }
+                }
+                shell.bus.set_sound_booted(launcher.is_booted(), now);
+                while let Some((cid, notice)) = shell.bus.pop_sound_reply() {
+                    shell.handover.send_sound(cid, notice);
+                }
                 if saw_unit {
                     let results = read_all_results(&runtime_dir, launcher.apps());
                     should_exit |=
@@ -590,16 +602,22 @@ mod unix_main {
             }
 
             if should_exit {
+                bus.sound_shutdown(Instant::now());
                 let flush_deadline = Instant::now() + SHUTDOWN_FLUSH_LIMIT;
-                while let Some((fd, true)) = bus.poll_fd() {
+                while let Some((_, wants_write)) = bus.poll_fd() {
+                    if !wants_write && !bus.has_sound_in_flight() {
+                        break;
+                    }
                     let now = Instant::now();
                     if now >= flush_deadline {
                         break;
                     }
                     bus.drive(now);
-                    if bus.poll_fd().is_some_and(|(_, w)| w) {
+                    if let Some((fd, w)) = bus.poll_fd()
+                        && (w || bus.has_sound_in_flight())
+                    {
                         let rem = flush_deadline.saturating_duration_since(Instant::now());
-                        poll(&[(fd, true)], rem.min(Duration::from_millis(20)));
+                        poll(&[(fd, w)], rem.min(Duration::from_millis(20)));
                     }
                 }
                 systemd.stopping();

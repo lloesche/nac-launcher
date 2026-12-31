@@ -241,6 +241,7 @@ mod runner {
                             }
                         }
                     }
+                    ServerMsg::SoundPlaying | ServerMsg::SoundPaused | ServerMsg::SoundLost => {}
                 }
             }
             self.take_ready_released()
