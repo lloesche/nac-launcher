@@ -50,8 +50,7 @@ pub const TOP_SCREEN_NOTE: &str =
 /// Installs or updates the embedded launcher, runtime, and bundled apps on the unit at `address`.
 pub fn install(address: &Address, out: &mut impl Write) -> Result<(), String> {
     let bundle = BUNDLE.ok_or_else(|| {
-        "This nac-launcher-install was built without its unit bundle; run `make bundle` and pass \
-         NAC_LAUNCHER_BUNDLE."
+        "This nac-launcher-install was built without its unit bundle; build it with `make`."
             .to_owned()
     })?;
 
@@ -101,8 +100,7 @@ fn run_setup(
     out: &mut impl Write,
 ) -> Result<(DoneLine, SessionReport), String> {
     let setup = SETUP.ok_or_else(|| {
-        "This nac-launcher-install was built without its unit program; build nac-launcher-setup \
-         for armv7-unknown-linux-musleabi and pass NAC_LAUNCHER_SETUP."
+        "This nac-launcher-install was built without its unit program; build it with `make`."
             .to_owned()
     })?;
 

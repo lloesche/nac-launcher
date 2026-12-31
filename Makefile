@@ -1,8 +1,8 @@
 # nac-launcher
 #
-#   make            build the programs for the unit
-#   make bundle     build ARMv7 unit programs, glibc runtime, and bundled apps into a tree
-#   make installer  build nac-launcher-setup, the unit bundle, and nac-launcher-install
+#   make            build everything: the launcher and the apps for the unit, and the installer for
+#                   this computer with all of it inside (nac-launcher-install)
+#   make bundle     build only what goes on the unit, as a folder tree
 #   make test       run all host tests
 #   make check      formatting, lints (host and unit targets) and tests
 #   make glibc      fetch the reproducible Debian 12 armel glibc 2.36 runtime and sysroot
@@ -34,7 +34,7 @@ export AR_armv7_unknown_linux_musleabi ?= $(ZIG_BIN)/zig-ar$(ZIG_EXT)
 export CC_armv7_unknown_linux_gnueabi ?= $(ZIG_BIN)/zig-cc-arm-gnu$(ZIG_EXT)
 export AR_armv7_unknown_linux_gnueabi ?= $(ZIG_BIN)/zig-ar$(ZIG_EXT)
 
-.PHONY: all bundle installer test lint check glibc zig require-zig clean
+.PHONY: all bundle test lint check glibc zig require-zig clean
 
 require-zig:
 	@if [ ! -f "$(ZIG_BIN)/zig-cc-arm-musl$(ZIG_EXT)" ]; then \
@@ -42,17 +42,12 @@ require-zig:
 		exit 1; \
 	fi
 
-all: require-zig
-	$(CARGO) build --release --locked -p start-stop-stopper -p drive-in -p nac-launcher --target $(MUSL_TARGET)
-	$(CARGO) build --release --locked -p van-diesel --target $(GNU_TARGET)
-	$(CARGO) build --release --locked -p light-foot --target $(GNU_TARGET)
+all: bundle
+	NAC_LAUNCHER_SETUP="$(SETUP_BIN)" NAC_LAUNCHER_BUNDLE="$(BUNDLE_DIR)" \
+	  $(CARGO) build --release --locked -p nac-launcher-install
 
 bundle: require-zig
 	CARGO="$(CARGO)" CARGO_TARGET_DIR="$(TARGET_DIR)" bash release/bundle.sh "$(BUNDLE_DIR)"
-
-installer: bundle
-	NAC_LAUNCHER_SETUP="$(SETUP_BIN)" NAC_LAUNCHER_BUNDLE="$(BUNDLE_DIR)" \
-	  $(CARGO) build --release --locked -p nac-launcher-install
 
 test:
 	$(CARGO) test --release --locked --workspace

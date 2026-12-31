@@ -70,7 +70,7 @@ developed and tested.
 Drive-in for Plex isn't an official Plex app, and Plex has nothing to do with it. Plex is a trademark of Plex
 and used under a license.
 
-## Building for the unit
+## Building
 
 Install both ARMv7 targets and fetch the pinned glibc 2.36 runtime/sysroot and Zig toolchain once:
 
@@ -78,8 +78,10 @@ Install both ARMv7 targets and fetch the pinned glibc 2.36 runtime/sysroot and Z
 rustup target add armv7-unknown-linux-musleabi armv7-unknown-linux-gnueabi
 make glibc
 make zig
-make installer
 ```
+
+After that, `make` builds everything: the launcher and the apps for the unit, and the installer for
+the computer it runs on, with all of them inside.
 
 ## Licence
 
