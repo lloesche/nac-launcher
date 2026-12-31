@@ -23,7 +23,7 @@ toml = { version = "0.8", default-features = false, features = ["parse", "displa
 
 [dev-dependencies]
 nac-launcher-setup = { path = "../nac-launcher-setup" }
-nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "986ff682" }
+nac-testbed = { git = "https://github.com/lloesche/nactwin", rev = "fc64c2ed" }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
