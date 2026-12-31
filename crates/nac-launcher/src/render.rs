@@ -9,7 +9,8 @@ use nac_draw::{Align, Canvas, Color, Image, Picture, Shape, TextStyle};
 
 use crate::layout::{
     APP_INFO_LAYOUT, EMPTY_STATE_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRevertView, InfoRowAction,
-    InfoRowView, LAYOUT, Page, PageContent, Screen, SwitchView, TileBadge, TileView, palette,
+    InfoRowStop, InfoRowView, LAYOUT, Page, PageContent, Screen, SwitchView, TileBadge, TileView,
+    palette,
 };
 use crate::manifest::AppId;
 
@@ -427,12 +428,14 @@ fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView, busy: bool) {
     let ver_style =
         TextStyle::new(APP_INFO_LAYOUT.version_font_size, Color::rgb(palette::SECONDARY))
             .on_baseline();
-    let ver = ellipsize(&row.version, &ver_style, max_w);
+    let ver = ellipsize(&row.version, &ver_style, APP_INFO_LAYOUT.version_max_width as f32);
     canvas.text(
         &ver,
         (APP_INFO_LAYOUT.text_x as f32, y + APP_INFO_LAYOUT.version_baseline_offset as f32),
         &ver_style,
     );
+
+    draw_stop_control(canvas, y, row.stop);
 
     if let Some(sw) = row.on_boot {
         draw_switch_pair(canvas, y, APP_INFO_LAYOUT.boot_switch_x, sw);
@@ -465,6 +468,49 @@ fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView, busy: bool) {
         ),
         Color::rgb(palette::SEPARATOR),
     );
+}
+
+fn draw_stop_control(canvas: &mut Canvas, row_y: f32, stop: InfoRowStop) {
+    let a = APP_INFO_LAYOUT;
+    match stop {
+        InfoRowStop::None => {}
+        InfoRowStop::Stop => {
+            canvas.fill(
+                Shape::rectangle(
+                    (a.stop_x as f32, row_y + a.stop_top_offset as f32),
+                    (a.stop_width as f32, a.stop_height as f32),
+                    a.stop_radius,
+                ),
+                Color::rgb(palette::STOP_BG),
+            );
+            let cyan = Color::rgb(palette::BLUE);
+            canvas.fill(
+                Shape::rectangle(
+                    (a.stop_icon_x as f32, row_y + a.stop_icon_y_offset as f32),
+                    (a.stop_icon_size as f32, a.stop_icon_size as f32),
+                    a.stop_icon_radius,
+                ),
+                cyan,
+            );
+            let style =
+                TextStyle::new(a.stop_label_font_size, cyan).align(Align::Center).on_baseline();
+            canvas.text(
+                "Stop",
+                (a.stop_label_center_x as f32, row_y + a.stop_label_baseline_offset as f32),
+                &style,
+            );
+        }
+        InfoRowStop::Stopping => {
+            let style = TextStyle::new(a.stopping_font_size, Color::rgb(palette::SECONDARY))
+                .align(Align::Center)
+                .on_baseline();
+            canvas.text(
+                "Stopping\u{2026}",
+                (a.stopping_center_x as f32, row_y + a.stopping_baseline_offset as f32),
+                &style,
+            );
+        }
+    }
 }
 
 fn draw_info_row_actions(

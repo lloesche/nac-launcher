@@ -29,6 +29,7 @@ pub mod palette {
     pub const RED: u32 = 0xff_61_5c;
     pub const MUTED_LINE: u32 = 0x63_74_8a;
     pub const MUTED_LABEL: u32 = 0x82_93_a8;
+    pub const STOP_BG: u32 = 0x19_36_50;
 }
 
 /// Shared canvas, footer, and scrollbar geometry (`800×425`).
@@ -103,8 +104,24 @@ pub struct AppInfoLayout {
     pub name_baseline_offset: i32,
     pub version_baseline_offset: i32,
     pub text_max_width: i32,
+    pub version_max_width: i32,
     pub name_font_size: f32,
     pub version_font_size: f32,
+    pub stop_x: i32,
+    pub stop_top_offset: i32,
+    pub stop_width: i32,
+    pub stop_height: i32,
+    pub stop_radius: f32,
+    pub stop_icon_x: i32,
+    pub stop_icon_y_offset: i32,
+    pub stop_icon_size: i32,
+    pub stop_icon_radius: f32,
+    pub stop_label_center_x: i32,
+    pub stop_label_baseline_offset: i32,
+    pub stop_label_font_size: f32,
+    pub stopping_center_x: i32,
+    pub stopping_baseline_offset: i32,
+    pub stopping_font_size: f32,
     pub boot_switch_x: i32,
     pub ignition_switch_x: i32,
     pub switch_top_offset: i32,
@@ -235,11 +252,27 @@ pub const APP_INFO_LAYOUT: AppInfoLayout = AppInfoLayout {
     origin_y: 60,
     row_height: 102,
     text_x: 20,
-    name_baseline_offset: 44,
+    name_baseline_offset: 27,
     version_baseline_offset: 73,
     text_max_width: 204,
+    version_max_width: 74,
     name_font_size: 22.0,
     version_font_size: 20.0,
+    stop_x: 100,
+    stop_top_offset: 36,
+    stop_width: 110,
+    stop_height: 60,
+    stop_radius: 7.0,
+    stop_icon_x: 117,
+    stop_icon_y_offset: 59,
+    stop_icon_size: 14,
+    stop_icon_radius: 2.0,
+    stop_label_center_x: 165,
+    stop_label_baseline_offset: 73,
+    stop_label_font_size: 22.0,
+    stopping_center_x: 155,
+    stopping_baseline_offset: 73,
+    stopping_font_size: 20.0,
     boot_switch_x: 238,
     ignition_switch_x: 383,
     switch_top_offset: 15,
@@ -600,12 +633,24 @@ pub struct InfoRevertView {
     pub enabled: bool,
 }
 
+/// Stop control shown in an installed app's row on the `"App info"` page (`09-stop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoRowStop {
+    /// No stop control (stopped, unknown, launcher row, uninstalled app, or updating/reverting).
+    None,
+    /// Interactive `"Stop"` button (`[100, y+36, 110, 60]`).
+    Stop,
+    /// Non-interactive `"Stopping…"` label while the app is stopping.
+    Stopping,
+}
+
 /// One row on the `"App info"` page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InfoRowView {
     pub target: InfoRowTarget,
     pub name: String,
     pub version: String,
+    pub stop: InfoRowStop,
     pub on_boot: Option<SwitchView>,
     pub on_ignition: Option<SwitchView>,
     pub action: InfoRowAction,
@@ -650,6 +695,7 @@ pub struct ScrollbarView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HitTarget {
     App(AppId),
+    StopApp(AppId),
     Switch { id: AppId, trigger: AutostartTrigger, enabled: bool },
     ToggleAppInfo,
     CheckUpdates,
@@ -721,6 +767,16 @@ impl Page {
             }
             PageContent::AppInfo(info) => {
                 for row in &info.rows {
+                    let stop_top = row.y + APP_INFO_LAYOUT.stop_top_offset;
+                    if let InfoRowTarget::App(ref id) = row.target
+                        && row.stop == InfoRowStop::Stop
+                        && (stop_top..stop_top + APP_INFO_LAYOUT.stop_height).contains(&y)
+                        && (APP_INFO_LAYOUT.stop_x
+                            ..APP_INFO_LAYOUT.stop_x + APP_INFO_LAYOUT.stop_width)
+                            .contains(&x)
+                    {
+                        return Some(HitTarget::StopApp(id.clone()));
+                    }
                     let sw_top = row.y + APP_INFO_LAYOUT.switch_top_offset;
                     if !(sw_top..sw_top + APP_INFO_LAYOUT.switch_height).contains(&y) {
                         continue;

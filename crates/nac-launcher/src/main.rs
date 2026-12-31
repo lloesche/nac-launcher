@@ -265,8 +265,12 @@ mod unix_main {
                                 );
                             }
                         }
-                        Action::Stop(id) => self.bus.stop_app(&id, now),
+                        Action::Stop(id) => {
+                            self.handover.on_stopping(&id.to_string());
+                            self.bus.stop_app(&id, now);
+                        }
                         Action::StopWithReason { id, reason, rss_bytes } => {
+                            self.handover.on_stopping(&id.to_string());
                             if let Some(rss) = rss_bytes {
                                 log(format_args!(
                                     "nac-launcher: stopping {id}: used {} MiB (limit {} MiB)",

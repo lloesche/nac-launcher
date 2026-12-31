@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::launcher::QueueItem;
 use crate::layout::{
     APP_INFO_LAYOUT, AppInfoPageView, FooterNotice, GRID_LAYOUT, HeaderTone, InfoRevertView,
-    InfoRowAction, InfoRowTarget, InfoRowView, Page, PageContent, Screen, StatusTone, SwitchView,
-    TileBadge, TileView, ViewState,
+    InfoRowAction, InfoRowStop, InfoRowTarget, InfoRowView, Page, PageContent, Screen, StatusTone,
+    SwitchView, TileBadge, TileView, ViewState,
 };
 use crate::manifest::{AppId, AppManifest, AppVersion};
 use crate::settings::{AutostartTrigger, LauncherSettings};
@@ -187,6 +187,7 @@ fn launcher_info_row(upd: &UpdateViewInput<'_>, y: i32) -> InfoRowView {
         target: InfoRowTarget::Launcher,
         name: "Launcher".to_owned(),
         version: upd.launcher_version.to_string(),
+        stop: InfoRowStop::None,
         on_boot: None,
         on_ignition: None,
         action,
@@ -201,13 +202,16 @@ fn installed_app_info_row(input: &PageInput<'_>, app: &AppManifest, y: i32) -> I
     let on_boot = switch_view(input, app, AutostartTrigger::Boot);
     let on_ignition = switch_view(input, app, AutostartTrigger::Ignition);
 
+    let updating_this_app = active_progress(upd, &UpdateOp::App(app.id.clone()))
+        .or_else(|| active_progress(upd, &UpdateOp::Revert(app.id.clone())));
+    let stop =
+        if updating_this_app.is_some() { InfoRowStop::None } else { info_row_stop(input, &app.id) };
+
     let (action, action_enabled, revert) = if !upd.bundled_ids.contains(&app.id) {
         // Unmanaged (third-party) apps show their version and switches, leaving the update/revert
         // column blank.
         (InfoRowAction::Blank, false, None)
-    } else if let Some(prog) = active_progress(upd, &UpdateOp::App(app.id.clone()))
-        .or_else(|| active_progress(upd, &UpdateOp::Revert(app.id.clone())))
-    {
+    } else if let Some(prog) = updating_this_app {
         (prog, false, None)
     } else {
         let (action, enabled) = if let Some(pkg) = upd.manifest.and_then(|m| m.app(&app.id)) {
@@ -234,12 +238,29 @@ fn installed_app_info_row(input: &PageInput<'_>, app: &AppManifest, y: i32) -> I
         target: InfoRowTarget::App(app.id.clone()),
         name: app.name.clone(),
         version: app.version.to_string(),
+        stop,
         on_boot,
         on_ignition,
         action,
         action_enabled,
         revert,
         y,
+    }
+}
+
+fn info_row_stop(input: &PageInput<'_>, id: &AppId) -> InfoRowStop {
+    if let Some(snap) = input.units.get(id).and_then(Option::as_ref) {
+        if snap.is_stopping() {
+            return InfoRowStop::Stopping;
+        }
+        if snap.is_starting_or_running() {
+            return InfoRowStop::Stop;
+        }
+    }
+    if input.queue.iter().any(|item| &item.id == id) {
+        InfoRowStop::Stop
+    } else {
+        InfoRowStop::None
     }
 }
 
@@ -257,6 +278,7 @@ fn uninstalled_app_info_row(upd: &UpdateViewInput<'_>, pkg: &AppPackage, y: i32)
         target: InfoRowTarget::App(pkg.id.clone()),
         name: pkg.name.clone(),
         version: "\u{2013}".to_owned(),
+        stop: InfoRowStop::None,
         on_boot: None,
         on_ignition: None,
         action,

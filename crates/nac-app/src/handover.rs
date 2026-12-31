@@ -240,6 +240,20 @@ impl HandoverHost {
         actions
     }
 
+    /// The launcher is stopping `id`: its running process gets no window any more. An open request
+    /// is dropped, and a new one, for the app's next start, waits for the new process.
+    pub fn on_stopping(&mut self, id: &str) {
+        self.connected.remove(id);
+        if self.pending.as_ref().is_some_and(|p| p.id == id) {
+            self.pending = None;
+        }
+        if let Some(ref mut h) = self.holder
+            && h.id == id
+        {
+            h.state = HolderState::Stopping;
+        }
+    }
+
     /// Handles `HELLO <id> [HELD]` from a newly connected app.
     pub fn on_hello(&mut self, id: String, had_window: bool) -> Vec<HostAction> {
         let mut actions = Vec::new();
@@ -524,6 +538,11 @@ pub mod unix {
         ) -> Vec<String> {
             let actions = self.host.request_show(id, now);
             self.apply_io_actions(&actions, on_surface)
+        }
+
+        /// Tells the handover that the launcher is stopping `id` (see [`HandoverHost::on_stopping`]).
+        pub fn on_stopping(&mut self, id: &str) {
+            self.host.on_stopping(id);
         }
 
         /// Forwards portal visibility changes to the active holder. Returns any hung app IDs to stop.
@@ -928,6 +947,65 @@ mod tests {
         // Reconnect from an app that held the window when the launcher vanished DOES re-register.
         let acts = host.on_hello("plex".into(), true);
         assert_eq!(acts, vec![HostAction::LauncherSurface(SurfaceCmd::Reregister)]);
+    }
+
+    #[test]
+    fn stopping_app_with_open_request_does_not_take_window_on_late_hello() {
+        let t0 = Instant::now();
+        let mut host = HandoverHost::new();
+        let _ = host.on_visible(true);
+
+        // Request show while app is still starting -> pending = win-a.
+        assert!(host.request_show("win-a".into(), t0).is_empty());
+        assert!(host.next_deadline().is_some());
+
+        // Stopping a different app leaves win-a's pending request intact.
+        host.on_stopping("win-b");
+        assert!(host.next_deadline().is_some());
+
+        // Stopping win-a cancels its pending request; a late HELLO must NOT take the touchscreen.
+        host.on_stopping("win-a");
+        assert_eq!(host.next_deadline(), None);
+        assert!(host.on_hello("win-a".into(), false).is_empty());
+        assert!(host.launcher_owns_surface());
+    }
+
+    #[test]
+    fn app_started_again_while_stopping_gets_window_with_its_new_process() {
+        let t0 = Instant::now();
+        let mut host = HandoverHost::new();
+        let _ = host.on_visible(true);
+        assert!(host.on_hello("win-a".into(), false).is_empty());
+
+        // Stopped, then tapped again before the old process has exited: it must not get the window.
+        host.on_stopping("win-a");
+        assert!(host.request_show("win-a".into(), t0).is_empty());
+        assert!(host.on_disconnect("win-a").is_empty());
+        assert!(host.launcher_owns_surface());
+
+        // The new process does.
+        assert!(
+            host.on_hello("win-a".into(), false)
+                .contains(&HostAction::Send("win-a".into(), ServerMsg::Show))
+        );
+        assert_eq!(host.holder(), Some("win-a"));
+    }
+
+    #[test]
+    fn holder_started_again_while_stopping_gets_window_with_its_new_process() {
+        let t0 = Instant::now();
+        let mut host = HandoverHost::new();
+        let _ = host.on_visible(true);
+        let _ = host.on_hello("win-a".into(), false);
+        let _ = host.request_show("win-a".into(), t0);
+        assert_eq!(host.holder(), Some("win-a"));
+
+        host.on_stopping("win-a");
+        let _ = host.request_show("win-a".into(), t0);
+        let _ = host.on_disconnect("win-a");
+        assert!(host.launcher_owns_surface());
+        let _ = host.on_hello("win-a".into(), false);
+        assert_eq!(host.holder(), Some("win-a"));
     }
 
     #[test]

@@ -329,6 +329,128 @@ fn app_info_update_states_match_reference_pictures() {
     assert_picture(&picture, golden_base("app-info-offline"));
 }
 
+fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
+    let apps = vec![
+        sample_app("van-diesel", "Van Diesel", "0.1.0", AppKind::Top, false, false),
+        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
+        sample_app("drive-in", "Drive-in", "0.1.0", AppKind::Window, false, false),
+        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.1.0", AppKind::Task, true, true),
+    ];
+    let settings = LauncherSettings {
+        on_ignition: BTreeMap::from([(AppId::parse("start-stop-stopper").unwrap(), true)]),
+        ..LauncherSettings::default()
+    };
+    let mut launcher = Launcher::new(apps, settings, Memory::default(), true);
+    launcher.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
+    launcher.set_update_inventory(
+        BTreeMap::from([(
+            AppId::parse("start-stop-stopper").unwrap(),
+            AppVersion::parse("0.0.9").unwrap(),
+        )]),
+        BTreeSet::from([
+            AppId::parse("van-diesel").unwrap(),
+            AppId::parse("light-foot").unwrap(),
+            AppId::parse("drive-in").unwrap(),
+            AppId::parse("start-stop-stopper").unwrap(),
+        ]),
+    );
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+    let manifest = UpdateManifest {
+        schema: MANIFEST_SCHEMA,
+        release: AppVersion::parse("0.2.0").unwrap(),
+        launcher: LauncherPackage {
+            version: AppVersion::parse("0.1.0").unwrap(),
+            file: "nac-launcher-0.1.0.nacb".to_owned(),
+            size: 1_000_000,
+            sha256: hash.clone(),
+        },
+        apps: vec![
+            AppPackage {
+                id: AppId::parse("light-foot").unwrap(),
+                name: "Light Foot".to_owned(),
+                version: AppVersion::parse("0.2.0").unwrap(),
+                file: "light-foot-0.2.0.nacb".to_owned(),
+                size: 500_000,
+                sha256: hash.clone(),
+                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
+            },
+            AppPackage {
+                id: AppId::parse("drive-in").unwrap(),
+                name: "Drive-in".to_owned(),
+                version: AppVersion::parse("0.1.0").unwrap(),
+                file: "drive-in-0.1.0.nacb".to_owned(),
+                size: 500_000,
+                sha256: hash.clone(),
+                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
+            },
+            AppPackage {
+                id: AppId::parse("start-stop-stopper").unwrap(),
+                name: "Start/Stop Stopper".to_owned(),
+                version: AppVersion::parse("0.2.0").unwrap(),
+                file: "start-stop-stopper-0.2.0.nacb".to_owned(),
+                size: 400_000,
+                sha256: hash,
+                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
+            },
+        ],
+    };
+    launcher.handle(Event::UpdateManifestLoaded(Some(manifest)), Duration::from_secs(10));
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("drive-in").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    launcher.handle(
+        Event::Unit(
+            AppId::parse("start-stop-stopper").unwrap(),
+            UnitSnapshot { active_state: stopper_state, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    open_app_info(&mut launcher);
+    // Scroll down two rows (204 px) so Light Foot, Drive-in, and Start/Stop Stopper are visible.
+    launcher.handle(Event::TouchDown { x: 400, y: 320 }, Duration::from_secs(12));
+    launcher.handle(Event::TouchMove { x: 400, y: 116 }, Duration::from_secs(12));
+    launcher.handle(Event::TouchUp { x: 400, y: 116 }, Duration::from_secs(12));
+    launcher
+}
+
+#[test]
+fn app_info_stop_states_match_reference_pictures() {
+    let icons = sample_icons();
+    let mut picture = Picture::new();
+
+    // 1. Running app without switches ("Drive-in") alongside Launcher & Light Foot.
+    let apps = vec![
+        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
+        sample_app("drive-in", "Drive-in", "0.1.0", AppKind::Window, false, false),
+    ];
+    let mut running = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+    running.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
+    running.handle(
+        Event::Unit(
+            AppId::parse("drive-in").unwrap(),
+            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+    open_app_info(&mut running);
+    draw_page(&running.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("app-info-stop-running"));
+
+    // 2. Fullest row: longest name, version, Stop button, both switches, Update to, and Revert.
+    let full = stop_test_launcher(ActiveState::Active);
+    draw_page(&full.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("app-info-full"));
+
+    // 3. Same view with Start/Stop Stopper in "Stopping…" state.
+    let stopping = stop_test_launcher(ActiveState::Deactivating);
+    draw_page(&stopping.page(), &icons, &mut picture);
+    assert_picture(&picture, golden_base("app-info-stopping"));
+}
+
 fn sample_icons() -> BTreeMap<AppId, Image> {
     BTreeMap::from([
         (

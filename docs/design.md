@@ -261,7 +261,11 @@ launcher that was started again goes on exactly like one that has just been star
    `window` app, tapping while running opens its window without restarting it). At the
    bottom right sits `"App info"`, which opens a scrollable list (three visible rows, with
    `Launcher` first) showing each app's name, installed version, `"On boot"` / `"On ignition"`
-   switches (only where `app.toml` allows them), and the update / revert controls on the right:
+   switches (only where `app.toml` allows them), and the update / revert controls on the right.
+   While an app is starting, running, or waiting in the queue (and not being updated or reverted),
+   a `"Stop"` button appears in its row (never in `Launcher`'s row); tapping it dequeues or stops
+   the app (`SIGTERM`, 3 s, `SIGKILL`) and shows `"Stopping…"` until it is gone, without restarting
+   it automatically.
    - `"Check for updates"` at the top right fetches `https://nacapps.opensourcery.eu/update.toml`
      (zero redirects, Ed25519 signature verified over raw bytes before parsing, older releases
      refused). Nothing touches the network until tapped; before a check, status cells stay blank.

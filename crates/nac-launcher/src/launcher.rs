@@ -405,7 +405,7 @@ impl Launcher {
                     self.view.reset_to_grid();
                 }
             }
-            Event::Unit(id, snap) => {
+            Event::Unit(id, mut snap) => {
                 // Any poll arriving while a StartUnit chain for this app is still in flight is
                 // necessarily from before systemd accepted our start; ignore it so it cannot
                 // overwrite the optimistic Activating state.
@@ -414,6 +414,8 @@ impl Launcher {
                 }
                 if snap.is_stopped() {
                     self.wanted_stops.remove(&id);
+                } else if self.wanted_stops.contains_key(&id) {
+                    snap.active_state = ActiveState::Deactivating;
                 }
                 let over_mem = snap
                     .is_starting_or_running()
@@ -588,6 +590,7 @@ impl Launcher {
                     next_units.insert(app.id.clone(), existing);
                 }
                 self.apps = apps;
+                self.wanted_stops.retain(|id, _| next_units.contains_key(id));
                 self.units = next_units;
                 self.updates.backups = backups;
                 self.updates.bundled_ids = bundled_ids;
@@ -865,11 +868,7 @@ impl Launcher {
                         actions.push(Action::ShowWindow(id));
                         return;
                     }
-                    let prev_len = self.memory.queue.len();
-                    self.memory.queue.retain(|item| item.id != id);
-                    if self.memory.queue.len() != prev_len {
-                        *memory_dirty = true;
-                    }
+                    self.dequeue_app(&id, memory_dirty);
                     self.request_stop(id, None, None, now, actions);
                 } else if !self.unit_errors.contains(&id) {
                     if app.kind != AppKind::Task {
@@ -889,6 +888,12 @@ impl Launcher {
                     }
                     *memory_dirty = true;
                     self.advance_queue(now, actions, memory_dirty);
+                }
+            }
+            HitTarget::StopApp(id) => {
+                self.dequeue_app(&id, memory_dirty);
+                if self.unit(&id).is_none_or(UnitSnapshot::is_starting_or_running) {
+                    self.request_stop(id, None, None, now, actions);
                 }
             }
             HitTarget::Switch { id, trigger, enabled } => {
@@ -964,6 +969,14 @@ impl Launcher {
         }
     }
 
+    fn dequeue_app(&mut self, id: &AppId, memory_dirty: &mut bool) {
+        let prev_len = self.memory.queue.len();
+        self.memory.queue.retain(|item| &item.id != id);
+        if self.memory.queue.len() != prev_len {
+            *memory_dirty = true;
+        }
+    }
+
     fn request_stop(
         &mut self,
         id: AppId,
@@ -975,6 +988,13 @@ impl Launcher {
         if self.active_start.as_ref().is_some_and(|a| a.id == id) {
             self.active_start = None;
         }
+        self.units.insert(
+            id.clone(),
+            Some(UnitSnapshot {
+                active_state: ActiveState::Deactivating,
+                ..UnitSnapshot::default()
+            }),
+        );
         self.wanted_stops
             .entry(id)
             .and_modify(|ws| {
@@ -1008,13 +1028,6 @@ impl Launcher {
                         ws.last_sent = Some(now);
                         (ws.reason.clone(), ws.rss_bytes.take())
                     });
-                self.units.insert(
-                    id.clone(),
-                    Some(UnitSnapshot {
-                        active_state: ActiveState::Deactivating,
-                        ..UnitSnapshot::default()
-                    }),
-                );
                 if let Some(reason) = reason {
                     actions.push(Action::StopWithReason { id, reason, rss_bytes });
                 } else {
@@ -1065,8 +1078,8 @@ mod tests {
 
     use super::*;
     use crate::layout::{
-        APP_INFO_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRowView, PageContent, Screen, StatusTone,
-        SwitchView, TileBadge, TileView,
+        APP_INFO_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRowStop, InfoRowView, PageContent, Screen,
+        StatusTone, SwitchView, TileBadge, TileView,
     };
 
     fn id(s: &str) -> AppId {
@@ -2367,5 +2380,387 @@ mod tests {
             Duration::from_secs(15),
         );
         assert!(!a_same.contains(&Action::ReloadSystemd));
+    }
+
+    fn open_info(l: &mut Launcher, t: u64) {
+        l.handle(Event::Visible(true), Duration::from_secs(t));
+        tap(l, 700, 400, t);
+        assert_eq!(l.page().screen(), Screen::AppInfo);
+    }
+
+    fn stop_btn_center(row: &InfoRowView) -> (i32, i32) {
+        (
+            APP_INFO_LAYOUT.stop_x + APP_INFO_LAYOUT.stop_width / 2,
+            row.y + APP_INFO_LAYOUT.stop_top_offset + APP_INFO_LAYOUT.stop_height / 2,
+        )
+    }
+
+    #[test]
+    fn app_info_stop_running_app_transitions_to_stopping_and_none_without_restarting() {
+        let apps = vec![app("stopper", AppKind::Task, false, true)];
+        let settings = LauncherSettings {
+            on_ignition: BTreeMap::from([(id("stopper"), true)]),
+            ..LauncherSettings::default()
+        };
+        let mut l = ready_launcher(apps, settings, Memory::default(), true);
+        l.handle(Event::NodeState(7), Duration::from_secs(10));
+        l.handle(Event::Ignition(Some(true)), Duration::from_secs(10));
+        l.handle(Event::StartAccepted(id("stopper")), Duration::from_secs(11));
+        l.handle(
+            Event::Unit(
+                id("stopper"),
+                UnitSnapshot {
+                    active_state: ActiveState::Active,
+                    main_pid: 42,
+                    ..Default::default()
+                },
+            ),
+            Duration::from_secs(12),
+        );
+
+        open_info(&mut l, 13);
+        let rows = info_rows(&l.page()).to_vec();
+        // Launcher row never shows a Stop button.
+        assert_eq!(rows[0].stop, InfoRowStop::None);
+        assert_eq!(rows[1].stop, InfoRowStop::Stop);
+        let (sx, sy) = stop_btn_center(&rows[1]);
+        // Bottom edge of the Stop button (y+95, below switch bottom y+87) also hits StopApp.
+        assert_eq!(
+            l.page().hit_test(APP_INFO_LAYOUT.stop_x + 5, rows[1].y + 95),
+            Some(HitTarget::StopApp(id("stopper")))
+        );
+
+        // Tap Stop -> Action::Stop emitted, button replaced by "Stopping…", target removed.
+        let a_stop = tap(&mut l, sx, sy, 14);
+        assert_eq!(a_stop, vec![Action::Stop(id("stopper"))]);
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+        assert_eq!(l.page().hit_test(sx, sy), None);
+
+        // Second tap while stopping does nothing.
+        assert!(tap(&mut l, sx, sy, 15).is_empty());
+
+        // Unit finishes stopping -> nothing shown, row y unchanged, no auto-restart.
+        let a_gone = l.handle(
+            Event::Unit(id("stopper"), snap(ActiveState::Inactive)),
+            Duration::from_secs(16),
+        );
+        assert!(!a_gone.contains(&Action::Start(id("stopper"))));
+        let rows_after = info_rows(&l.page()).to_vec();
+        assert_eq!(rows_after[1].stop, InfoRowStop::None);
+        assert_eq!(rows_after[1].y, rows[1].y);
+
+        // Next ignition cycle starts it again.
+        l.handle(Event::Ignition(Some(false)), Duration::from_secs(17));
+        let a_ign = l.handle(Event::Ignition(Some(true)), Duration::from_secs(18));
+        assert!(a_ign.contains(&Action::Start(id("stopper"))));
+    }
+
+    #[test]
+    fn app_info_stop_starting_and_queued_and_stopped_meanwhile() {
+        let apps = vec![
+            app("a-starting", AppKind::Top, false, false),
+            app("b-queued", AppKind::Task, false, false),
+            app("c-stopped", AppKind::Window, false, false),
+        ];
+        let mem = Memory {
+            booted: true,
+            queue: vec![
+                QueueItem { id: id("a-starting"), reason: QueueReason::User },
+                QueueItem { id: id("b-queued"), reason: QueueReason::User },
+            ],
+            ..Memory::default()
+        };
+        let mut l = ready_launcher(apps, LauncherSettings::default(), mem, true);
+        // `a-starting` is now actively starting (in flight); `b-queued` is still Inactive and
+        // waiting behind it in the queue.
+        l.handle(Event::Unit(id("c-stopped"), snap(ActiveState::Active)), Duration::from_secs(5));
+
+        open_info(&mut l, 6);
+        let rows = info_rows(&l.page()).to_vec();
+        assert_eq!(rows[1].stop, InfoRowStop::Stop); // a-starting
+        assert_eq!(rows[2].stop, InfoRowStop::Stop); // b-queued
+
+        // Tapping Stop on queued-only app dequeues it without sending Action::Stop or Stopping….
+        let (bx, by) = stop_btn_center(&rows[2]);
+        let a2 = tap(&mut l, bx, by, 7);
+        assert!(!a2.iter().any(|a| matches!(a, Action::Stop(_))));
+        assert!(a2.contains(&Action::SaveMemory));
+        assert_eq!(info_rows(&l.page())[2].stop, InfoRowStop::None);
+
+        // Tapping Stop on starting app sends Action::Stop, removes it from queue, and shows Stopping….
+        let (ax, ay) = stop_btn_center(&rows[1]);
+        let a1 = tap(&mut l, ax, ay, 8);
+        assert!(a1.contains(&Action::Stop(id("a-starting"))));
+        assert!(a1.contains(&Action::SaveMemory));
+        assert!(l.memory().queue.is_empty());
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+
+        // Stopped meanwhile: if c-stopped becomes Inactive before tap lands, tap is a no-op.
+        // Scroll down one row so c-stopped is visible.
+        l.handle(Event::TouchDown { x: 400, y: 280 }, Duration::from_secs(9));
+        l.handle(Event::TouchMove { x: 400, y: 178 }, Duration::from_secs(9));
+        l.handle(Event::TouchUp { x: 400, y: 178 }, Duration::from_secs(9));
+        let (cx, cy) = stop_btn_center(&info_rows(&l.page())[3]);
+        l.handle(
+            Event::Unit(id("c-stopped"), snap(ActiveState::Inactive)),
+            Duration::from_secs(10),
+        );
+        assert!(tap(&mut l, cx, cy, 10).is_empty());
+    }
+
+    #[test]
+    fn app_info_stop_hung_app_stays_stopping_with_one_stop_per_four_seconds() {
+        let apps = vec![app("hung", AppKind::Window, false, false)];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        let active =
+            UnitSnapshot { active_state: ActiveState::Active, main_pid: 99, ..Default::default() };
+        l.handle(Event::Unit(id("hung"), active.clone()), Duration::from_secs(5));
+        open_info(&mut l, 6);
+        let (sx, sy) = stop_btn_center(&info_rows(&l.page())[1]);
+
+        // Tap Stop -> one Action::Stop at t=10.
+        assert_eq!(tap(&mut l, sx, sy, 10), vec![Action::Stop(id("hung"))]);
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+
+        // App ignores stop: polls at t=11..13 report Active, must stay Stopping… and emit 0 stops.
+        for t in 11..=13 {
+            let a_unit = l.handle(Event::Unit(id("hung"), active.clone()), Duration::from_secs(t));
+            let a_tick = l.handle(Event::Tick, Duration::from_secs(t));
+            assert!(!a_unit.contains(&Action::Stop(id("hung"))));
+            assert!(!a_tick.contains(&Action::Stop(id("hung"))));
+            assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+            assert_eq!(l.page().hit_test(sx, sy), None);
+        }
+
+        // At t=14 (4 s later) -> exactly one retry.
+        let retry1 = l.handle(Event::Tick, Duration::from_secs(14));
+        assert_eq!(retry1.iter().filter(|a| **a == Action::Stop(id("hung"))).count(), 1);
+
+        // Polls and ticks at t=15..17 emit 0 stops; t=18 emits one more retry.
+        for t in 15..=17 {
+            let a_unit = l.handle(Event::Unit(id("hung"), active.clone()), Duration::from_secs(t));
+            let a_tick = l.handle(Event::Tick, Duration::from_secs(t));
+            assert!(!a_unit.contains(&Action::Stop(id("hung"))));
+            assert!(!a_tick.contains(&Action::Stop(id("hung"))));
+            assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+        }
+        let retry2 = l.handle(Event::Tick, Duration::from_secs(18));
+        assert_eq!(retry2.iter().filter(|a| **a == Action::Stop(id("hung"))).count(), 1);
+
+        // Once Inactive arrives, Stopping… clears and retries cease.
+        l.handle(Event::Unit(id("hung"), snap(ActiveState::Inactive)), Duration::from_secs(19));
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::None);
+        assert!(
+            !l.handle(Event::Tick, Duration::from_secs(25)).contains(&Action::Stop(id("hung")))
+        );
+    }
+
+    #[test]
+    fn dashboard_replacement_ignoring_stop_stays_stopping_with_one_stop_per_four_seconds() {
+        let apps = vec![
+            app("dash-a", AppKind::Top, false, false),
+            app("dash-b", AppKind::Top, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::NodeState(7), Duration::from_secs(1));
+        let active =
+            UnitSnapshot { active_state: ActiveState::Active, main_pid: 55, ..Default::default() };
+        l.handle(Event::Unit(id("dash-a"), active.clone()), Duration::from_secs(5));
+        l.handle(Event::Visible(true), Duration::from_secs(5));
+
+        // Tap dash-b tile (col 1, row 0) -> stops dash-a once at t=10.
+        let a_tap = tap(&mut l, 400, 120, 10);
+        assert_eq!(a_tap.iter().filter(|a| **a == Action::Stop(id("dash-a"))).count(), 1);
+        assert!(!a_tap.contains(&Action::Start(id("dash-b"))));
+        assert_eq!(
+            grid_tiles(&l.page())[0].status,
+            Some(("Stopping…".to_owned(), StatusTone::Pending))
+        );
+
+        // dash-a ignores stop: Active polls and ticks at t=11..13 emit 0 stops and keep Stopping….
+        for t in 11..=13 {
+            let a_unit =
+                l.handle(Event::Unit(id("dash-a"), active.clone()), Duration::from_secs(t));
+            let a_tick = l.handle(Event::Tick, Duration::from_secs(t));
+            assert!(!a_unit.contains(&Action::Stop(id("dash-a"))));
+            assert!(!a_tick.contains(&Action::Stop(id("dash-a"))));
+            assert!(!a_tick.contains(&Action::Start(id("dash-b"))));
+            assert_eq!(
+                grid_tiles(&l.page())[0].status,
+                Some(("Stopping…".to_owned(), StatusTone::Pending))
+            );
+        }
+
+        // At t=14 (4 s later) -> exactly one retry; dash-b still waits.
+        let retry = l.handle(Event::Tick, Duration::from_secs(14));
+        assert_eq!(retry.iter().filter(|a| **a == Action::Stop(id("dash-a"))).count(), 1);
+        assert!(!retry.contains(&Action::Start(id("dash-b"))));
+
+        // When dash-a finally goes Inactive, dash-b starts.
+        let a_done = l.handle(
+            Event::Unit(id("dash-a"), snap(ActiveState::Inactive)),
+            Duration::from_secs(15),
+        );
+        assert!(a_done.contains(&Action::Start(id("dash-b"))));
+    }
+
+    #[test]
+    fn app_info_stop_with_unknown_unit_sends_stop_and_clears_queue() {
+        let apps = vec![app("flaky", AppKind::Window, false, false)];
+        let mem = Memory {
+            booted: true,
+            queue: vec![QueueItem { id: id("flaky"), reason: QueueReason::User }],
+            ..Memory::default()
+        };
+        let mut l = ready_launcher(apps, LauncherSettings::default(), mem, true);
+        // Transient StartFailed sets unit to None (unknown) while keeping it in the queue.
+        l.handle(Event::StartFailed { id: id("flaky"), refused: false }, Duration::from_secs(5));
+        open_info(&mut l, 6);
+        let rows = info_rows(&l.page()).to_vec();
+        assert_eq!(rows[1].stop, InfoRowStop::Stop);
+
+        let (sx, sy) = stop_btn_center(&rows[1]);
+        let a_stop = tap(&mut l, sx, sy, 7);
+        assert!(a_stop.contains(&Action::Stop(id("flaky"))));
+        assert!(a_stop.contains(&Action::SaveMemory));
+        assert!(l.memory().queue.is_empty());
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+
+        l.handle(Event::Unit(id("flaky"), snap(ActiveState::Inactive)), Duration::from_secs(8));
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::None);
+    }
+
+    #[test]
+    fn apps_reloaded_drops_wanted_stop_of_removed_app() {
+        let apps = vec![app("gone", AppKind::Top, false, false)];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Unit(id("gone"), snap(ActiveState::Active)), Duration::from_secs(5));
+        open_info(&mut l, 6);
+        let (sx, sy) = stop_btn_center(&info_rows(&l.page())[1]);
+        assert_eq!(tap(&mut l, sx, sy, 10), vec![Action::Stop(id("gone"))]);
+
+        // App is removed from apps/ while stop was still wanted.
+        l.handle(
+            Event::AppsReloaded {
+                apps: Vec::new(),
+                backups: BTreeMap::new(),
+                bundled_ids: BTreeSet::new(),
+                units_changed: false,
+            },
+            Duration::from_secs(11),
+        );
+        // Future ticks must never repeat Action::Stop for the removed app.
+        assert!(
+            !l.handle(Event::Tick, Duration::from_secs(20)).contains(&Action::Stop(id("gone")))
+        );
+    }
+
+    #[test]
+    fn app_info_stop_offline_bus_safe_mode_and_pending_job() {
+        let apps = vec![app("job-app", AppKind::Task, true, true)];
+        let mem = Memory { safe_mode: true, ..Memory::default() };
+        let mut l = ready_launcher(apps, LauncherSettings::default(), mem, true);
+        // Inactive with pending job counts as starting -> Stop button shown even in safe mode.
+        l.handle(
+            Event::Unit(
+                id("job-app"),
+                UnitSnapshot {
+                    active_state: ActiveState::Inactive,
+                    has_job: true,
+                    ..Default::default()
+                },
+            ),
+            Duration::from_secs(5),
+        );
+        open_info(&mut l, 6);
+        let rows = info_rows(&l.page()).to_vec();
+        assert_eq!(rows[1].stop, InfoRowStop::Stop);
+        assert!(matches!(rows[1].on_boot, Some(SwitchView::Disabled { .. })));
+
+        // Bus goes offline before tap: tapping Stop immediately shows Stopping… and dispatches
+        // Action::Stop as soon as the bus reconnects.
+        l.handle(Event::BusReady(false), Duration::from_secs(7));
+        let (sx, sy) = stop_btn_center(&rows[1]);
+        assert!(tap(&mut l, sx, sy, 8).is_empty());
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stopping);
+        assert_eq!(l.page().hit_test(sx, sy), None);
+
+        let a_reconn = l.handle(Event::BusReady(true), Duration::from_secs(9));
+        assert!(a_reconn.contains(&Action::Stop(id("job-app"))));
+    }
+
+    #[test]
+    fn app_info_drag_starting_on_stop_button_scrolls_and_does_not_stop() {
+        let apps = vec![
+            app("app-a", AppKind::Window, false, false),
+            app("app-b", AppKind::Top, false, false),
+            app("app-c", AppKind::Task, false, true),
+            app("app-d", AppKind::Top, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Unit(id("app-a"), snap(ActiveState::Active)), Duration::from_secs(5));
+        open_info(&mut l, 6);
+        let (sx, sy) = stop_btn_center(&info_rows(&l.page())[1]);
+
+        // Vertical drag starting on the Stop button scrolls the list and must NOT stop app-a.
+        l.handle(Event::TouchDown { x: sx, y: sy }, Duration::from_secs(7));
+        l.handle(Event::TouchMove { x: sx, y: sy - 40 }, Duration::from_secs(7));
+        let actions = l.handle(Event::TouchUp { x: sx, y: sy - 40 }, Duration::from_secs(7));
+        assert!(actions.is_empty());
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stop);
+
+        // Horizontal drag (even with 0 scroll) starting on the Stop button must NOT stop app-a.
+        let (sx2, sy2) = stop_btn_center(&info_rows(&l.page())[1]);
+        l.handle(Event::TouchDown { x: sx2, y: sy2 }, Duration::from_secs(8));
+        l.handle(Event::TouchMove { x: sx2 + 20, y: sy2 }, Duration::from_secs(8));
+        let actions2 = l.handle(Event::TouchUp { x: sx2 + 20, y: sy2 }, Duration::from_secs(8));
+        assert!(actions2.is_empty());
+        assert_eq!(info_rows(&l.page())[1].stop, InfoRowStop::Stop);
+    }
+
+    #[test]
+    fn app_info_hides_stop_button_only_for_app_being_updated_or_reverted() {
+        let apps = vec![
+            app("app-a", AppKind::Top, false, false),
+            app("app-b", AppKind::Window, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.set_update_inventory(BTreeMap::new(), BTreeSet::from([id("app-a"), id("app-b")]));
+        l.handle(Event::Unit(id("app-a"), snap(ActiveState::Active)), Duration::from_secs(5));
+        l.handle(Event::Unit(id("app-b"), snap(ActiveState::Active)), Duration::from_secs(5));
+        open_info(&mut l, 6);
+
+        // Updating app-a hides app-a's Stop button, while app-b keeps its Stop button.
+        l.handle(
+            Event::UpdatePoll {
+                active: true,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::App(id("app-a")),
+                    phase: crate::update::status::UpdatePhase::Downloading,
+                    percent: Some(40),
+                    message: String::new(),
+                }),
+            },
+            Duration::from_secs(7),
+        );
+        let page = l.page();
+        let rows = info_rows(&page);
+        assert_eq!(rows[1].stop, InfoRowStop::None);
+        assert_eq!(rows[2].stop, InfoRowStop::Stop);
+
+        // Reverting app-b hides app-b's Stop button.
+        l.handle(
+            Event::UpdatePoll {
+                active: true,
+                status: Some(crate::update::status::UpdateStatus {
+                    op: UpdateOp::Revert(id("app-b")),
+                    phase: crate::update::status::UpdatePhase::Reverting,
+                    percent: None,
+                    message: String::new(),
+                }),
+            },
+            Duration::from_secs(8),
+        );
+        assert_eq!(info_rows(&l.page())[2].stop, InfoRowStop::None);
     }
 }

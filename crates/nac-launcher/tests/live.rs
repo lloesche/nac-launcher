@@ -453,5 +453,53 @@ sync"#,
     })
     .expect("nac-app-win-a.service should be stopped after tapping win-b");
 
-    eprintln!("all 9 handover steps passed! screenshots in {}", shot_dir().display());
+    // 10. Stop button in App info: start win-a, return to grid, open App info, confirm win-a is
+    // still running, tap Stop on win-a -> clean stop (`inactive`), process gone, and stays stopped
+    // past `RestartSec` (5 s).
+    eprintln!("step 10: start win-a, open App info, tap Stop on win-a");
+    unit.tap(200, 260).expect("close win-b before step 10");
+    wait_touch_or_diag(&unit, "10a-launcher-before-win-a", Duration::from_secs(45), is_launcher_bg);
+    unit.tap(140, 150).expect("tap win-a tile");
+    wait_touch_or_diag(&unit, "10b-win-a-open", Duration::from_secs(60), is_solid_green);
+    let pid_a10 = service_main_pid(&unit, "nac-app-win-a.service");
+    unit.tap(200, 260).expect("close win-a to launcher grid");
+    wait_touch_or_diag(&unit, "10c-launcher-grid", Duration::from_secs(45), is_launcher_bg);
+    // Tap bottom-right "App info" corner (page [610, 365, 190, 60] -> screen y + 55).
+    unit.tap(700, 450).expect("open App info");
+    std::thread::sleep(Duration::from_millis(600));
+    let before_stop = unit
+        .exec("systemctl is-active nac-app-win-a.service || true", Duration::from_secs(10))
+        .expect("check win-a active before Stop tap");
+    assert_eq!(
+        before_stop.stdout.trim(),
+        "active",
+        "win-a must still be running right before tapping Stop in App info"
+    );
+    // Row 0 is Launcher (y=60), Row 1 is win-a (y=162). Stop button is [100, 198, 110, 60] ->
+    // center (155, 228) in page coords, (155, 283) in screen coords.
+    unit.tap(155, 283).expect("tap Stop on win-a in App info");
+    unit.wait_until(Duration::from_secs(30), Duration::from_secs(1), |u| {
+        let out = u.exec(
+            &format!(
+                "systemctl is-active nac-app-win-a.service || true; test ! -d /proc/{pid_a10} && echo GONE || true"
+            ),
+            Duration::from_secs(10),
+        )?;
+        let gone = out.stdout.lines().any(|l| l.trim() == "GONE");
+        let inactive = out.stdout.lines().next().map(str::trim) == Some("inactive");
+        Ok((gone && inactive).then_some(()))
+    })
+    .expect("nac-app-win-a.service must stop cleanly (inactive, process gone) after Stop tap");
+    // Verify it does not auto-restart after RestartSec (5 s).
+    std::thread::sleep(Duration::from_secs(7));
+    let after_wait = unit
+        .exec("systemctl is-active nac-app-win-a.service || true", Duration::from_secs(10))
+        .expect("check win-a stays stopped after RestartSec");
+    assert_eq!(
+        after_wait.stdout.trim(),
+        "inactive",
+        "win-a must stay inactive after RestartSec (5 s)"
+    );
+
+    eprintln!("all 10 handover steps passed! screenshots in {}", shot_dir().display());
 }
