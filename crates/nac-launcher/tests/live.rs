@@ -164,6 +164,11 @@ fn service_main_pid(unit: &TestUnit, service: &str) -> u32 {
     pid
 }
 
+/// Prints `ActiveState=…` of win-a's service. `systemctl is-active` won't do for one that has ended:
+/// once the unit's systemd has unloaded it, the answer is `unknown`.
+const WIN_A_STATE: &str =
+    "SYSTEMD_PAGER=cat systemctl show --no-pager -p ActiveState nac-app-win-a.service";
+
 fn shot_dir() -> PathBuf {
     env::var_os("NAC_LIVE_SHOT_DIR")
         .filter(|v| !v.is_empty())
@@ -480,24 +485,22 @@ sync"#,
     unit.tap(155, 283).expect("tap Stop on win-a in App info");
     unit.wait_until(Duration::from_secs(30), Duration::from_secs(1), |u| {
         let out = u.exec(
-            &format!(
-                "systemctl is-active nac-app-win-a.service || true; test ! -d /proc/{pid_a10} && echo GONE || true"
-            ),
+            &format!("{WIN_A_STATE}; test ! -d /proc/{pid_a10} && echo GONE || true"),
             Duration::from_secs(10),
         )?;
         let gone = out.stdout.lines().any(|l| l.trim() == "GONE");
-        let inactive = out.stdout.lines().next().map(str::trim) == Some("inactive");
+        let inactive = out.stdout.lines().any(|l| l.trim() == "ActiveState=inactive");
         Ok((gone && inactive).then_some(()))
     })
     .expect("nac-app-win-a.service must stop cleanly (inactive, process gone) after Stop tap");
     // Verify it does not auto-restart after RestartSec (5 s).
     std::thread::sleep(Duration::from_secs(7));
     let after_wait = unit
-        .exec("systemctl is-active nac-app-win-a.service || true", Duration::from_secs(10))
+        .exec(WIN_A_STATE, Duration::from_secs(10))
         .expect("check win-a stays stopped after RestartSec");
     assert_eq!(
         after_wait.stdout.trim(),
-        "inactive",
+        "ActiveState=inactive",
         "win-a must stay inactive after RestartSec (5 s)"
     );
 
