@@ -30,6 +30,16 @@ pub const BUS_NAME: &str = "conn.brw.Browser1000000";
 /// Wait limit for starting and verifying the launcher or original browser.
 const START_WAIT_LIMIT: Duration = Duration::from_secs(35);
 
+/// Wait limit for the unit's browser to claim `BUS_NAME` during boot before modifying unit files
+/// or restarting `ovip-pi-wb-0-0.service`. Restarting it while `BUS_NAME` still has no owner
+/// leaves `PortalBrowserApplication` without a page window (black Connect Apps screen) until the
+/// next real start.
+const BROWSER_READY_WAIT_LIMIT: Duration = Duration::from_secs(60);
+
+/// Warning appended when `BUS_NAME` still had no owner after [`BROWSER_READY_WAIT_LIMIT`].
+const BLACK_PAGE_WARNING: &str = "The unit's browser did not finish starting in time; the \
+    launcher's page may stay black until the unit's next real start.";
+
 /// Stability window for PC installs, uninstalls, and rollback verification.
 const PC_STABILITY_SECS: usize = 3;
 
@@ -410,6 +420,23 @@ fn run_install_inner<O: UnitOps, R: Read>(
         );
     }
 
+    // Wait for the unit's browser to finish claiming `BUS_NAME` BEFORE detaching or touching any
+    // live files, so Ctrl+C during the wait leaves nothing behind.
+    let mut warnings = Vec::new();
+    match wait_for_browser_ready(ops, on_progress) {
+        BrowserWait::Ready => {}
+        BrowserWait::ShuttingDown => {
+            let _ = fs::remove_dir_all(&stage);
+            return ActionResult::fail(
+                paths,
+                ops,
+                "The unit is shutting down; try again after the next start.".to_owned(),
+                warnings,
+            );
+        }
+        BrowserWait::TimedOut => warnings.push(BLACK_PAGE_WARNING.to_owned()),
+    }
+
     // Upload is verified: ignore HUP and finish on the unit even if SSH drops now.
     on_detached();
     on_progress(match mode {
@@ -417,7 +444,6 @@ fn run_install_inner<O: UnitOps, R: Read>(
         InstallMode::LauncherOnly => "Package verified; updating launcher.",
     });
 
-    let mut warnings = Vec::new();
     let installed = paths.dropin().is_file();
     if !installed {
         nac_apps::confirm_launcher_update(&paths.launcher_dir());
@@ -597,6 +623,20 @@ pub fn run_uninstall<O: UnitOps>(
         );
     }
 
+    let mut warnings = Vec::new();
+    match wait_for_browser_ready(ops, on_progress) {
+        BrowserWait::Ready => {}
+        BrowserWait::ShuttingDown => {
+            return ActionResult::fail(
+                paths,
+                ops,
+                "The unit is shutting down; try again after the next start.".to_owned(),
+                warnings,
+            );
+        }
+        BrowserWait::TimedOut => warnings.push(BLACK_PAGE_WARNING.to_owned()),
+    }
+
     on_detached();
     on_progress("Restoring the original browser configuration.");
 
@@ -607,12 +647,14 @@ pub fn run_uninstall<O: UnitOps>(
                 paths,
                 ops,
                 format!("Could not read system files [{err}]."),
-                Vec::new(),
+                warnings,
             );
         }
     };
     let (wanted_files, wm_warning) = sysfiles::wanted(&before_files, Target::Original);
-    let warnings: Vec<String> = wm_warning.into_iter().collect();
+    if let Some(w) = wm_warning {
+        warnings.push(w);
+    }
     let wm_changed = before_files.window_manager != wanted_files.window_manager;
     let dropin_changed = before_files.dropin != wanted_files.dropin;
 
@@ -789,6 +831,42 @@ fn restore_prev_binary(paths: &Paths) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::new(io::ErrorKind::NotFound, "no previous launcher binary"))
+    }
+}
+
+enum BrowserWait {
+    Ready,
+    ShuttingDown,
+    TimedOut,
+}
+
+/// Waits up to [`BROWSER_READY_WAIT_LIMIT`] for `BUS_NAME` to have an owner before touching live
+/// files or restarting `ovip-pi-wb-0-0.service`. Returns immediately with no progress line when
+/// `BUS_NAME` is already owned or the service is already in a failed state.
+fn wait_for_browser_ready<O: UnitOps>(
+    ops: &mut O,
+    on_progress: &mut dyn FnMut(&str),
+) -> BrowserWait {
+    if ops.bus_owner().is_some() || ops.service_state().is_some_and(|s| s.failed) {
+        return BrowserWait::Ready;
+    }
+    on_progress("Waiting for the unit to finish starting.");
+    let start_at = ops.elapsed();
+    while ops.elapsed().saturating_sub(start_at) < BROWSER_READY_WAIT_LIMIT {
+        if ops.is_shutting_down() {
+            return BrowserWait::ShuttingDown;
+        }
+        if ops.bus_owner().is_some() || ops.service_state().is_some_and(|s| s.failed) {
+            return BrowserWait::Ready;
+        }
+        ops.sleep(Duration::from_secs(1));
+    }
+    if ops.is_shutting_down() {
+        BrowserWait::ShuttingDown
+    } else if ops.bus_owner().is_some() {
+        BrowserWait::Ready
+    } else {
+        BrowserWait::TimedOut
     }
 }
 
@@ -1149,6 +1227,7 @@ WindowManagerService 200 180
         svc_none_once: bool,
         svc_always_none: bool,
         bus_always_none: bool,
+        bus_none_until_secs: u64,
         crash_loop: bool,
         die_after_secs: Option<usize>,
         on_remount: Option<RemountHook>,
@@ -1208,6 +1287,7 @@ WindowManagerService 200 180
                 svc_none_once: false,
                 svc_always_none: false,
                 bus_always_none: false,
+                bus_none_until_secs: 0,
                 crash_loop: false,
                 die_after_secs: None,
                 on_remount: None,
@@ -1333,7 +1413,11 @@ WindowManagerService 200 180
             Some(self.svc.clone())
         }
         fn bus_owner(&self) -> Option<BusOwner> {
-            if self.bus_always_none || !self.svc.active || self.svc.main_pid == 0 {
+            if self.bus_always_none
+                || !self.svc.active
+                || self.svc.main_pid == 0
+                || self.clock < Duration::from_secs(self.bus_none_until_secs)
+            {
                 return None;
             }
             if !self.svc.exe_is_launcher && self.hang_original {
@@ -2224,6 +2308,143 @@ WindowManagerService 200 180
         assert!(res2.message.contains("not installed"), "{}", res2.message);
         assert!(!paths.launcher_bin().exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_waits_for_browser_bus_owner_before_touching_files_or_detaching() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        unit.bus_none_until_secs = 4;
+        let paths = unit.paths.clone();
+        let bundle = simple_bundle(b"launcher-v1");
+
+        let mut progress = Vec::new();
+        let mut detached_at = None;
+        let res = run_install(
+            &paths,
+            &mut unit,
+            bundle.len(),
+            &bundle[..],
+            &mut || detached_at = Some(true),
+            &mut |msg| progress.push(msg.to_owned()),
+        );
+        assert!(res.ok, "{}", res.message);
+        assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+        assert_eq!(detached_at, Some(true));
+        assert_eq!(
+            progress
+                .iter()
+                .filter(|m| m.as_str() == "Waiting for the unit to finish starting.")
+                .count(),
+            1
+        );
+        // The wait line must appear BEFORE the upload-complete/installing line (which follows detach).
+        let wait_idx =
+            progress.iter().position(|m| m == "Waiting for the unit to finish starting.").unwrap();
+        let inst_idx = progress.iter().position(|m| m.starts_with("Upload complete;")).unwrap();
+        assert!(wait_idx < inst_idx);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_when_bus_already_owned_prints_no_wait_line_and_has_no_delay() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        let bundle = simple_bundle(b"launcher-v1");
+
+        let mut progress = Vec::new();
+        let res =
+            run_install(&paths, &mut unit, bundle.len(), &bundle[..], &mut || {}, &mut |msg| {
+                progress.push(msg.to_owned())
+            });
+        assert!(res.ok, "{}", res.message);
+        assert!(!progress.iter().any(|m| m.contains("Waiting for the unit")));
+        assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_proceeds_with_black_page_warning_when_browser_wait_times_out() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        // Bus stays unowned past the entire 60 s wait, then the new launcher claims it after restart.
+        unit.bus_none_until_secs = 61;
+        let paths = unit.paths.clone();
+        let bundle = simple_bundle(b"launcher-v1");
+
+        let mut progress = Vec::new();
+        let res =
+            run_install(&paths, &mut unit, bundle.len(), &bundle[..], &mut || {}, &mut |msg| {
+                progress.push(msg.to_owned())
+            });
+        assert!(res.ok, "{}", res.message);
+        assert!(progress.iter().any(|m| m == "Waiting for the unit to finish starting."));
+        assert!(
+            res.warnings
+                .iter()
+                .any(|w| w.contains("may stay black until the unit's next real start")),
+            "expected black-page warning, got {:?}",
+            res.warnings
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_and_uninstall_abort_cleanly_if_shutdown_arrives_during_browser_wait() {
+        // 1. install
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        unit.bus_none_until_secs = 30;
+        unit.shutdown_after_ticks = Some(2);
+        let paths = unit.paths.clone();
+        let bundle = simple_bundle(b"launcher-v1");
+
+        let mut detached = false;
+        let res = run_install(
+            &paths,
+            &mut unit,
+            bundle.len(),
+            &bundle[..],
+            &mut || detached = true,
+            &mut |_| {},
+        );
+        assert!(!res.ok);
+        assert!(res.message.contains("shutting down"), "{}", res.message);
+        assert!(!detached, "must not detach while still waiting before touching files");
+        assert!(unit.remount_calls.is_empty(), "must not remount / during boot wait");
+        assert!(!paths.dropin().exists());
+        assert!(!paths.launcher_bin().exists());
+        assert!(!paths.stage_dir().exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        // 2. uninstall
+        let (mut unit2, dir2) = FakeUnit::new(MountMode::Ro);
+        unit2.bus_none_until_secs = 30;
+        unit2.shutdown_after_ticks = Some(2);
+        let paths2 = unit2.paths.clone();
+        fs::write(paths2.dropin(), sysfiles::DROPIN_CONTENT).unwrap();
+        let mut detached2 = false;
+        let res2 = run_uninstall(&paths2, &mut unit2, &mut || detached2 = true, &mut |_| {});
+        assert!(!res2.ok);
+        assert!(res2.message.contains("shutting down"), "{}", res2.message);
+        assert!(!detached2);
+        assert!(unit2.remount_calls.is_empty());
+        assert!(paths2.dropin().exists());
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn uninstall_waits_for_browser_bus_owner_before_detaching() {
+        let (mut unit, dir) = FakeUnit::new(MountMode::Ro);
+        let paths = unit.paths.clone();
+        fs::write(paths.dropin(), sysfiles::DROPIN_CONTENT).unwrap();
+        fs::write(paths.wm_conf(), SWAPPED_WM).unwrap();
+        unit.bus_none_until_secs = 3;
+
+        let mut progress = Vec::new();
+        let res =
+            run_uninstall(&paths, &mut unit, &mut || {}, &mut |msg| progress.push(msg.to_owned()));
+        assert!(res.ok, "{}", res.message);
+        assert!(res.warnings.is_empty(), "unexpected warnings: {:?}", res.warnings);
+        assert_eq!(progress[0], "Waiting for the unit to finish starting.");
         let _ = fs::remove_dir_all(&dir);
     }
 }

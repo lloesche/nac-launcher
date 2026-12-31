@@ -30,11 +30,11 @@ const BUNDLE: Option<&[u8]> = None;
 /// Wall-clock limit for copying `nac-launcher-setup` to `/tmp` on the unit.
 const COPY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Wall-clock limit for `install` (upload + runtime/apps swap + system update + check + rollback).
-const INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+/// Wall-clock limit for `install` (upload + boot wait + runtime/apps swap + system update + check + rollback).
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(240);
 
-/// Wall-clock limit for `uninstall`.
-const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(90);
+/// Wall-clock limit for `uninstall` (boot wait + restore + check + cleanup).
+const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Wall-clock limit for `status`.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);

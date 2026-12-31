@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nac_launcher_setup::bundle::encode_bundle;
-use nac_testbed::{Options, TestUnit};
+use nac_testbed::{Options, Picture, Screen, TestUnit};
 
 fn test_bundle(launcher: &[u8]) -> Vec<u8> {
     encode_bundle(&[
@@ -700,4 +700,182 @@ fn assert_no_leftovers(unit: &TestUnit) {
         )
         .expect("check leftover temp files");
     assert_eq!(leftovers.exit_code, 0, "leftover temp files remained after recovery");
+}
+
+fn is_launcher_bg(pic: &Picture) -> bool {
+    let Some([r, g, b, _]) = pic.pixel(400, 320) else {
+        return false;
+    };
+    r <= 40 && g <= 55 && (25..=70).contains(&b)
+}
+
+#[test]
+#[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_TEST_LAUNCHER"]
+fn install_during_early_boot_shows_launcher_page_without_reboot() {
+    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
+    let launcher_bin = required_binary("NAC_TEST_LAUNCHER");
+    let bundle = test_bundle(&launcher_bin);
+
+    let mut unit = start_unit();
+    // Pre-stage setup and bundle on eMMC, enable Connect Apps, and add a small delay only on the
+    // stock browser's boot startup (no-op once 99-launcher.conf exists) so SSH is deterministically
+    // ready while stock WebBrowser has not yet claimed conn.brw.Browser1000000.
+    let prep = unit
+        .exec(
+            "mkdir -p /mnt/mmc_ovip_rw/.live-boot-test && \
+             mount -o remount,rw / && \
+             touch /usr/share/brw/local/ActivateWebPortal.txt && \
+             mkdir -p /etc/systemd/system/ovip-pi-wb-0-0.service.d && \
+             printf '[Service]\\nExecStartPre=/bin/sleep 10\\n' \
+               >/etc/systemd/system/ovip-pi-wb-0-0.service.d/00-test-delay.conf && \
+             sync && mount -o remount,ro /",
+            Duration::from_secs(30),
+        )
+        .expect("prepare unit for early-boot test");
+    assert_eq!(prep.exit_code, 0, "prepare failed:\n{}", prep.stdout);
+    unit.put_bytes(
+        &setup_bin,
+        "/mnt/mmc_ovip_rw/.live-boot-test/setup",
+        0o700,
+        Duration::from_secs(60),
+    )
+    .expect("upload setup");
+    unit.put_bytes(
+        &bundle,
+        "/mnt/mmc_ovip_rw/.live-boot-test/bundle.nacb",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload bundle");
+    let _ = unit.exec("sync", Duration::from_secs(15));
+    unit.reboot().expect("reboot stock unit");
+
+    // Confirm we are in the early-boot window where stock WebBrowser has NOT yet claimed
+    // conn.brw.Browser1000000 (without the boot wait, installing here leaves a black page).
+    let before_owner = unit
+        .exec(
+            "dbus-send --system --print-reply --dest=org.freedesktop.DBus \
+             /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner \
+             string:conn.brw.Browser1000000 2>&1 || true",
+            Duration::from_secs(15),
+        )
+        .expect("query initial bus owner");
+    assert!(
+        before_owner.stdout.contains("NameHasNoOwner"),
+        "expected early-boot window with unowned conn.brw.Browser1000000, got:\n{}",
+        before_owner.stdout
+    );
+
+    let inst = unit
+        .exec(
+            &format!(
+                "/mnt/mmc_ovip_rw/.live-boot-test/setup install {} \
+                 </mnt/mmc_ovip_rw/.live-boot-test/bundle.nacb",
+                bundle.len()
+            ),
+            Duration::from_secs(180),
+        )
+        .expect("install during early boot");
+    let _ = unit.exec(
+        "rm -rf /mnt/mmc_ovip_rw/.live-boot-test && \
+         mount -o remount,rw / && \
+         rm -f /etc/systemd/system/ovip-pi-wb-0-0.service.d/00-test-delay.conf && \
+         sync && mount -o remount,ro /",
+        Duration::from_secs(30),
+    );
+    assert_eq!(inst.exit_code, 0, "install failed:\n{}", inst.stdout);
+    assert!(
+        inst.stdout.contains("Waiting for the unit to finish starting."),
+        "expected setup to wait for unit browser:\n{}",
+        inst.stdout
+    );
+    assert!(
+        !inst.stdout.contains("may stay black"),
+        "unexpected timeout warning:\n{}",
+        inst.stdout
+    );
+    assert_eq!(root_mount_mode(&unit), "ro");
+
+    // Without rebooting, open Connect Apps and verify the launcher page renders (not black).
+    // Retry sltShowPortalBrowserScreen while the HMI finishes its boot transition, just like
+    // `nac-launcher/tests/live.rs`.
+    let mut shown = false;
+    for _ in 0..6 {
+        let _ = unit.exec(
+            "dbus-send --system --print-reply --dest=com.ovip.hmi.PortalBrowserService \
+             /OPortalBrowserHMIService \
+             com.ovip.hmi.PortalBrowserHMIService.sltShowPortalBrowserScreen int32:0 || true",
+            Duration::from_secs(20),
+        );
+        if unit.wait_for_picture(Screen::Touch, Duration::from_secs(10), is_launcher_bg).is_ok() {
+            shown = true;
+            break;
+        }
+    }
+    assert!(
+        shown,
+        "Connect Apps stayed black after early-boot install without reboot\nsetup stdout:\n{}",
+        inst.stdout
+    );
+}
+
+#[test]
+#[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_TEST_LAUNCHER"]
+fn install_on_fully_booted_uncoded_unit_skips_wait_and_warning() {
+    let setup_bin = required_binary("NAC_LAUNCHER_SETUP");
+    let launcher_bin = required_binary("NAC_TEST_LAUNCHER");
+    let bundle = test_bundle(&launcher_bin);
+
+    let unit = start_unit();
+    // Base test machine has Connect Apps off in coding (no ActivateWebPortal.txt). Wait until
+    // the unit has finished booting (NodeState >= 5) and log what ovip-pi-wb-0-0.service shows.
+    let ns = unit
+        .wait_until(Duration::from_secs(120), Duration::from_secs(2), |u| {
+            let out = u.exec(
+                "dbus-send --system --print-reply --dest=org.genivi.NodeStateManager \
+                 /org/genivi/NodeStateManager/Consumer \
+                 org.genivi.NodeStateManager.Consumer.GetNodeState 2>/dev/null \
+                 | awk '/int32/{print $2; exit}'",
+                Duration::from_secs(10),
+            )?;
+            let val: i32 = out.stdout.trim().parse().unwrap_or(0);
+            Ok((val >= 5).then_some(val))
+        })
+        .expect("wait for NodeState >= 5 on uncoded unit");
+    let probe = unit
+        .exec(
+            "systemctl show --no-pager -p ActiveState -p SubState -p MainPID ovip-pi-wb-0-0.service; \
+             dbus-send --system --print-reply --dest=org.freedesktop.DBus \
+             /org/freedesktop/DBus org.freedesktop.DBus.GetNameOwner \
+             string:conn.brw.Browser1000000 2>&1 || true",
+            Duration::from_secs(30),
+        )
+        .expect("probe uncoded unit state");
+    eprintln!("uncoded booted unit (NodeState={ns}):\n{}", probe.stdout);
+
+    unit.put_bytes(&setup_bin, "/tmp/nac-launcher-setup-live", 0o700, Duration::from_secs(60))
+        .expect("upload setup");
+    unit.put_bytes(&bundle, "/tmp/bundle.nacb", 0o644, Duration::from_secs(60))
+        .expect("upload bundle");
+    let inst = unit
+        .exec(
+            &format!("/tmp/nac-launcher-setup-live install {} </tmp/bundle.nacb", bundle.len()),
+            Duration::from_secs(90),
+        )
+        .expect("install on uncoded booted unit");
+    assert_eq!(inst.exit_code, 0, "install failed:\n{}", inst.stdout);
+    assert!(
+        !inst.stdout.contains("Waiting for the unit to finish starting."),
+        "must not wait on a fully booted uncoded unit:\n{}",
+        inst.stdout
+    );
+    assert!(
+        !inst.stdout.contains("may stay black"),
+        "must not emit black-page warning on an uncoded unit:\n{}",
+        inst.stdout
+    );
+    assert!(
+        nac_launcher_install::CODING_HINT.contains("nac-coding set BZ3=on EHT=on"),
+        "coding hint must still point to nac-coding"
+    );
 }
