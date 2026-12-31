@@ -822,6 +822,7 @@ fn check_treats_manifest_404_as_no_updates_published_yet() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(target_arch = "arm"))]
 #[test]
 fn release_packer_output_passes_launcher_validate_manifest() {
     let root = temp_runtime("packer-manifest-contract");

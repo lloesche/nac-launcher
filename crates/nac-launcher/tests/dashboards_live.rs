@@ -11,8 +11,8 @@
 //!
 //! ```text
 //! NACTWIN_TEST_MACHINE=... \
-//!   NAC_LAUNCHER_SETUP=target/armv7-unknown-linux-musleabi/release/nac-launcher-setup \
-//!   NAC_LAUNCHER_BIN=target/armv7-unknown-linux-musleabi/release/nac-launcher \
+//!   NAC_LAUNCHER_SETUP=target/armv7-unknown-linux-musleabihf/release/nac-launcher-setup \
+//!   NAC_LAUNCHER_BIN=target/armv7-unknown-linux-musleabihf/release/nac-launcher \
 //!   NAC_GLIBC_DIR=data/glibc/runtime \
 //!   NAC_LIGHT_FOOT_BIN=target/armv7-unknown-linux-gnueabi/release/light-foot \
 //!   NAC_VAN_DIESEL_BIN=target/armv7-unknown-linux-gnueabi/release/van-diesel \

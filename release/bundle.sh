@@ -14,7 +14,7 @@ cd "$REPO_ROOT"
 CARGO="${CARGO:-cargo}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 OUT_DIR="${1:-$TARGET_DIR/bundle}"
-MUSL_TARGET="armv7-unknown-linux-musleabi"
+MUSL_TARGET="armv7-unknown-linux-musleabihf"
 GNU_TARGET="armv7-unknown-linux-gnueabi"
 
 # Single canonical list of bundled apps (each has apps/<id>/app.toml).

@@ -170,11 +170,14 @@ may ship, contained in the program.
 
 ### Two kinds of programs
 
-The launcher and tasks are static (`armv7-unknown-linux-musleabi`) and use none of the unit's
-libraries. A dashboard needs the unit's OpenGL library, and Rust needs a newer glibc than the unit's:
-such an app (`armv7-unknown-linux-gnueabi`) brings its own glibc and loader, in
-`/mnt/mmc_ovip_rw/launcher/glibc`, used by nothing else on the unit. The build sets the program's
-loader and its `DT_RPATH` (not `DT_RUNPATH`, which the libraries it loads wouldn't inherit).
+The launcher, the tasks and the apps with a window are static (`armv7-unknown-linux-musleabihf`).
+They use none of the unit's libraries, so they may pass numbers in the processor's floating point
+registers and calculate there: drawing a page takes a fifth of the instructions that it takes with
+floating point in software. A dashboard needs the unit's OpenGL library, which passes numbers the
+old way, and Rust needs a newer glibc than the unit's: such an app (`armv7-unknown-linux-gnueabi`)
+brings its own glibc and loader, in `/mnt/mmc_ovip_rw/launcher/glibc`, used by nothing else on the
+unit. The build sets the program's loader and its `DT_RPATH` (not `DT_RUNPATH`, which the libraries
+it loads wouldn't inherit).
 
 ### The top screen
 

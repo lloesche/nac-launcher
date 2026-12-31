@@ -66,7 +66,7 @@ jobs:
         run: |
           toolchain=$(cat rust-version)
           rustup toolchain install "$toolchain" --no-self-update --profile minimal \
-            --target armv7-unknown-linux-musleabi \
+            --target armv7-unknown-linux-musleabihf \
             --target armv7-unknown-linux-gnueabi
           echo "RUSTUP_TOOLCHAIN=$toolchain" >>"$GITHUB_ENV"
       - name: Build ARMv7 setup program, unit bundle, and crate licences
@@ -77,7 +77,7 @@ jobs:
           make zig
           make bundle
           mkdir -p arm-out
-          cp target/armv7-unknown-linux-musleabi/release/nac-launcher-setup arm-out/
+          cp target/armv7-unknown-linux-musleabihf/release/nac-launcher-setup arm-out/
           cp -R target/bundle arm-out/bundle
           python3 release/app-licenses.py $(bash release/bundle.sh license-specs) \
             >arm-out/unit-crates.txt

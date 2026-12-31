@@ -17,7 +17,7 @@
 
 CARGO ?= cargo
 TARGET_DIR := $(abspath $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target))
-MUSL_TARGET := armv7-unknown-linux-musleabi
+MUSL_TARGET := armv7-unknown-linux-musleabihf
 GNU_TARGET := armv7-unknown-linux-gnueabi
 SETUP_BIN := $(TARGET_DIR)/$(MUSL_TARGET)/release/nac-launcher-setup
 ZIG_BIN := $(CURDIR)/data/zig/bin
@@ -29,8 +29,8 @@ else
   ZIG_EXT :=
 endif
 
-export CC_armv7_unknown_linux_musleabi ?= $(ZIG_BIN)/zig-cc-arm-musl$(ZIG_EXT)
-export AR_armv7_unknown_linux_musleabi ?= $(ZIG_BIN)/zig-ar$(ZIG_EXT)
+export CC_armv7_unknown_linux_musleabihf ?= $(ZIG_BIN)/zig-cc-arm-musl$(ZIG_EXT)
+export AR_armv7_unknown_linux_musleabihf ?= $(ZIG_BIN)/zig-ar$(ZIG_EXT)
 export CC_armv7_unknown_linux_gnueabi ?= $(ZIG_BIN)/zig-cc-arm-gnu$(ZIG_EXT)
 export AR_armv7_unknown_linux_gnueabi ?= $(ZIG_BIN)/zig-ar$(ZIG_EXT)
 

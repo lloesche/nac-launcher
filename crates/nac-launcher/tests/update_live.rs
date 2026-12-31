@@ -18,9 +18,9 @@
 //!
 //! ```text
 //! NACTWIN_TEST_MACHINE=... \
-//!   NAC_LAUNCHER_SETUP=target/armv7-unknown-linux-musleabi/release/nac-launcher-setup \
-//!   NAC_LAUNCHER_BIN=target/armv7-unknown-linux-musleabi/release/nac-launcher \
-//!   NAC_TEST_UPDATE_SERVER=target/armv7-unknown-linux-musleabi/release/examples/test_update_server \
+//!   NAC_LAUNCHER_SETUP=target/armv7-unknown-linux-musleabihf/release/nac-launcher-setup \
+//!   NAC_LAUNCHER_BIN=target/armv7-unknown-linux-musleabihf/release/nac-launcher \
+//!   NAC_TEST_UPDATE_SERVER=target/armv7-unknown-linux-musleabihf/release/examples/test_update_server \
 //!   cargo test --release -p nac-launcher --test update_live -- --ignored --nocapture --test-threads=1
 //! ```
 

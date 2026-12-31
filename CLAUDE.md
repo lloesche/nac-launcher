@@ -19,7 +19,7 @@ weren't there, whatever goes wrong in it.
 - Video plays only while the car stands with the parking brake on.
 
 ## Code
-- Rust. Programs for the unit are static (`armv7-unknown-linux-musleabi`) wherever they can be.
+- Rust. Programs for the unit are static (`armv7-unknown-linux-musleabihf`) wherever they can be.
 - Presentable: small, well-structured modules with designed interfaces; comments say why. Unsafe code
   is confined to thin, documented layers.
 - The library gets a feature when an app needs it, not before.

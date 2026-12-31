@@ -177,7 +177,7 @@ mkdir -p "$BIN_DIR" "$ZIG_CACHE_DIR"
 if [ "$is_windows" -eq 1 ]; then
   ZIG_WIN="$(cygpath -w "$ZIG_DIR/zig.exe")"
   ZIG_CACHE_WIN="$(cygpath -w "$ZIG_CACHE_DIR")"
-  write_cc_wrapper zig-cc-arm-musl arm-linux-musleabi
+  write_cc_wrapper zig-cc-arm-musl arm-linux-musleabihf
   write_cc_wrapper zig-cc-arm-gnu arm-linux-gnueabi.2.36
   sed 's/$/\r/' > "$BIN_DIR/zig-ar.cmd" <<EOF
 @echo off
@@ -187,7 +187,7 @@ set "ZIG_LOCAL_CACHE_DIR=$ZIG_CACHE_WIN"
 EOF
   chmod +x "$BIN_DIR/zig-ar.cmd"
 else
-  write_cc_wrapper zig-cc-arm-musl arm-linux-musleabi
+  write_cc_wrapper zig-cc-arm-musl arm-linux-musleabihf
   write_cc_wrapper zig-cc-arm-gnu arm-linux-gnueabi.2.36
   cat > "$BIN_DIR/zig-ar" <<EOF
 #!/usr/bin/env bash
