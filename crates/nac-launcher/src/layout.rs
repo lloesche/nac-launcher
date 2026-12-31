@@ -653,6 +653,7 @@ pub enum HitTarget {
     Switch { id: AppId, trigger: AutostartTrigger, enabled: bool },
     ToggleAppInfo,
     CheckUpdates,
+    UpdateLauncher,
     UpdateApp(AppId),
     InstallApp(AppId),
     RevertApp(AppId),
@@ -751,6 +752,9 @@ impl Page {
                             .contains(&x)
                     {
                         return match (&row.target, &row.action) {
+                            (InfoRowTarget::Launcher, InfoRowAction::UpdateTo(_)) => {
+                                Some(HitTarget::UpdateLauncher)
+                            }
                             (InfoRowTarget::App(id), InfoRowAction::UpdateTo(_)) => {
                                 Some(HitTarget::UpdateApp(id.clone()))
                             }

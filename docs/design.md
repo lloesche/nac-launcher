@@ -270,12 +270,20 @@ launcher that was started again goes on exactly like one that has just been star
    - Any bundled app with a local `.bak` folder shows its revert button immediately — offline and
      before any check.
    - All network and folder-swap work runs outside the launcher's main loop in a systemd template
-     unit (`nac-update@.service`, written once at startup so triggering it needs no `Reload`).
-     Downloads stay in RAM (32 MiB cap), are verified by exact size and SHA-256, and unpack into
-     `.stg` before stopping the app, swapping via `nac-apps`, reloading systemd only if the unit
-     file changed, and restarting the app if it was running. One operation runs at a time; leaving
-     `"App info"` does not cancel it, and the launcher's start queue waits only while an app
-     folder is being exchanged (installing or reverting), never while checking or downloading.
+     unit (`nac-update@.service`, written once at startup so triggering it needs no `Reload`, with
+     `KillMode=process` and `TimeoutStopSec=15`). Downloads stay in RAM (32 MiB cap) and are
+     verified by exact size and SHA-256. App packages unpack into `.stg` before stopping the app,
+     swapping via `nac-apps`, reloading systemd only if the unit file changed, and restarting the
+     app if it was running. Launcher updates (`nac-update@launcher.service`) extract
+     `nac-launcher-setup` from the verified `nac-launcher-<ver>.nacb` package into
+     `/run/nac-launcher/setup-<pid>-<seq>` (`create_new`) and run `install-launcher <len>` (240 s
+     wait budget; the worker never kills setup, leaving it to finish if the wait expires, and maps
+     its `DONE` line to a short page notice while logging details). Setup tests `--version`, swaps
+     launcher and glibc, watches the restarted launcher for 45 s, and rolls back automatically on
+     failure. One operation runs at a time; leaving `"App info"` does not cancel it, and the
+     launcher's start queue waits only while an app folder is being exchanged (never during check,
+     download, or launcher self-update).
+     app folder is being exchanged (installing or reverting), never while checking or downloading.
    - In safe mode, switches keep their saved rule positions in muted colours and ignore taps while
      the safe-mode banner appears in the footer; updates and reverts remain available. The
      bottom-right corner (`"Apps"` with a grid icon) returns to the grid, and the bottom-left

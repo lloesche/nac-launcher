@@ -19,8 +19,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use nac_apps::AppId;
 use nac_apps::nacb::encode_map;
 use nac_http::{Clock, Config as HttpConfig, RedirectPolicy, Resolver};
-use nac_launcher::update::installer::{ServiceControl, UnitInstaller};
-use nac_launcher::update::manifest::{ALLOWED_REDIRECT_HOSTS, AppPackage, SIG_HEADER_PREFIX};
+use nac_launcher::update::installer::{ServiceControl, SetupResult, UnitInstaller};
+use nac_launcher::update::manifest::{
+    ALLOWED_REDIRECT_HOSTS, AppPackage, LauncherPackage, SIG_HEADER_PREFIX,
+};
 use nac_launcher::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, read_cached_manifest, read_status,
 };
@@ -286,6 +288,16 @@ impl RecordingInstaller {
 }
 
 impl PackageInstaller for RecordingInstaller {
+    fn install_launcher(
+        &mut self,
+        pkg: &LauncherPackage,
+        nacb_bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        self.app_calls.fetch_add(1, Ordering::Relaxed);
+        self.last_bytes = nacb_bytes.to_vec();
+        Ok(format!("Updated to {}", pkg.version))
+    }
+
     fn install_app(&mut self, pkg: &AppPackage, nacb_bytes: &[u8]) -> Result<String, String> {
         self.app_calls.fetch_add(1, Ordering::Relaxed);
         self.last_bytes = nacb_bytes.to_vec();
@@ -686,6 +698,16 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
             self.running = true;
         }
         fn daemon_reload(&mut self) {}
+        fn run_install_launcher(
+            &mut self,
+            _setup_path: &std::path::Path,
+            _nacb_bytes: Vec<u8>,
+        ) -> Result<SetupResult, String> {
+            Ok(SetupResult::Exited {
+                exit_ok: true,
+                stdout: "DETACHED\nDONE ok wm=0 Launcher updated.\n".to_owned(),
+            })
+        }
     }
 
     let root = temp_runtime("e2e-fs");
@@ -734,6 +756,7 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
     let mut installer = UnitInstaller {
         apps_dir: apps_dir.clone(),
         systemd_dir,
+        runtime_dir: runtime_dir.clone(),
         launcher_bin: "/mnt/mmc_ovip_rw/launcher/nac-launcher".to_owned(),
         require_arm_elf: false,
         services: FakeServices { running: true },
@@ -851,4 +874,49 @@ fn release_packer_output_passes_launcher_validate_manifest() {
     nac_launcher::update::manifest::validate_manifest(&parsed).unwrap();
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn launcher_self_update_downloads_verifies_and_refuses_already_up_to_date() {
+    let pki = make_pki(&["nacapps.opensourcery.eu", "github.com"]);
+    let launcher_pkg = b"verified-launcher-nacb-payload".to_vec();
+    let (pub_key, manifest_doc) = build_signed_manifest(&[0x44; 32], b"app-pkg", &launcher_pkg);
+
+    let m_ref = manifest_doc.clone();
+    let l_ref = launcher_pkg.clone();
+    let server = MockServer::start(
+        pki.server_cfg,
+        Arc::new(move |path| {
+            if path.ends_with("update.toml") {
+                Reply::Ok(m_ref.clone())
+            } else if path.ends_with("nac-launcher-0.2.0.nacb") {
+                Reply::Ok(l_ref.clone())
+            } else {
+                Reply::NotFound
+            }
+        }),
+    );
+
+    let dir = temp_runtime("launcher-self-update");
+    let mut cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let mut installer = RecordingInstaller::new();
+
+    assert_eq!(
+        run_worker(&cfg, UpdateOp::Check, Arc::new(AtomicBool::new(false)), &mut installer),
+        WorkerOutcome::Done(String::new())
+    );
+    assert_eq!(
+        run_worker(&cfg, UpdateOp::Launcher, Arc::new(AtomicBool::new(false)), &mut installer),
+        WorkerOutcome::Done("Updated to 0.2.0".to_owned())
+    );
+    assert_eq!(installer.last_bytes, launcher_pkg);
+
+    // Already on 0.2.0 -> refused before downloading.
+    cfg.launcher_version = nac_apps::AppVersion::parse("0.2.0").unwrap();
+    assert_eq!(
+        run_worker(&cfg, UpdateOp::Launcher, Arc::new(AtomicBool::new(false)), &mut installer),
+        WorkerOutcome::Failed("Launcher is already up to date.".to_owned())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

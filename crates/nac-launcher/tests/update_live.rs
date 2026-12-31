@@ -76,6 +76,10 @@ fn read_unit_status(unit: &TestUnit) -> UpdateStatus {
 }
 
 fn run_update_unit(unit: &TestUnit, instance: &str) {
+    run_update_unit_timeout(unit, instance, Duration::from_secs(90));
+}
+
+fn run_update_unit_timeout(unit: &TestUnit, instance: &str, timeout: Duration) {
     // Delete stale status first, matching what the launcher does before starting a job.
     let _ = unit.exec("rm -f /run/nac-launcher/update-status.toml", Duration::from_secs(10));
     let _ = unit.exec(
@@ -91,7 +95,7 @@ fn run_update_unit(unit: &TestUnit, instance: &str) {
         start.stdout
     );
     // `nac-update@.service` is Type=simple, so wait for it to finish (inactive or failed).
-    unit.wait_until(Duration::from_secs(90), Duration::from_millis(500), |u| {
+    unit.wait_until(timeout, Duration::from_millis(500), |u| {
         let out = u.exec(
             &format!("systemctl is-active nac-update@{instance}.service || true"),
             Duration::from_secs(10),
@@ -433,4 +437,433 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
         st_live.message, "No updates published yet.",
         "expected 404 'No updates published yet.' from nacapps.opensourcery.eu: {st_live:?}"
     );
+}
+
+/// Minimal 167-byte ARM32 ELF that prints `nac-launcher 0.0.0-bad\n` and exits 0 on `--version`
+/// (`argc > 1`), then exits 1 when started normally (`argc <= 1`) to exercise post-swap rollback.
+const ARM_VERSION_THEN_EXIT_1_ELF: &[u8] = &[
+    0x7f, b'E', b'L', b'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 40, 0, 1, 0, 0, 0, 0x54,
+    0x00, 0x01, 0x00, 52, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x00, 0x05, 52, 0, 32, 0, 1, 0, 0, 0, 0,
+    0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 167, 0, 0, 0,
+    167, 0, 0, 0, 5, 0, 0, 0, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x9d, 0xe5, 0x01, 0x00, 0x50,
+    0xe3, 0x08, 0x00, 0x00, 0xda, 0x01, 0x00, 0xa0, 0xe3, 0x24, 0x10, 0x8f, 0xe2, 0x17, 0x20, 0xa0,
+    0xe3, 0x04, 0x70, 0xa0, 0xe3, 0x00, 0x00, 0x00, 0xef, 0x00, 0x00, 0xa0, 0xe3, 0x01, 0x70, 0xa0,
+    0xe3, 0x00, 0x00, 0x00, 0xef, 0x00, 0x00, 0xa0, 0xe1, 0x01, 0x00, 0xa0, 0xe3, 0x01, 0x70, 0xa0,
+    0xe3, 0x00, 0x00, 0x00, 0xef, b'n', b'a', b'c', b'-', b'l', b'a', b'u', b'n', b'c', b'h', b'e',
+    b'r', b' ', b'0', b'.', b'0', b'.', b'0', b'-', b'b', b'a', b'd', b'\n',
+];
+
+#[test]
+#[ignore = "boots an emulated unit; requires NACTWIN_TEST_MACHINE, NAC_LAUNCHER_SETUP, NAC_LAUNCHER_BIN, NAC_TEST_UPDATE_SERVER"]
+fn live_launcher_self_update_rollback_and_power_cut() {
+    let setup_bin = common::required_binary("NAC_LAUNCHER_SETUP");
+    let v1_bin = common::required_binary("NAC_LAUNCHER_BIN");
+    let server_bin = common::required_binary("NAC_TEST_UPDATE_SERVER");
+
+    let mut v2_bin = v1_bin.clone();
+    v2_bin.extend_from_slice(b"launcher-v2");
+    let mut v3_bin = v1_bin.clone();
+    v3_bin.extend_from_slice(b"launcher-v3");
+
+    let mut cert_params = CertificateParams::default();
+    cert_params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
+    cert_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+    let tls_key = KeyPair::generate().expect("generate TLS key");
+    let tls_cert = cert_params.self_signed(&tls_key).expect("self-sign TLS cert");
+    let cert_der = tls_cert.der().to_vec();
+    let key_der = tls_key.serialize_der();
+
+    let ed_kp = Ed25519KeyPair::from_seed_unchecked(&[0x53u8; 32]).expect("Ed25519 keypair");
+    let pub_hex = hex_lower(ed_kp.public_key().as_ref());
+
+    let pkg_v2 = encode_nacb(&[
+        ("nac-launcher-setup", 0o755, &setup_bin),
+        ("launcher/nac-launcher", 0o755, &v2_bin),
+    ]);
+    let pkg_bad = encode_nacb(&[
+        ("nac-launcher-setup", 0o755, &setup_bin),
+        ("launcher/nac-launcher", 0o755, ARM_VERSION_THEN_EXIT_1_ELF),
+    ]);
+    let pkg_v3 = encode_nacb(&[
+        ("nac-launcher-setup", 0o755, &setup_bin),
+        ("launcher/nac-launcher", 0o755, &v3_bin),
+    ]);
+
+    let make_manifest = |ver: &str, file: &str, pkg: &[u8]| {
+        let sha = hex_lower(digest::digest(&digest::SHA256, pkg).as_ref());
+        let body = format!(
+            "schema = 1\nrelease = \"{ver}\"\n\n\
+             [launcher]\nversion = \"{ver}\"\nfile = \"{file}\"\n\
+             size = {}\nsha256 = \"{sha}\"\n",
+            pkg.len()
+        );
+        sign_manifest(&body, &ed_kp)
+    };
+    let manifest_v2 = make_manifest("0.2.0", "nac-launcher-0.2.0.nacb", &pkg_v2);
+    let manifest_bad = make_manifest("0.3.0", "nac-launcher-0.3.0.nacb", &pkg_bad);
+    let manifest_v3 = make_manifest("0.3.0", "nac-launcher-0.3.0.nacb", &pkg_v3);
+
+    let mut unit = TestUnit::start_with(Options {
+        boot_timeout: Duration::from_secs(300),
+        ..Options::default()
+    })
+    .expect("start fresh test unit");
+    common::install_launcher(&unit);
+    unit.reboot().expect("reboot unit for fresh boot");
+
+    unit.wait_until(Duration::from_secs(300), Duration::from_secs(2), |u| {
+        let out = u.exec(
+            "test -f /run/systemd/system/nac-update@.service && \
+             systemctl is-active ovip-pi-wb-0-0.service",
+            Duration::from_secs(10),
+        )?;
+        if out.exit_code == 0 && out.stdout.contains("active") { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("wait for launcher v1");
+
+    let prep = unit
+        .exec(
+            "mkdir -p /tmp/update-srv/releases/download/v0.2.0 \
+                      /tmp/update-srv/releases/download/v0.3.0 \
+                      /run/nac-launcher",
+            Duration::from_secs(10),
+        )
+        .expect("mkdir serve dir");
+    assert_eq!(prep.exit_code, 0);
+
+    unit.put_bytes(&server_bin, "/tmp/test-update-server", 0o755, Duration::from_secs(90))
+        .expect("upload test-update-server");
+    unit.put_bytes(&cert_der, "/tmp/update-cert.der", 0o644, Duration::from_secs(60))
+        .expect("upload cert");
+    unit.put_bytes(&key_der, "/tmp/update-key.der", 0o600, Duration::from_secs(60))
+        .expect("upload key");
+    unit.put_bytes(
+        &pkg_v2,
+        "/tmp/update-srv/releases/download/v0.2.0/nac-launcher-0.2.0.nacb",
+        0o644,
+        Duration::from_secs(90),
+    )
+    .expect("upload pkg_v2");
+    unit.put_bytes(
+        manifest_v2.as_bytes(),
+        "/tmp/update-srv/update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload manifest_v2");
+
+    let override_toml = format!(
+        "manifest_url = \"https://127.0.0.1:{SERVER_PORT}/update.toml\"\n\
+         release_download_base = \"https://127.0.0.1:{SERVER_PORT}/releases/download\"\n\
+         public_key_hex = \"{pub_hex}\"\n\
+         ca_der_path = \"/tmp/update-cert.der\"\n\
+         allowed_redirect_hosts = [\"127.0.0.1\"]\n"
+    );
+    unit.put_bytes(
+        override_toml.as_bytes(),
+        "/run/nac-launcher/test-update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload override");
+
+    let start_srv = unit
+        .exec(
+            &format!(
+                "nohup /tmp/test-update-server {SERVER_PORT} /tmp/update-cert.der /tmp/update-key.der /tmp/update-srv >/tmp/test-update-server.log 2>&1 </dev/null & \
+                 echo $! >/tmp/test-update-server.pid; sleep 1; kill -0 $(cat /tmp/test-update-server.pid)"
+            ),
+            Duration::from_secs(15),
+        )
+        .expect("start server");
+    assert_eq!(start_srv.exit_code, 0);
+
+    // --- 1. Good launcher self-update (v1 -> v2) ---
+    run_update_unit(&unit, "check");
+    assert_eq!(read_unit_status(&unit).phase, UpdatePhase::Done);
+
+    run_update_unit_timeout(&unit, "launcher", Duration::from_secs(200));
+    let st_v2 = read_unit_status(&unit);
+    assert_eq!(st_v2.phase, UpdatePhase::Done, "good launcher update failed: {st_v2:?}");
+    let v2_md5 = unit
+        .exec(
+            "md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(10),
+        )
+        .expect("md5 v2")
+        .stdout
+        .trim()
+        .to_owned();
+    let check_clean = unit
+        .exec(
+            "test ! -e /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev && \
+             systemctl is-active ovip-pi-wb-0-0.service",
+            Duration::from_secs(10),
+        )
+        .expect("check v2 clean");
+    assert_eq!(check_clean.exit_code, 0, "v2 not clean/active:\n{}", check_clean.stdout);
+
+    // --- 2. Broken launcher self-update (rolls back to v2) ---
+    unit.put_bytes(
+        &pkg_bad,
+        "/tmp/update-srv/releases/download/v0.3.0/nac-launcher-0.3.0.nacb",
+        0o644,
+        Duration::from_secs(90),
+    )
+    .expect("upload pkg_bad");
+    unit.put_bytes(
+        manifest_bad.as_bytes(),
+        "/tmp/update-srv/update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload manifest_bad");
+
+    run_update_unit(&unit, "check");
+    assert_eq!(read_unit_status(&unit).phase, UpdatePhase::Done);
+
+    run_update_unit_timeout(&unit, "launcher", Duration::from_secs(200));
+    let st_bad = read_unit_status(&unit);
+    assert_eq!(st_bad.phase, UpdatePhase::Error, "broken launcher update must fail: {st_bad:?}");
+    assert_eq!(
+        st_bad.message, "Update failed; the version above runs.",
+        "expected short rollback message, got: {:?}",
+        st_bad.message
+    );
+    let after_bad_md5 = unit
+        .exec(
+            "md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(10),
+        )
+        .expect("md5 after bad")
+        .stdout
+        .trim()
+        .to_owned();
+    assert_eq!(after_bad_md5, v2_md5, "v2 binary must be restored after broken update");
+
+    // --- 3. Power cut during confirmation window (v2 -> v3) ---
+    unit.put_bytes(
+        &pkg_v3,
+        "/tmp/update-srv/releases/download/v0.3.0/nac-launcher-0.3.0.nacb",
+        0o644,
+        Duration::from_secs(90),
+    )
+    .expect("upload pkg_v3");
+    unit.put_bytes(
+        manifest_v3.as_bytes(),
+        "/tmp/update-srv/update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload manifest_v3");
+
+    run_update_unit(&unit, "check");
+    assert_eq!(read_unit_status(&unit).phase, UpdatePhase::Done);
+
+    let start_v3 = unit
+        .exec(
+            "rm -f /run/nac-launcher/update-status.toml; \
+             systemctl reset-failed nac-update@launcher.service 2>/dev/null || true; \
+             systemctl start --no-block nac-update@launcher.service",
+            Duration::from_secs(30),
+        )
+        .expect("start v3 update");
+    assert_eq!(start_v3.exit_code, 0, "v3 start failed:\n{}", start_v3.stdout);
+
+    // Wait until `.nac-launcher.prev` exists AND the live binary hash has actually changed
+    // (swapped to v3, inside the 45 s confirmation window), then pull the plug!
+    let wait_swapped_cmd = format!(
+        "test -f /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev && \
+         [ \"$(md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{{print $1}}')\" != \"{v2_md5}\" ]"
+    );
+    unit.wait_until(Duration::from_secs(90), Duration::from_millis(500), |u| {
+        let out = u.exec(&wait_swapped_cmd, Duration::from_secs(5))?;
+        if out.exit_code == 0 { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("wait for v3 binary swap during confirmation window");
+
+    unit.cut_power().expect("cut power mid-confirmation");
+    unit.reboot().expect("reboot after power cut");
+
+    // Unit boots cleanly on v3, and after 60 s outside safe mode v3 confirms itself and removes
+    // `.nac-launcher.prev`.
+    unit.wait_until(Duration::from_secs(300), Duration::from_secs(2), |u| {
+        let out = u.exec("systemctl is-active ovip-pi-wb-0-0.service", Duration::from_secs(10))?;
+        if out.exit_code == 0 && out.stdout.contains("active") { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("wait for launcher after power cut");
+
+    let after_cut_md5 = unit
+        .exec(
+            "md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(10),
+        )
+        .expect("md5 after power cut")
+        .stdout
+        .trim()
+        .to_owned();
+    assert_ne!(after_cut_md5, v2_md5, "unit should boot into v3 after post-swap power cut");
+
+    unit.wait_until(Duration::from_secs(120), Duration::from_secs(3), |u| {
+        let out = u.exec(
+            "test ! -e /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev",
+            Duration::from_secs(30),
+        )?;
+        if out.exit_code == 0 { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("wait for v3 launcher to confirm update and remove .nac-launcher.prev");
+
+    // Restart local test update server (lost across power cut) for scenarios 4 and 5.
+    let prep2 = unit
+        .exec(
+            "mkdir -p /tmp/update-srv/releases/download/v0.4.0 \
+                      /tmp/update-srv/releases/download/v0.5.0 \
+                      /run/nac-launcher",
+            Duration::from_secs(10),
+        )
+        .expect("mkdir serve dir 2");
+    assert_eq!(prep2.exit_code, 0);
+    unit.put_bytes(&server_bin, "/tmp/test-update-server", 0o755, Duration::from_secs(90))
+        .expect("re-upload test-update-server");
+    unit.put_bytes(&cert_der, "/tmp/update-cert.der", 0o644, Duration::from_secs(60))
+        .expect("re-upload cert");
+    unit.put_bytes(&key_der, "/tmp/update-key.der", 0o600, Duration::from_secs(60))
+        .expect("re-upload key");
+    unit.put_bytes(
+        override_toml.as_bytes(),
+        "/run/nac-launcher/test-update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("re-upload override");
+    let srv2 = unit
+        .exec(
+            &format!(
+                "nohup /tmp/test-update-server {SERVER_PORT} /tmp/update-cert.der /tmp/update-key.der /tmp/update-srv >/tmp/test-update-server.log 2>&1 </dev/null & \
+                 echo $! >/tmp/test-update-server.pid; sleep 1; kill -0 $(cat /tmp/test-update-server.pid)"
+            ),
+            Duration::from_secs(15),
+        )
+        .expect("restart test-update-server");
+    assert_eq!(srv2.exit_code, 0);
+
+    // Scenario 4: worker killed with SIGKILL while setup is in its 45 s watch -> KillMode=process
+    // keeps setup alive and it finishes confirming v4.
+    let mut v4_bin = v1_bin.clone();
+    v4_bin.extend_from_slice(b"launcher-v4-worker-killed");
+    let pkg_v4 = encode_nacb(&[
+        ("nac-launcher-setup", 0o755, &setup_bin),
+        ("launcher/nac-launcher", 0o755, &v4_bin),
+    ]);
+    let manifest_v4 = make_manifest("0.4.0", "nac-launcher-0.4.0.nacb", &pkg_v4);
+    unit.put_bytes(
+        &pkg_v4,
+        "/tmp/update-srv/releases/download/v0.4.0/nac-launcher-0.4.0.nacb",
+        0o644,
+        Duration::from_secs(90),
+    )
+    .expect("upload pkg_v4");
+    unit.put_bytes(
+        manifest_v4.as_bytes(),
+        "/tmp/update-srv/update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload manifest_v4");
+    run_update_unit(&unit, "check");
+    let start_v4 = unit
+        .exec(
+            "rm -f /run/nac-launcher/update-status.toml; \
+             systemctl reset-failed nac-update@launcher.service 2>/dev/null || true; \
+             systemctl start --no-block nac-update@launcher.service",
+            Duration::from_secs(30),
+        )
+        .expect("start v4");
+    assert_eq!(start_v4.exit_code, 0);
+    let wait_v4_swapped = format!(
+        "test -f /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev && \
+         [ \"$(md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{{print $1}}')\" != \"{after_cut_md5}\" ]"
+    );
+    unit.wait_until(Duration::from_secs(90), Duration::from_millis(500), |u| {
+        let out = u.exec(&wait_v4_swapped, Duration::from_secs(5))?;
+        if out.exit_code == 0 { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("wait for v4 swap");
+    // Kill ONLY the worker process; setup must survive (KillMode=process) and finish confirming v4.
+    let _ = unit.exec(
+        "systemctl kill -s SIGKILL --kill-who=main nac-update@launcher.service",
+        Duration::from_secs(15),
+    );
+    unit.wait_until(Duration::from_secs(120), Duration::from_secs(2), |u| {
+        let out = u.exec(
+            "test ! -e /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev",
+            Duration::from_secs(30),
+        )?;
+        if out.exit_code == 0 { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("setup must survive worker SIGKILL and confirm v4");
+    let v4_md5 = unit
+        .exec(
+            "md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(10),
+        )
+        .expect("v4 md5")
+        .stdout
+        .trim()
+        .to_owned();
+    assert_ne!(v4_md5, after_cut_md5, "v4 binary must remain active after worker SIGKILL");
+
+    // Scenario 5: unit shutdown (/run/prohibit_service_start) mid-watch -> setup rolls back to v4
+    // within seconds.
+    let mut v5_bin = v1_bin;
+    v5_bin.extend_from_slice(b"launcher-v5-shutdown-rollback");
+    let pkg_v5 = encode_nacb(&[
+        ("nac-launcher-setup", 0o755, &setup_bin),
+        ("launcher/nac-launcher", 0o755, &v5_bin),
+    ]);
+    let manifest_v5 = make_manifest("0.5.0", "nac-launcher-0.5.0.nacb", &pkg_v5);
+    unit.put_bytes(
+        &pkg_v5,
+        "/tmp/update-srv/releases/download/v0.5.0/nac-launcher-0.5.0.nacb",
+        0o644,
+        Duration::from_secs(90),
+    )
+    .expect("upload pkg_v5");
+    unit.put_bytes(
+        manifest_v5.as_bytes(),
+        "/tmp/update-srv/update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload manifest_v5");
+    run_update_unit(&unit, "check");
+    let start_v5 = unit
+        .exec(
+            "rm -f /run/nac-launcher/update-status.toml; \
+             systemctl reset-failed nac-update@launcher.service 2>/dev/null || true; \
+             systemctl start --no-block nac-update@launcher.service",
+            Duration::from_secs(30),
+        )
+        .expect("start v5");
+    assert_eq!(start_v5.exit_code, 0);
+    let wait_v5_swapped = format!(
+        "test -f /mnt/mmc_ovip_rw/launcher/.nac-launcher.prev && \
+         [ \"$(md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{{print $1}}')\" != \"{v4_md5}\" ]"
+    );
+    unit.wait_until(Duration::from_secs(90), Duration::from_millis(500), |u| {
+        let out = u.exec(&wait_v5_swapped, Duration::from_secs(5))?;
+        if out.exit_code == 0 { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("wait for v5 swap");
+    // Trigger shutdown marker mid-watch: setup must roll back to v4 promptly.
+    let _ = unit.exec("touch /run/prohibit_service_start", Duration::from_secs(10));
+    unit.wait_until(Duration::from_secs(30), Duration::from_secs(1), |u| {
+        let out = u.exec(
+            "md5sum /mnt/mmc_ovip_rw/launcher/nac-launcher | awk '{print $1}'",
+            Duration::from_secs(5),
+        )?;
+        if out.exit_code == 0 && out.stdout.trim() == v4_md5 { Ok(Some(())) } else { Ok(None) }
+    })
+    .expect("setup must roll back to v4 when unit shutdown begins mid-watch");
+    let _ = unit.exec("rm -f /run/prohibit_service_start", Duration::from_secs(10));
 }

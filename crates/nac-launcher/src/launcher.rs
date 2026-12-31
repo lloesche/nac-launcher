@@ -898,6 +898,15 @@ impl Launcher {
             HitTarget::CheckUpdates => {
                 self.start_update_op(UpdateOp::Check, UpdatePhase::Checking, None, now, actions);
             }
+            HitTarget::UpdateLauncher => {
+                self.start_update_op(
+                    UpdateOp::Launcher,
+                    UpdatePhase::Downloading,
+                    Some(0),
+                    now,
+                    actions,
+                );
+            }
             HitTarget::UpdateApp(id) | HitTarget::InstallApp(id) => {
                 self.start_update_op(
                     UpdateOp::App(id),

@@ -55,12 +55,17 @@ pub const fn is_release_key_configured(key: &[u8; 32]) -> bool {
 pub fn update_unit_instance(op: &UpdateOp) -> String {
     match op {
         UpdateOp::Check => "nac-update@check.service".to_owned(),
+        UpdateOp::Launcher => "nac-update@launcher.service".to_owned(),
         UpdateOp::App(id) => format!("nac-update@app-{id}.service"),
         UpdateOp::Revert(id) => format!("nac-update@revert-{id}.service"),
     }
 }
 
 /// Renders `/run/systemd/system/nac-update@.service` (written once at startup).
+///
+/// Uses `KillMode=process` so a launcher restart or ignition-off stop never kills a detached
+/// `nac-launcher-setup install-launcher` child mid-update or mid-rollback, and `TimeoutStopSec=15`
+/// so the worker never holds up unit sleep.
 pub fn render_update_template_unit(launcher_bin: &str) -> String {
     let mut out = String::with_capacity(512);
     let _ = writeln!(out, "[Unit]");
@@ -69,9 +74,10 @@ pub fn render_update_template_unit(launcher_bin: &str) -> String {
     let _ = writeln!(out, "[Service]");
     let _ = writeln!(out, "Type=simple");
     let _ = writeln!(out, "ExecStart={launcher_bin} --update %i");
+    let _ = writeln!(out, "KillMode=process");
     let _ = writeln!(out, "LimitCORE=1");
     let _ = writeln!(out, "TimeoutAbortSec=2");
-    let _ = writeln!(out, "TimeoutStopSec=45");
+    let _ = writeln!(out, "TimeoutStopSec=15");
     let _ = writeln!(out, "CPUAffinity=3");
     let _ = writeln!(out, "ControlGroup=cpu:/nac-apps");
     let _ = writeln!(out, "ControlGroupAttribute=cpu.shares 64");
@@ -124,11 +130,12 @@ impl UpdateState {
     }
 
     /// Returns `true` only while an app folder is actively being exchanged (installing or
-    /// reverting), never while checking for updates or downloading over the network.
+    /// reverting), never while checking for updates, downloading, or updating the launcher itself.
     pub fn is_exchanging(&self) -> bool {
         self.busy
             && self.status.as_ref().is_some_and(|s| {
-                matches!(s.phase, UpdatePhase::Installing | UpdatePhase::Reverting)
+                !matches!(s.op, UpdateOp::Launcher)
+                    && matches!(s.phase, UpdatePhase::Installing | UpdatePhase::Reverting)
             })
     }
 
@@ -261,11 +268,13 @@ mod tests {
         assert!(unit.contains("ConditionPathExists=!/run/prohibit_service_start"));
         assert!(unit.contains("Type=simple"));
         assert!(unit.contains("ExecStart=/mnt/mmc_ovip_rw/launcher/nac-launcher --update %i"));
-        assert!(unit.contains("TimeoutStopSec=45"));
+        assert!(unit.contains("KillMode=process"));
+        assert!(unit.contains("TimeoutStopSec=15"));
         assert!(unit.contains("CPUAffinity=3"));
         assert!(unit.contains("ControlGroup=cpu:/nac-apps"));
         assert!(unit.contains("LimitCORE=1"));
         assert!(!unit.contains("PartOf="));
+        assert_eq!(update_unit_instance(&UpdateOp::Launcher), "nac-update@launcher.service");
     }
 
     #[test]
@@ -353,5 +362,30 @@ mod tests {
         assert!(st.apply_poll(false, Some(done.clone()), Duration::from_secs(10)));
         // Polling the same terminal status again does not trigger repeated reloads.
         assert!(!st.apply_poll(false, Some(done), Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn launcher_update_installing_does_not_block_app_starts() {
+        let mut st = UpdateState::default();
+        assert!(st.begin(
+            UpdateOp::Launcher,
+            UpdatePhase::Installing,
+            None,
+            Duration::from_secs(1)
+        ));
+        assert!(st.is_busy());
+        assert!(
+            !st.is_exchanging(),
+            "launcher self-update must not block app starts during its 45 s watch"
+        );
+
+        let mut app_st = UpdateState::default();
+        assert!(app_st.begin(
+            UpdateOp::App(AppId::parse("van-diesel").unwrap()),
+            UpdatePhase::Installing,
+            None,
+            Duration::from_secs(1),
+        ));
+        assert!(app_st.is_exchanging());
     }
 }

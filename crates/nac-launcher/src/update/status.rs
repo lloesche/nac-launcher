@@ -30,6 +30,7 @@ const MAX_STATUS_BYTES: usize = 4 * 1024;
 #[serde(tag = "kind", content = "id", rename_all = "lowercase")]
 pub enum UpdateOp {
     Check,
+    Launcher,
     App(AppId),
     Revert(AppId),
 }

@@ -139,6 +139,73 @@ pub fn encode_map(files: &BTreeMap<String, (u32, Vec<u8>)>) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+struct EntryHeader {
+    rel: String,
+    mode: u32,
+    data_len: u64,
+}
+
+fn read_entry_header<R: Read>(
+    counted: &mut ExactReader<'_, R>,
+    expected_len: usize,
+    allowed_tops: Option<&[&str]>,
+    seen: &mut BTreeSet<String>,
+) -> Result<EntryHeader, String> {
+    let mut hdr = [0u8; 14];
+    counted.read_exact_checked(&mut hdr)?;
+    let path_len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+    let mode = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+    let data_len =
+        u64::from_le_bytes([hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13]]);
+
+    if path_len == 0 || path_len > MAX_PATH_LEN {
+        return Err("Invalid path length in bundle.".to_owned());
+    }
+    let mut path_bytes = vec![0u8; path_len];
+    counted.read_exact_checked(&mut path_bytes)?;
+    let rel = String::from_utf8(path_bytes).map_err(|_| "Non-UTF-8 path in bundle.".to_owned())?;
+
+    validate_entry_path(&rel, allowed_tops)?;
+    if !seen.insert(rel.clone()) {
+        return Err(format!("Duplicate entry in bundle: {rel}"));
+    }
+
+    let remaining_in_stream = (expected_len - counted.read) as u64;
+    if data_len > remaining_in_stream {
+        return Err(format!(
+            "Bundle entry {rel} claims {data_len} bytes but only {remaining_in_stream} remain."
+        ));
+    }
+    Ok(EntryHeader { rel, mode, data_len })
+}
+
+/// Scans an in-RAM `NACB` v1 package, validates its header and entry structure, and returns the
+/// raw bytes of the entry matching `target` (e.g. `"nac-launcher-setup"`), or `Ok(None)` if
+/// absent.
+pub fn extract_entry(bytes: &[u8], target: &str) -> Result<Option<Vec<u8>>, String> {
+    if bytes.len() < BUNDLE_MAGIC.len() || &bytes[..8] != BUNDLE_MAGIC {
+        return Err("Invalid bundle header.".to_owned());
+    }
+    let mut cursor = &bytes[8..];
+    let mut counted = ExactReader { inner: &mut cursor, read: 8, limit: bytes.len() };
+    let mut seen = BTreeSet::new();
+    let mut found = None;
+    let mut scratch = [0u8; 32 * 1024];
+    while counted.read < bytes.len() {
+        let entry = read_entry_header(&mut counted, bytes.len(), None, &mut seen)?;
+        if entry.rel == target {
+            let len = usize::try_from(entry.data_len)
+                .map_err(|_| "Bundle entry too large.".to_owned())?;
+            let mut data = vec![0u8; len];
+            counted.read_exact_checked(&mut data)?;
+            found = Some(data);
+        } else {
+            write_stream_to(&mut io::sink(), entry.data_len, &mut counted, &mut scratch)?;
+        }
+    }
+    Ok(found)
+}
+
 /// Streams a `NACB` v1 package of exact length `expected_len` from `input` into `dest_dir`,
 /// validating every entry path against `allowed_tops`, skipping writes for paths listed in
 /// `skip_files` (while still consuming their exact bytes), setting explicit Unix permissions
@@ -167,47 +234,21 @@ pub fn unpack_stream<R: Read>(
     let mut buf = [0u8; 32 * 1024];
 
     while counted.read < expected_len {
-        let mut hdr = [0u8; 14];
-        counted.read_exact_checked(&mut hdr)?;
-        let path_len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-        let mode = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
-        let data_len = u64::from_le_bytes([
-            hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13],
-        ]);
+        let entry = read_entry_header(&mut counted, expected_len, allowed_tops, &mut seen)?;
 
-        if path_len == 0 || path_len > MAX_PATH_LEN {
-            return Err("Invalid path length in bundle.".to_owned());
-        }
-        let mut path_bytes = vec![0u8; path_len];
-        counted.read_exact_checked(&mut path_bytes)?;
-        let rel =
-            String::from_utf8(path_bytes).map_err(|_| "Non-UTF-8 path in bundle.".to_owned())?;
-
-        validate_entry_path(&rel, allowed_tops)?;
-        if !seen.insert(rel.clone()) {
-            return Err(format!("Duplicate entry in bundle: {rel}"));
-        }
-
-        let remaining_in_stream = (expected_len - counted.read) as u64;
-        if data_len > remaining_in_stream {
-            return Err(format!(
-                "Bundle entry {rel} claims {data_len} bytes but only {remaining_in_stream} remain."
-            ));
-        }
-
-        if skip_files.contains(&rel.as_str()) {
-            write_stream_to(&mut io::sink(), data_len, &mut counted, &mut buf)?;
+        if skip_files.contains(&entry.rel.as_str()) {
+            write_stream_to(&mut io::sink(), entry.data_len, &mut counted, &mut buf)?;
             continue;
         }
 
-        let dest = dest_dir.join(&rel);
+        let dest = dest_dir.join(&entry.rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 classify_storage_err("Could not create staging folder on storage", &err)
             })?;
         }
-        write_staged_file(&dest, mode, data_len, &mut counted, &mut buf)?;
-        written.insert(rel);
+        write_staged_file(&dest, entry.mode, entry.data_len, &mut counted, &mut buf)?;
+        written.insert(entry.rel);
     }
 
     // Ensure no trailing bytes remain on the stream.
@@ -406,5 +447,35 @@ mod tests {
         let err = write_stream_to(&mut FullWriter, payload.len() as u64, &mut reader, &mut buf)
             .unwrap_err();
         assert!(err.contains("storage is full"), "{err}");
+    }
+
+    #[test]
+    fn extract_entry_validates_and_extracts_target_in_ram() {
+        let mut map = BTreeMap::new();
+        map.insert("nac-launcher-setup".to_owned(), (0o755, b"setup-bytes".to_vec()));
+        map.insert("launcher/nac-launcher".to_owned(), (0o755, b"launcher-bytes".to_vec()));
+        let archive = encode_map(&map).unwrap();
+
+        assert_eq!(
+            extract_entry(&archive, "nac-launcher-setup").unwrap().as_deref(),
+            Some(&b"setup-bytes"[..])
+        );
+        assert_eq!(extract_entry(&archive, "missing").unwrap(), None);
+
+        // Bad magic, truncated payload, and duplicate/escaping entries are rejected.
+        assert!(extract_entry(b"BADMAGIC", "nac-launcher-setup").is_err());
+        assert!(extract_entry(&archive[..archive.len() - 3], "nac-launcher-setup").is_err());
+
+        let mut dup = archive.clone();
+        dup.extend_from_slice(&archive[8..]);
+        assert!(extract_entry(&dup, "nac-launcher-setup").is_err());
+
+        let mut bad_path = Vec::from(&BUNDLE_MAGIC[..]);
+        bad_path.extend_from_slice(&(6u16).to_le_bytes());
+        bad_path.extend_from_slice(&0o644u32.to_le_bytes());
+        bad_path.extend_from_slice(&1u64.to_le_bytes());
+        bad_path.extend_from_slice(b"../bad");
+        bad_path.push(b'x');
+        assert!(extract_entry(&bad_path, "../bad").is_err());
     }
 }

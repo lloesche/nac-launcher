@@ -20,8 +20,8 @@ use crate::units::RUNTIME_DIR;
 use crate::update::RELEASE_PUBLIC_KEY;
 use crate::update::installer::APPS_DIR;
 use crate::update::manifest::{
-    ALLOWED_REDIRECT_HOSTS, AppPackage, MANIFEST_URL, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
-    RELEASE_DOWNLOAD_BASE, verify_and_parse, verify_sha256,
+    ALLOWED_REDIRECT_HOSTS, AppPackage, LauncherPackage, MANIFEST_URL, MAX_MANIFEST_BYTES,
+    MAX_PACKAGE_BYTES, RELEASE_DOWNLOAD_BASE, verify_and_parse, verify_sha256,
 };
 use crate::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, UpdateStatus, read_cached_manifest, write_cached_manifest,
@@ -79,8 +79,15 @@ pub fn default_http_config() -> HttpConfig {
     }
 }
 
-/// Boundary for applying a verified app package or offline revert once checks have succeeded.
+/// Boundary for applying a verified package or offline revert once checks have succeeded.
 pub trait PackageInstaller {
+    /// Installs or updates the launcher itself from verified `nac-launcher-<ver>.nacb` bytes.
+    fn install_launcher(
+        &mut self,
+        pkg: &LauncherPackage,
+        nacb_bytes: Vec<u8>,
+    ) -> Result<String, String>;
+
     /// Installs or updates a single bundled app from verified `.nacb` bytes in RAM.
     fn install_app(&mut self, pkg: &AppPackage, nacb_bytes: &[u8]) -> Result<String, String>;
 
@@ -118,6 +125,7 @@ pub fn run_worker(
 
     let res = match op {
         UpdateOp::Check => run_check(cfg, &cancel, &mut reporter),
+        UpdateOp::Launcher => run_launcher_update(cfg, &cancel, &mut reporter, installer),
         UpdateOp::App(ref id) => run_app_update(cfg, id, &cancel, &mut reporter, installer),
         UpdateOp::Revert(ref id) => run_revert(cfg, id, &mut reporter, installer),
     };
@@ -175,6 +183,30 @@ fn run_check(
     write_cached_manifest(&cfg.runtime_dir, &manifest)
         .map_err(|_| "Could not store update information in RAM.".to_owned())?;
     Ok(String::new())
+}
+
+fn run_launcher_update(
+    cfg: &WorkerConfig,
+    cancel: &Arc<AtomicBool>,
+    reporter: &mut StatusReporter<'_>,
+    installer: &mut dyn PackageInstaller,
+) -> Result<String, String> {
+    let manifest = read_cached_manifest(&cfg.runtime_dir)
+        .ok_or_else(|| "Check for updates first.".to_owned())?;
+    let pkg = &manifest.launcher;
+    if pkg.version <= cfg.launcher_version {
+        return Err("Launcher is already up to date.".to_owned());
+    }
+
+    let url = manifest.package_url_with_base(&cfg.release_download_base, &pkg.file);
+    let bytes =
+        download_verified_package(&cfg.http, &url, pkg.size, &pkg.sha256, cancel, reporter)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Update cancelled.".to_owned());
+    }
+
+    reporter.report(UpdatePhase::Installing, None, "");
+    installer.install_launcher(pkg, bytes)
 }
 
 fn verify_live_app_for_update(
@@ -324,11 +356,12 @@ fn classify_stream_io_error(err: &io::Error, cancel: &AtomicBool) -> String {
     "Download interrupted.".to_owned()
 }
 
-/// Parses arguments following `--update` (`check`, `app <id>`, `revert <id>`, or the systemd
-/// template-instance forms `app-<id>` and `revert-<id>`).
+/// Parses arguments following `--update` (`check`, `launcher`, `app <id>`, `revert <id>`, or the
+/// systemd template-instance forms `app-<id>` and `revert-<id>`).
 pub fn parse_update_args(args: &[String]) -> Result<UpdateOp, String> {
     match args {
         [cmd] if cmd == "check" => Ok(UpdateOp::Check),
+        [cmd] if cmd == "launcher" => Ok(UpdateOp::Launcher),
         [cmd] if cmd.starts_with("app-") => {
             AppId::parse(&cmd[4..]).map(UpdateOp::App).map_err(|e| format!("invalid app id: {e}"))
         }
@@ -341,7 +374,10 @@ pub fn parse_update_args(args: &[String]) -> Result<UpdateOp, String> {
         [cmd, raw_id] if cmd == "revert" => {
             AppId::parse(raw_id).map(UpdateOp::Revert).map_err(|e| format!("invalid app id: {e}"))
         }
-        _ => Err("usage: nac-launcher --update <check | app <id> | revert <id>>".to_owned()),
+        _ => {
+            Err("usage: nac-launcher --update <check | launcher | app <id> | revert <id>>"
+                .to_owned())
+        }
     }
 }
 

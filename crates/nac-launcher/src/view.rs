@@ -125,6 +125,10 @@ fn build_app_info(input: &PageInput<'_>, scroll_px: i32) -> AppInfoPageView {
         UpdatePhase::Done if !s.message.is_empty() => {
             Some(FooterNotice { text: s.message.clone(), is_error: false })
         }
+        _ if upd.busy && s.op == UpdateOp::Launcher => Some(FooterNotice {
+            text: "The page will disappear for a moment.".to_owned(),
+            is_error: false,
+        }),
         _ => None,
     });
 
@@ -168,15 +172,25 @@ fn build_app_info(input: &PageInput<'_>, scroll_px: i32) -> AppInfoPageView {
 }
 
 fn launcher_info_row(upd: &UpdateViewInput<'_>, y: i32) -> InfoRowView {
-    // Launcher self-updates follow in a separate branch; show the installed version only.
+    let (action, action_enabled) = if let Some(prog) = active_progress(upd, &UpdateOp::Launcher) {
+        (prog, false)
+    } else if let Some(manifest) = upd.manifest {
+        if manifest.launcher.version > upd.launcher_version {
+            (InfoRowAction::UpdateTo(manifest.launcher.version.to_string()), !upd.busy)
+        } else {
+            (InfoRowAction::UpToDate, false)
+        }
+    } else {
+        (InfoRowAction::Blank, false)
+    };
     InfoRowView {
         target: InfoRowTarget::Launcher,
         name: "Launcher".to_owned(),
         version: upd.launcher_version.to_string(),
         on_boot: None,
         on_ignition: None,
-        action: InfoRowAction::Blank,
-        action_enabled: false,
+        action,
+        action_enabled,
         revert: None,
         y,
     }
