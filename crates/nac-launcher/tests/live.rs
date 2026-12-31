@@ -427,5 +427,31 @@ sync"#,
         Duration::from_secs(60),
         is_solid_green,
     );
-    eprintln!("all 8 handover steps passed! screenshots in {}", shot_dir().display());
+
+    // 9. One app per screen: close win-a back to the grid (win-a stays running in the background),
+    // then tap win-b -> win-b opens immediately and nac-app-win-a.service is stopped.
+    eprintln!("step 9: close win-a to grid, then tap win-b (win-a must stop, win-b opens)");
+    unit.tap(200, 260).expect("close win-a before step 9");
+    wait_touch_or_diag(&unit, "09a-launcher-before-win-b", Duration::from_secs(45), is_launcher_bg);
+    assert_ne!(
+        service_main_pid(&unit, "nac-app-win-a.service"),
+        0,
+        "win-a should still be running when returning to launcher"
+    );
+    unit.tap(400, 150).expect("tap win-b while win-a runs");
+    wait_touch_or_diag(
+        &unit,
+        "09b-win-b-replaced-win-a",
+        Duration::from_secs(60),
+        is_solid_magenta,
+    );
+    unit.wait_until(Duration::from_secs(30), Duration::from_secs(1), |u| {
+        let out =
+            u.exec("systemctl is-active nac-app-win-a.service || true", Duration::from_secs(10))?;
+        let state = out.stdout.trim();
+        Ok((state == "inactive" || state == "failed").then_some(()))
+    })
+    .expect("nac-app-win-a.service should be stopped after tapping win-b");
+
+    eprintln!("all 9 handover steps passed! screenshots in {}", shot_dir().display());
 }

@@ -207,6 +207,12 @@ struct WantedStop {
     last_sent: Option<Duration>,
 }
 
+/// One app per screen: two dashboards share the top screen, two apps with a window the touchscreen.
+/// A task has no screen.
+fn share_screen(a: AppKind, b: AppKind) -> bool {
+    a == b && a != AppKind::Task
+}
+
 /// Startup systemd `Reload` state (not persisted in [`Memory`] so a restarted launcher always
 /// reloads once after boot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -768,15 +774,9 @@ impl Launcher {
                 continue;
             };
 
-            // Wait until this app's own state is known (and for dashboards, all dashboards' states
-            // so we never start two dashboards at once).
-            if self.unit(&app.id).is_none()
-                || (app.kind == AppKind::Top
-                    && self
-                        .apps
-                        .iter()
-                        .any(|a| a.kind == AppKind::Top && self.unit(&a.id).is_none()))
-            {
+            // Wait until this app's own state is known (and for screen-owning apps, all apps on
+            // the same screen so we never leave two apps running on one screen).
+            if !self.state_known_for(&app) {
                 return;
             }
 
@@ -800,18 +800,22 @@ impl Launcher {
                 continue;
             }
 
-            if app.kind == AppKind::Top
-                && let Some(other_id) = self.other_busy_top(&app.id)
-            {
+            let others = self.busy_on_same_screen(&app);
+            if !others.is_empty() {
                 if front.reason == QueueReason::User {
-                    self.request_stop(other_id, None, None, now, actions);
-                    // Keep the tapped dashboard at the head until the old one is gone.
-                    return;
+                    for other_id in others {
+                        self.request_stop(other_id, None, None, now, actions);
+                    }
+                    if app.kind == AppKind::Top {
+                        // Keep the tapped dashboard at the head until the old one is gone.
+                        return;
+                    }
+                } else {
+                    // Autostart never replaces a running or starting app on the same screen.
+                    self.memory.queue.remove(0);
+                    *memory_dirty = true;
+                    continue;
                 }
-                // Autostart never replaces a running or starting dashboard.
-                self.memory.queue.remove(0);
-                *memory_dirty = true;
-                continue;
             }
 
             // Do not pop `memory.queue` yet: the item leaves once systemd accepts or refuses it.
@@ -848,17 +852,16 @@ impl Launcher {
                 let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() else {
                     return;
                 };
-                if self.unit(&id).is_none()
-                    || (app.kind == AppKind::Top
-                        && self
-                            .apps
-                            .iter()
-                            .any(|a| a.kind == AppKind::Top && self.unit(&a.id).is_none()))
-                {
+                if !self.state_known_for(&app) {
                     return;
                 }
                 if self.unit(&id).is_some_and(UnitSnapshot::is_starting_or_running) {
                     if app.kind == AppKind::Window {
+                        // Two of them can run after all: one that crashed while no launcher was
+                        // there to replace it has been started again by systemd.
+                        for other in self.busy_on_same_screen(&app) {
+                            self.request_stop(other, None, None, now, actions);
+                        }
                         actions.push(Action::ShowWindow(id));
                         return;
                     }
@@ -869,15 +872,14 @@ impl Launcher {
                     }
                     self.request_stop(id, None, None, now, actions);
                 } else if !self.unit_errors.contains(&id) {
-                    if app.kind == AppKind::Top {
-                        // A driver's dashboard tap supersedes any queued dashboard (autostart or
-                        // user) and goes to the head so `advance_queue` stops the current one.
-                        self.memory.queue.retain(|item| {
-                            !self.apps.iter().any(|a| a.id == item.id && a.kind == AppKind::Top)
-                        });
-                        if let Some(ref active) = self.active_start
-                            && self.apps.iter().any(|a| a.id == active.id && a.kind == AppKind::Top)
-                        {
+                    if app.kind != AppKind::Task {
+                        // A user tap supersedes any queued app on the same screen and goes to the
+                        // head so `advance_queue` stops the current one and starts this one.
+                        let same_screen = |id: &AppId| {
+                            self.apps.iter().any(|a| &a.id == id && share_screen(a.kind, app.kind))
+                        };
+                        self.memory.queue.retain(|item| !same_screen(&item.id));
+                        if self.active_start.as_ref().is_some_and(|a| same_screen(&a.id)) {
                             self.active_start = None;
                         }
                         self.memory.queue.insert(0, QueueItem { id, reason: QueueReason::User });
@@ -1022,15 +1024,30 @@ impl Launcher {
         }
     }
 
-    fn other_busy_top(&self, id: &AppId) -> Option<AppId> {
+    fn state_known_for(&self, app: &AppManifest) -> bool {
+        self.unit(&app.id).is_some()
+            && !self
+                .apps
+                .iter()
+                .any(|a| share_screen(a.kind, app.kind) && self.unit(&a.id).is_none())
+    }
+
+    /// The other apps on `app`'s screen that have to go before it may have the screen.
+    ///
+    /// The top screen has a single channel at the unit's window manager, so a dashboard that is
+    /// still stopping counts, too. The touchscreen is free as soon as the launcher shows its page:
+    /// a window that is on its way out, or hangs, holds nobody up.
+    fn busy_on_same_screen(&self, app: &AppManifest) -> Vec<AppId> {
+        let is_busy = |s: &UnitSnapshot| match app.kind {
+            AppKind::Top => !s.is_stopped(),
+            AppKind::Window | AppKind::Task => s.is_starting_or_running(),
+        };
         self.apps
             .iter()
-            .find(|other| {
-                other.kind == AppKind::Top
-                    && &other.id != id
-                    && self.unit(&other.id).is_some_and(|s| !s.is_stopped())
-            })
+            .filter(|a| a.id != app.id && share_screen(a.kind, app.kind))
+            .filter(|a| self.unit(&a.id).is_some_and(is_busy))
             .map(|a| a.id.clone())
+            .collect()
     }
 
     fn unit(&self, id: &AppId) -> Option<&UnitSnapshot> {
@@ -2049,18 +2066,168 @@ mod tests {
     fn tapping_known_window_app_works_even_when_another_app_state_is_unknown() {
         let apps = vec![
             app("win-a", AppKind::Window, false, false),
+            app("dash-a", AppKind::Top, false, false),
+        ];
+        let mut l = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::BusReady(true), Duration::from_secs(1));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(2));
+        l.handle(Event::Visible(true), Duration::from_secs(3));
+        // Only win-a's unit state is known; dash-a (on another screen) is still unknown (None).
+        l.handle(Event::Unit(id("win-a"), snap(ActiveState::Inactive)), Duration::from_secs(4));
+
+        let acts = tap(&mut l, 100, 90, 5);
+        assert!(acts.contains(&Action::Start(id("win-a"))));
+        assert!(acts.contains(&Action::ShowWindow(id("win-a"))));
+    }
+
+    #[test]
+    fn tapping_known_window_app_waits_when_same_screen_app_state_is_unknown() {
+        let apps = vec![
+            app("win-a", AppKind::Window, false, false),
             app("win-b", AppKind::Window, false, false),
         ];
         let mut l = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
         l.handle(Event::BusReady(true), Duration::from_secs(1));
         l.handle(Event::ReloadDone(true), Duration::from_secs(2));
         l.handle(Event::Visible(true), Duration::from_secs(3));
-        // Only win-a's unit state is known; win-b's state is still unknown (None).
+        // win-a is known Inactive, but win-b on the same screen is still unknown (None).
         l.handle(Event::Unit(id("win-a"), snap(ActiveState::Inactive)), Duration::from_secs(4));
 
-        let acts = tap(&mut l, 100, 90, 5);
-        assert!(acts.contains(&Action::Start(id("win-a"))));
-        assert!(acts.contains(&Action::ShowWindow(id("win-a"))));
+        assert!(tap(&mut l, 100, 90, 5).is_empty());
+
+        // Once win-b's state arrives (Active), tapping win-a stops win-b and starts win-a.
+        l.handle(Event::Unit(id("win-b"), snap(ActiveState::Active)), Duration::from_secs(6));
+        let acts = tap(&mut l, 100, 90, 7);
+        assert!(acts.contains(&Action::Stop(id("win-b"))), "{acts:?}");
+        assert!(acts.contains(&Action::Start(id("win-a"))), "{acts:?}");
+        assert!(acts.contains(&Action::ShowWindow(id("win-a"))), "{acts:?}");
+    }
+
+    #[test]
+    fn window_app_replaces_running_window_app_immediately() {
+        let apps = vec![
+            app("win-a", AppKind::Window, false, false),
+            app("win-b", AppKind::Window, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+        l.handle(Event::Unit(id("win-a"), snap(ActiveState::Active)), Duration::from_secs(11));
+
+        // Tap win-b (tile 2, x=400, y=90): stops win-a AND starts/shows win-b immediately.
+        let acts = tap(&mut l, 400, 90, 12);
+        assert!(acts.contains(&Action::Stop(id("win-a"))), "{acts:?}");
+        assert!(acts.contains(&Action::Start(id("win-b"))), "{acts:?}");
+        assert!(acts.contains(&Action::ShowWindow(id("win-b"))), "{acts:?}");
+
+        // Returning to launcher or opening a unit page stops nobody.
+        assert!(l.handle(Event::Visible(false), Duration::from_secs(13)).is_empty());
+        assert!(l.handle(Event::Visible(true), Duration::from_secs(14)).is_empty());
+    }
+
+    #[test]
+    fn showing_a_running_window_app_ends_another_one_that_runs_as_well() {
+        let apps = vec![
+            app("win-a", AppKind::Window, false, false),
+            app("win-b", AppKind::Window, false, false),
+            app("van-diesel", AppKind::Top, false, false),
+        ];
+        // A launcher that has just started finds both windows and a dashboard running.
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+        for app in ["win-a", "win-b", "van-diesel"] {
+            l.handle(Event::Unit(id(app), snap(ActiveState::Active)), Duration::from_secs(11));
+        }
+
+        let acts = tap(&mut l, 400, 90, 12);
+        assert!(acts.contains(&Action::Stop(id("win-a"))), "{acts:?}");
+        assert!(acts.contains(&Action::ShowWindow(id("win-b"))), "{acts:?}");
+        assert!(!acts.contains(&Action::Start(id("win-b"))), "{acts:?}");
+        assert!(!acts.contains(&Action::Stop(id("van-diesel"))), "{acts:?}");
+    }
+
+    #[test]
+    fn window_app_and_dashboard_run_side_by_side_and_task_stops_neither() {
+        let apps = vec![
+            app("drive-in", AppKind::Window, false, false),
+            app("van-diesel", AppKind::Top, false, false),
+            app("stopper", AppKind::Task, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+
+        // 1. Start dashboard (tile 2, x=400, y=90).
+        let a1 = tap(&mut l, 400, 90, 11);
+        assert!(a1.contains(&Action::Start(id("van-diesel"))));
+        l.handle(Event::StartAccepted(id("van-diesel")), Duration::from_secs(12));
+        l.handle(Event::Unit(id("van-diesel"), snap(ActiveState::Active)), Duration::from_secs(12));
+
+        // 2. Start window app (tile 1, x=100, y=90): dashboard is NOT stopped.
+        let a2 = tap(&mut l, 100, 90, 13);
+        assert!(a2.contains(&Action::Start(id("drive-in"))));
+        assert!(a2.contains(&Action::ShowWindow(id("drive-in"))));
+        assert!(!a2.contains(&Action::Stop(id("van-diesel"))));
+        l.handle(Event::StartAccepted(id("drive-in")), Duration::from_secs(14));
+        l.handle(Event::Unit(id("drive-in"), snap(ActiveState::Active)), Duration::from_secs(14));
+
+        // 3. Start task (tile 3, x=660, y=90): neither dashboard nor window app is stopped.
+        let a3 = tap(&mut l, 660, 90, 15);
+        assert!(a3.contains(&Action::Start(id("stopper"))));
+        assert!(!a3.contains(&Action::Stop(id("drive-in"))));
+        assert!(!a3.contains(&Action::Stop(id("van-diesel"))));
+    }
+
+    #[test]
+    fn window_app_does_not_wait_for_hung_previous_window_app() {
+        let apps = vec![
+            app("win-a", AppKind::Window, false, false),
+            app("win-b", AppKind::Window, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+        l.handle(Event::Unit(id("win-a"), snap(ActiveState::Active)), Duration::from_secs(11));
+
+        // Tap win-b while win-a is running: win-b starts immediately without waiting for win-a.
+        let acts = tap(&mut l, 400, 90, 12);
+        assert!(acts.contains(&Action::Stop(id("win-a"))));
+        assert!(acts.contains(&Action::Start(id("win-b"))));
+        assert!(acts.contains(&Action::ShowWindow(id("win-b"))));
+        l.handle(Event::StartAccepted(id("win-b")), Duration::from_secs(13));
+        l.handle(Event::Unit(id("win-b"), snap(ActiveState::Active)), Duration::from_secs(13));
+
+        // win-a hangs in Deactivating for > STOP_RETRY_INTERVAL: stop is retried in background,
+        // while win-b stays running undisturbed.
+        l.handle(
+            Event::Unit(id("win-a"), snap(ActiveState::Deactivating)),
+            Duration::from_secs(14),
+        );
+        let retry = l.handle(Event::Tick, Duration::from_secs(17));
+        assert!(retry.contains(&Action::Stop(id("win-a"))), "{retry:?}");
+        assert!(!retry.contains(&Action::Stop(id("win-b"))), "{retry:?}");
+    }
+
+    #[test]
+    fn rapid_double_tap_on_two_window_apps_stops_first_and_starts_second() {
+        let apps = vec![
+            app("win-a", AppKind::Window, false, false),
+            app("win-b", AppKind::Window, false, false),
+        ];
+        let mut l = ready_launcher(apps, LauncherSettings::default(), Memory::default(), true);
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+
+        // Tap win-a (tile 1), then immediately tap win-b (tile 2) before StartAccepted arrives.
+        let a1 = tap(&mut l, 100, 90, 11);
+        assert!(a1.contains(&Action::Start(id("win-a"))));
+        assert!(a1.contains(&Action::ShowWindow(id("win-a"))));
+
+        let a2 = tap(&mut l, 400, 90, 11);
+        assert!(a2.contains(&Action::Stop(id("win-a"))), "{a2:?}");
+        assert!(a2.contains(&Action::Start(id("win-b"))), "{a2:?}");
+        assert!(a2.contains(&Action::ShowWindow(id("win-b"))), "{a2:?}");
+
+        // If win-b fails to start, win-a stays stopped (no automatic fallback to win-a).
+        let a3 = l
+            .handle(Event::StartFailed { id: id("win-b"), refused: true }, Duration::from_secs(12));
+        assert!(!a3.contains(&Action::Start(id("win-a"))), "{a3:?}");
     }
 
     #[test]

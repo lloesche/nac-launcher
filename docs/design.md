@@ -288,9 +288,15 @@ launcher that was started again goes on exactly like one that has just been star
      the safe-mode banner appears in the footer; updates and reverts remain available. The
      bottom-right corner (`"Apps"` with a grid icon) returns to the grid, and the bottom-left
      corner stays clear for the unit's back arrow.
-6. **One dashboard at a time.** A tap on another one stops the first, and the new one waits in the queue
-   until the first is gone. Autostart never replaces a dashboard that is running: what the driver chose
-   stays.
+6. **One app per screen.** At most one `top` app runs on the top screen and at most one `window`
+   app runs on the touchscreen; a `top` app and a `window` app run side by side, and `task` apps
+   count against neither screen. Tapping another app for the same screen stops the first one: a
+   top-screen dashboard waits in the queue until the first has exited (one `WMDM` channel), while
+   a touchscreen window app starts immediately while the previous one's stop (`SIGTERM`, 3 s,
+   `SIGKILL`) finishes in the background (the launcher already owns the window while the grid is
+   shown). If the new app fails to start, the first stays stopped. Returning to the launcher or
+   opening a unit page stops nobody. Autostart never replaces an app already running on the same
+   screen: what the driver chose stays.
 
 What has to survive a crash of the launcher is one small file, `/run/nac-launcher/state.toml`, replaced as
 a whole: the times of the last starts, safe mode, whether the `on_boot` apps had their turn, whether the
