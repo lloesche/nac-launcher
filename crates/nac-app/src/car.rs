@@ -66,6 +66,9 @@ pub struct Car {
     /// Bit mask of signals requested by the app via [`Car::get`] or [`Car::arrivals`] so the
     /// runtime can subscribe lazily on first use.
     requested_mask: AtomicU32,
+    /// Set by windowed apps while their window is open so `SensorFramework` is polled every 1 s
+    /// instead of 10 s.
+    fast_poll: bool,
 }
 
 impl Car {
@@ -79,6 +82,7 @@ impl Car {
             arrivals: HashMap::new(),
             step_now: Instant::now(),
             requested_mask: AtomicU32::new(0),
+            fast_poll: false,
         }
     }
 
@@ -99,6 +103,10 @@ impl Car {
     pub fn with<T: Copy>(mut self, signal: Signal<T>, value: T) -> Self {
         if let Some(wrapped) = (signal.wrap)(value) {
             self.apply_test_ignition(signal.key, wrapped);
+            if let Some(gate) = signal::validity_gate(signal.key) {
+                self.entries
+                    .insert(SignalKey::Sensor(gate.id), SignalValue::Bool(!gate.invalid_when));
+            }
             self.entries.insert(signal.key, wrapped);
         }
         self
@@ -109,6 +117,10 @@ impl Car {
     pub fn with_arrival<T: Copy>(mut self, signal: Signal<T>, ago: Duration, value: T) -> Self {
         if let Some(wrapped) = (signal.wrap)(value) {
             self.apply_test_ignition(signal.key, wrapped);
+            if let Some(gate) = signal::validity_gate(signal.key) {
+                self.entries
+                    .insert(SignalKey::Sensor(gate.id), SignalValue::Bool(!gate.invalid_when));
+            }
             self.entries.insert(signal.key, wrapped);
             self.push_arrival_entry(
                 signal.key,
@@ -154,6 +166,16 @@ impl Car {
         self.step_now = now;
     }
 
+    /// Enables ~1 s `SensorFramework` polling (used by windowed apps while their window is open).
+    #[allow(dead_code)]
+    pub(crate) fn set_fast_poll(&mut self, fast: bool) {
+        self.fast_poll = fast;
+    }
+
+    pub(crate) fn wants_fast_poll(&self) -> bool {
+        self.fast_poll
+    }
+
     /// Clears arrivals buffered since the previous step.
     #[allow(dead_code)]
     pub(crate) fn clear_arrivals(&mut self) {
@@ -174,7 +196,7 @@ impl Car {
         }
         if let Some(gate) = signal::validity_gate(key)
             && self.entries.get(&SignalKey::Sensor(gate.id))
-                == Some(&SignalValue::Bool(gate.invalid_when))
+                != Some(&SignalValue::Bool(!gate.invalid_when))
         {
             return false;
         }
@@ -407,6 +429,7 @@ mod tests {
         let mut live = Car::new();
         live.on_connected(t0);
         live.apply_signal(IGNITION.sensor_id().unwrap(), &[1], ValueSource::Read, t0);
+        live.apply_signal(crate::signal::SPEED_VALID_ID, &[1], ValueSource::Push, t0);
         live.apply_signal(
             SPEED_KMH.sensor_id().unwrap(),
             &5000u16.to_be_bytes(),
@@ -581,5 +604,28 @@ mod tests {
         assert_eq!(car.get(STOP_START), None);
         car.apply_signal(stt_id, &[0], ValueSource::Read, t_rec + Duration::from_secs(5));
         assert_eq!(car.get(STOP_START), Some(StopStart::On));
+    }
+
+    #[test]
+    fn gated_signal_is_unknown_when_validity_flag_is_missing() {
+        use crate::signal::{SPEED_KMH, SPEED_KMH_ID, SPEED_VALID_ID};
+
+        let ign_id = IGNITION.sensor_id().unwrap();
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        car.on_connected(t0);
+        car.apply_signal(ign_id, &[1], ValueSource::Push, t0);
+
+        // SPEED_KMH arrives without SPEED_VALID ever being seen -> MUST remain unknown (None).
+        car.apply_signal(SPEED_KMH_ID, &[0x00, 0x00], ValueSource::Push, t0);
+        assert_eq!(car.get(SPEED_KMH), None);
+
+        // SPEED_VALID = 0 (invalid) -> still unknown.
+        car.apply_signal(SPEED_VALID_ID, &[0], ValueSource::Push, t0);
+        assert_eq!(car.get(SPEED_KMH), None);
+
+        // SPEED_VALID = 1 (valid) -> now known as 0.0 km/h.
+        car.apply_signal(SPEED_VALID_ID, &[1], ValueSource::Push, t0);
+        assert_eq!(car.get(SPEED_KMH), Some(0.0));
     }
 }

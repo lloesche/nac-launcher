@@ -294,7 +294,6 @@ impl<S: Read + Write> SensorSession<S> {
                                 log(format_args!("registerFor failed: {err}"));
                                 return self.disconnect(car, now);
                             }
-                            self.reconnect_attempt = 0;
                             if !car.is_connected() {
                                 car.on_connected(now);
                             }
@@ -306,6 +305,7 @@ impl<S: Read + Write> SensorSession<S> {
                                     if let Ok(mut r) = reply.body.reader("a(iiay)")
                                         && let Ok(list) = decode_signal_list(&mut r)
                                     {
+                                        self.reconnect_attempt = 0;
                                         for item in list {
                                             car.apply_signal(
                                                 item.id,
@@ -318,7 +318,17 @@ impl<S: Read + Write> SensorSession<S> {
                                         log(format_args!("malformed getSignals reply"));
                                     }
                                 }
-                                Err(err) => log(format_args!("getSignals failed: {err}")),
+                                Err(err) => {
+                                    log(format_args!("getSignals failed: {err}"));
+                                    if matches!(
+                                        err,
+                                        DbusError::Timeout
+                                            | DbusError::Disconnected
+                                            | DbusError::Io(_)
+                                    ) {
+                                        return self.disconnect(car, now);
+                                    }
+                                }
                             }
                         }
                         Event::Reply { serial, result }
@@ -395,7 +405,8 @@ impl<S: Read + Write> SensorSession<S> {
             .filter(|&&id| id != IGNITION_ID)
             .filter_map(|&id| car.next_poll_read_at(id))
             .min();
-        let check = last + IGNITION_CHECK_INTERVAL;
+        let check =
+            last + if car.wants_fast_poll() { POLL_INTERVAL } else { IGNITION_CHECK_INTERVAL };
         Some(others.map_or(check, |due| due.max(retry).min(check)))
     }
 
@@ -406,12 +417,13 @@ impl<S: Read + Write> SensorSession<S> {
         if now < due {
             return;
         }
+        let fast = car.wants_fast_poll();
         let ids: Vec<i32> = self
             .subscribed
             .iter()
             .copied()
             .filter(|&id| {
-                id == IGNITION_ID
+                fast || id == IGNITION_ID
                     || car.is_ignition_unknown()
                     || car.next_poll_read_at(id).is_some_and(|t| now >= t)
             })
@@ -966,15 +978,18 @@ mod tests {
         peer.take_tx();
         assert_eq!(car.get(IGNITION), Some(true));
 
-        // Lazily subscribe to SPEED_KMH on the live peer.
-        session.subscribe(&[SPEED_KMH_ID]);
+        // Lazily subscribe to SPEED_KMH (+ companion SPEED_VALID) on the live peer.
+        use crate::signal::SPEED_VALID_ID;
+        session.subscribe(&[SPEED_KMH_ID, SPEED_VALID_ID]);
         session.step(t0 + Duration::from_millis(10), &mut car, &mut dummy_open);
         session.step(t0 + Duration::from_millis(10), &mut car, &mut dummy_open);
         assert!(!peer.take_tx().is_empty(), "expected registerFor/getSignals for lazy signal");
 
         // Reply to lazy registerFor (3) and getSignals (4).
         peer.push_rx(&wire_reply(2, 22, 3, None, &Body::new()));
-        let cached = encode_set_signals(&[(SPEED_KMH_ID, 0, &[0x13, 0x88])]).unwrap();
+        let cached =
+            encode_set_signals(&[(SPEED_KMH_ID, 0, &[0x13, 0x88]), (SPEED_VALID_ID, 0, &[1])])
+                .unwrap();
         peer.push_rx(&wire_reply(2, 23, 4, None, &cached));
         // First notification after registerFor is cached -> Read (unknown before 5 s).
         peer.push_rx(&wire_signal(24, &cached));
@@ -988,17 +1003,96 @@ mod tests {
 
         // Lazily subscribing >5 s after connect + ignition on must NOT reset connected_since, so
         // its initial cached Read is accepted immediately without another 5 s wait.
-        use crate::signal::{RANGE_KM, RANGE_KM_ID};
+        use crate::signal::{RANGE_INHIBIT_ID, RANGE_KM, RANGE_KM_ID};
         let t_late = t0 + Duration::from_secs(10);
-        session.subscribe(&[RANGE_KM_ID]);
+        session.subscribe(&[RANGE_KM_ID, RANGE_INHIBIT_ID]);
         session.step(t_late, &mut car, &mut dummy_open);
         session.step(t_late, &mut car, &mut dummy_open);
         peer.take_tx();
         peer.push_rx(&wire_reply(2, 26, 5, None, &Body::new()));
-        let range_list = encode_set_signals(&[(RANGE_KM_ID, 0, &[0x02, 0x1c])]).unwrap();
+        let range_list =
+            encode_set_signals(&[(RANGE_KM_ID, 0, &[0x02, 0x1c]), (RANGE_INHIBIT_ID, 0, &[0])])
+                .unwrap();
         peer.push_rx(&wire_reply(2, 27, 6, None, &range_list));
         session.step(t_late, &mut car, &mut dummy_open);
         assert_eq!(car.get(RANGE_KM), Some(540.0));
+    }
+
+    #[test]
+    fn get_signals_timeout_clears_values_to_unknown_and_reconnects() {
+        use crate::signal::{SPEED_KMH, SPEED_KMH_ID, SPEED_VALID_ID};
+
+        let t0 = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(t0, &[IGNITION_ID, SPEED_KMH_ID, SPEED_VALID_ID]);
+        let (_sys, peer) = connect_peer(t0, &mut session, &mut car);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+
+        // Initial registerFor (1) + getSignals (2) succeed with IGNITION=1, SPEED=0, VALID=1.
+        peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+        let init = encode_set_signals(&[
+            (IGNITION_ID, 0, &[1]),
+            (SPEED_KMH_ID, 0, &[0x00, 0x00]),
+            (SPEED_VALID_ID, 0, &[1]),
+        ])
+        .unwrap();
+        peer.push_rx(&wire_reply(2, 21, 2, None, &init));
+        session.step(t0, &mut car, &mut dummy_open);
+        // Push SPEED_KMH and SPEED_VALID so values are immediately known before 5 s.
+        peer.push_rx(&wire_signal(22, &init));
+        peer.push_rx(&wire_signal(23, &init));
+        session.step(t0 + Duration::from_millis(20), &mut car, &mut dummy_open);
+        peer.take_tx();
+        assert_eq!(car.get(SPEED_KMH), Some(0.0));
+
+        // Enable fast poll (1 s) and let the peer keep its socket open without answering.
+        car.set_fast_poll(true);
+        let t_poll = t0 + Duration::from_secs(2);
+        session.step(t_poll, &mut car, &mut dummy_open);
+        session.step(t_poll, &mut car, &mut dummy_open);
+        assert!(!peer.take_tx().is_empty(), "expected periodic getSignals poll at 1 s");
+
+        // Advance past CALL_TIMEOUT (3 s): timeout MUST disconnect and clear all values to None.
+        let t_timeout = t_poll + CALL_TIMEOUT + Duration::from_millis(10);
+        session.step(t_timeout, &mut car, &mut dummy_open);
+        assert!(!car.is_connected());
+        assert_eq!(car.get(IGNITION), None);
+        assert_eq!(car.get(SPEED_KMH), None);
+        assert!(session.next_deadline(&car).is_some(), "expected reconnect timer scheduled");
+    }
+
+    #[test]
+    fn get_signals_timeout_after_register_keeps_increasing_backoff() {
+        let mut now = Instant::now();
+        let mut car = Car::new();
+        let mut session = SensorSession::new(now, &[IGNITION_ID]);
+        let mut dummy_open = |_p: &str, _m: Mode, _d: Instant| {
+            Err::<Connection<MemStream>, _>(DbusError::Disconnected)
+        };
+
+        let mut delays = Vec::new();
+        for _ in 0..3 {
+            let (_sys, peer) = connect_peer(now, &mut session, &mut car);
+            // Service always answers registerFor (1), never answers getSignals (2).
+            peer.push_rx(&wire_reply(2, 20, 1, None, &Body::new()));
+            session.step(now, &mut car, &mut dummy_open);
+            assert!(car.is_connected());
+
+            now += CALL_TIMEOUT + Duration::from_millis(10);
+            session.step(now, &mut car, &mut dummy_open);
+            assert!(!car.is_connected());
+            let next = session.next_deadline(&car).expect("reconnect timer must be scheduled");
+            delays.push(next.saturating_duration_since(now));
+            now = next;
+        }
+
+        assert_eq!(
+            delays,
+            vec![Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)],
+            "backoff must grow when getSignals keeps timing out after registerFor"
+        );
     }
 
     #[test]

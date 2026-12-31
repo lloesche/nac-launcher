@@ -479,6 +479,7 @@ mod tests {
         let mut car = Car::new();
         car.on_connected(t0);
         car.apply_signal(IGNITION_ID, &[1], ValueSource::Push, t0);
+        car.apply_signal(crate::signal::SPEED_VALID_ID, &[1], ValueSource::Push, t0);
         car.apply_signal(SPEED_KMH_ID, &[0, 0], ValueSource::Push, t0);
         car
     }
@@ -552,6 +553,12 @@ mod tests {
         assert!(runner.app.last_sideways_g.unwrap().abs() < 1e-4);
 
         // Moving: +0.35 g forward, +0.25 g left.
+        car.apply_signal(
+            crate::signal::SPEED_VALID_ID,
+            &[1],
+            ValueSource::Push,
+            t0 + Duration::from_millis(2020),
+        );
         car.apply_signal(
             SPEED_KMH_ID,
             &5000u16.to_be_bytes(),

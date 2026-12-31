@@ -212,6 +212,9 @@ mod runner {
                 self.close_surface();
                 send_released = true;
             }
+            // Apps with an open window poll SensorFramework every 1 s; covered or closed windows
+            // fall back to the 10 s interval.
+            car.set_fast_poll(self.state() == Window::Open);
 
             // Draw while Open, and also commit the first frame if Covered at SHOW so uncovering
             // never shows a black screen.
@@ -599,5 +602,38 @@ mod tests {
         let _ = server2.step(t0, &mut on_surf);
         drop(conns);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn open_window_sets_fast_poll_through_tick_and_covered_or_closed_clears_it() {
+        let mut car = Car::new();
+        let mut systemd = Systemd::for_test();
+        let mut step = WindowStep::new(TestApp::new(), MockSurface::new());
+        let t0 = Instant::now();
+        let dt = STEP_INTERVAL;
+
+        // Closed: 10 s polling.
+        assert!(!step.tick(t0, dt, &mut car, &mut systemd));
+        assert!(!car.wants_fast_poll());
+
+        // Open: 1 s polling survives clear_arrivals() inside tick.
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+        assert!(!step.tick(t0 + dt, dt, &mut car, &mut systemd));
+        assert!(car.wants_fast_poll());
+
+        // Covered: back to 10 s polling.
+        assert!(!step.handle_handover(&[ServerMsg::Covered(true)]));
+        assert!(!step.tick(t0 + dt * 2, dt, &mut car, &mut systemd));
+        assert!(!car.wants_fast_poll());
+
+        // Uncovered: 1 s polling again.
+        assert!(!step.handle_handover(&[ServerMsg::Covered(false)]));
+        assert!(!step.tick(t0 + dt * 3, dt, &mut car, &mut systemd));
+        assert!(car.wants_fast_poll());
+
+        // App closes itself: back to 10 s polling immediately on the same tick.
+        step.app.close_on_next = true;
+        assert!(step.tick(t0 + dt * 4, dt, &mut car, &mut systemd));
+        assert!(!car.wants_fast_poll());
     }
 }
