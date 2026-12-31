@@ -17,7 +17,17 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 use crate::canvas::Canvas;
+use crate::nv12::{Nv12Frame, SubmitTiming};
 use crate::types::DrawError;
+
+/// Raw multi-touch event delivered by a touchscreen backend (Wayland `wl_touch`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScreenTouch {
+    Down { id: i32, x: f32, y: f32 },
+    Motion { id: i32, x: f32, y: f32 },
+    Up { id: i32 },
+    Cancel,
+}
 
 /// Physical pixel dimensions of `/dev/fb2` on the unit.
 #[cfg(all(target_os = "linux", feature = "top-screen"))]
@@ -110,6 +120,12 @@ pub(crate) enum TopScreenError {
     /// Rendering permission was withdrawn between rendering and swap.
     #[error("rendering permission withdrawn before swap")]
     PermissionLost,
+    /// Previous frame callback has not fired yet (e.g. window covered); not an error.
+    #[error("waiting for compositor frame callback")]
+    FrameBusy,
+    /// Backend cannot re-initialize in the same process after teardown; exit cleanly for restart.
+    #[error("graphics backend cannot re-initialize after teardown")]
+    CannotReinit,
     /// An EGL call failed.
     #[error("EGL call '{call}' failed (error 0x{error:04x})")]
     Egl { call: &'static str, error: i32 },
@@ -124,8 +140,22 @@ impl TopScreenError {
     }
 }
 
-/// Abstraction over the unit's window manager + EGL + GLES2 renderer so the state machine and
-/// worker thread can be tested thoroughly on the PC without hardware.
+/// Borrowed frame handed to [`TopBackend::present`] (optional NV12 video + UI canvas).
+#[cfg_attr(not(all(target_os = "linux", feature = "top-screen")), allow(dead_code))]
+pub(crate) struct ScreenFrame<'a> {
+    pub(crate) video: Option<&'a Nv12Frame>,
+    pub(crate) canvas: &'a Canvas,
+}
+
+/// Owned frame buffered between the main loop and the screen worker thread.
+struct PendingFrame {
+    video: Option<Nv12Frame>,
+    canvas: Canvas,
+}
+
+/// Abstraction over a unit graphics backend (window manager with EGL for the top screen, or
+/// Wayland with EGL for the touchscreen) so the state machine and worker thread are tested on the
+/// PC without hardware.
 ///
 /// The backend is constructed, used, and dropped exclusively on the worker thread (required by
 /// EGL/GLES2), so it does not need to be `Send`.
@@ -134,22 +164,40 @@ pub(crate) trait TopBackend: 'static {
     /// `RenderingAllowed` notification from the window manager.
     fn rendering_state(&self) -> (bool, u64);
 
-    /// Applies `view` (`Hidden`, `Full`, or `Half`) to the window manager.
+    /// Applies `view` (`Hidden`, `Full`, or `Half`) to the window manager or compositor.
     fn apply_view(&mut self, view: TopView) -> Result<(), TopScreenError>;
 
-    /// Renders `canvas` and swaps the top-screen framebuffer.
-    fn present(&mut self, canvas: &Canvas) -> Result<(), TopScreenError>;
+    /// Renders `frame` (optional NV12 video + UI canvas) and swaps the framebuffer, returning
+    /// CPU-side handover timings (`upload_us`, `submit_us`).
+    fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError>;
+
+    /// Non-blocking poll/drain of backend input events (e.g. Wayland `wl_touch`). Returning `Err`
+    /// triggers a session drop and reopen.
+    fn poll_events(&mut self, _touches: &mut Vec<ScreenTouch>) -> Result<(), TopScreenError> {
+        Ok(())
+    }
 }
 
-/// Shared state between the non-blocking main loop and the top-screen worker thread.
+/// Shared state between the non-blocking main loop and the screen worker thread.
 struct Shared {
     wanted: TopView,
-    /// Latest recorded picture handed over by the main loop (reused via `std::mem::swap`).
-    pending: Option<Canvas>,
-    /// Spare buffer recycled by the worker so the main loop never allocates once warmed up.
+    /// Pixel dimensions of [`TopView::Full`] for this screen (`768×400` top, `800×425` touch).
+    full_size: (u32, u32),
+    /// Latest recorded picture + optional video frame handed over by the main loop.
+    pending: Option<PendingFrame>,
+    /// Spare canvas recycled by the worker so the main loop never allocates once warmed up.
     spare: Canvas,
+    /// Incremented whenever the caller withdraws video (even while covered) so the worker drops
+    /// any waiting video frame immediately and never flashes an old picture when uncovered.
+    video_clear_gen: u64,
     /// Updated by the worker thread when `wanted != Hidden && applied == Some(wanted) && allowed`.
     can_draw: bool,
+    /// `true` once the worker has confirmed `TopView::Hidden` is applied (or no session is open).
+    hidden_done: bool,
+    /// Pending touch events drained by the main loop (used by [`TouchScreen`]).
+    touches: Vec<ScreenTouch>,
+    /// Most recent frame handover timing (used by [`TouchScreen`]).
+    last_timing: Option<SubmitTiming>,
     /// Monotonic timestamp of the worker thread's last progress tick.
     last_heartbeat: Instant,
     /// Degraded status (e.g. missing library, WM restarting, permission timeout, swap retry).
@@ -160,27 +208,32 @@ struct Shared {
     stopped: bool,
 }
 
-/// Non-blocking handle to the top-screen worker thread.
-///
-/// The worker thread owns the window manager connection, EGL context, and GLES2 renderer.
-/// None of the methods on `TopScreen` block on window manager or GPU calls (except `Drop`,
-/// which waits up to 2 seconds for the worker to give the screen back).
-pub struct TopScreen {
+impl Shared {
+    fn view_size(&self, view: TopView) -> Option<(u32, u32)> {
+        match view {
+            TopView::Hidden => None,
+            TopView::Full => Some(self.full_size),
+            TopView::Half => view.size(),
+        }
+    }
+}
+
+/// Shared non-blocking handle to the screen worker thread, wrapped thinly by [`TopScreen`] and
+/// [`TouchScreen`].
+struct ScreenWorker {
     shared: Arc<(Mutex<Shared>, Condvar)>,
-    /// Main-loop scratch canvas swapped into `Shared::pending` without copying.
     record_buf: Canvas,
     worker: Option<JoinHandle<()>>,
 }
 
-impl TopScreen {
-    /// Starts the real unit top-screen worker thread (EGL on display 2 + `WMDM` channel).
-    #[cfg(all(target_os = "linux", feature = "top-screen"))]
-    pub fn start() -> Self {
-        Self::start_with(crate::window_manager::UnitTopBackend::open, WorkerTimings::DEFAULT)
-    }
-
+impl ScreenWorker {
     #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
-    pub(crate) fn start_with<B, F>(open_backend: F, timings: WorkerTimings) -> Self
+    fn start<B, F>(
+        thread_name: &str,
+        full_size: (u32, u32),
+        open_backend: F,
+        timings: WorkerTimings,
+    ) -> Self
     where
         B: TopBackend,
         F: Fn() -> Result<B, TopScreenError> + Send + 'static,
@@ -188,9 +241,14 @@ impl TopScreen {
         let shared = Arc::new((
             Mutex::new(Shared {
                 wanted: TopView::Hidden,
+                full_size,
                 pending: None,
                 spare: Canvas::new(0, 0),
+                video_clear_gen: 0,
                 can_draw: false,
+                hidden_done: true,
+                touches: Vec::new(),
+                last_timing: None,
                 last_heartbeat: Instant::now(),
                 degraded: None,
                 shutdown: false,
@@ -201,7 +259,7 @@ impl TopScreen {
 
         let worker_shared = Arc::clone(&shared);
         let worker = thread::Builder::new()
-            .name("top-screen".into())
+            .name(thread_name.into())
             .spawn(move || worker_loop(worker_shared, open_backend, timings))
             .ok();
 
@@ -212,41 +270,28 @@ impl TopScreen {
         self.shared.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Sets the view wanted by the instrument cluster (CAN `0x2D7`). Never blocks.
-    ///
-    /// As soon as [`TopView::Hidden`] is requested, [`Self::canvas_size`] becomes `None`
-    /// immediately so the app stops drawing over the navigation even before the worker finishes
-    /// hiding.
-    pub fn set_view(&self, view: TopView) {
+    fn set_view(&self, view: TopView) {
         let mut s = self.lock_shared();
         if s.wanted != view {
             s.wanted = view;
             if view == TopView::Hidden {
                 s.can_draw = false;
                 if let Some(old) = s.pending.take() {
-                    s.spare = old;
+                    s.spare = old.canvas;
                 }
+            } else {
+                s.hidden_done = false;
             }
             self.shared.1.notify_one();
         }
     }
 
-    /// Logical canvas pixel dimensions `(width, height)` when the screen is drawable, or `None`
-    /// when hidden or waiting for window-manager permission.
-    pub fn canvas_size(&self) -> Option<(u32, u32)> {
+    fn canvas_size(&self) -> Option<(u32, u32)> {
         let s = self.lock_shared();
-        if s.can_draw { s.wanted.size() } else { None }
+        if s.can_draw { s.view_size(s.wanted) } else { None }
     }
 
-    /// Records a picture into a reusable [`Canvas`] and hands it to the worker thread via buffer
-    /// swap (zero allocations once warmed up). Never blocks on rendering or the window manager.
-    ///
-    /// Call `draw` on every step, even when nothing changed: after a hidden phase or permission
-    /// change the worker forgets the previous picture and waits for a fresh one, while unchanged
-    /// pictures are skipped automatically while visible. Returns `true` when the picture was
-    /// handed over to the worker (not yet shown on screen), or `false` without calling `f` when
-    /// the screen is not currently drawable.
-    pub fn draw(&mut self, f: impl FnOnce(&mut Canvas)) -> bool {
+    fn draw_frame(&mut self, video: Option<Nv12Frame>, f: impl FnOnce(&mut Canvas)) -> bool {
         let Some((w, h)) = self.canvas_size() else {
             return false;
         };
@@ -257,31 +302,47 @@ impl TopScreen {
         if s.wanted == TopView::Hidden {
             return false;
         }
-        // Swap `self.record_buf` into `s.pending`, reclaiming either the overwritten unconsumed
-        // pending buffer or `s.spare` so neither side allocates once warmed up.
-        let recycled =
-            s.pending.take().unwrap_or_else(|| std::mem::replace(&mut s.spare, Canvas::new(0, 0)));
-        s.pending = Some(std::mem::replace(&mut self.record_buf, recycled));
+        let recycled = s
+            .pending
+            .take()
+            .map(|p| p.canvas)
+            .unwrap_or_else(|| std::mem::replace(&mut s.spare, Canvas::new(0, 0)));
+        let canvas = std::mem::replace(&mut self.record_buf, recycled);
+        s.pending = Some(PendingFrame { video, canvas });
         self.shared.1.notify_one();
         true
     }
 
-    /// Returns `true` if the worker thread has made no progress for longer than `limit`.
-    ///
-    /// The app's main loop checks this (e.g. with 10 seconds) and stops answering systemd's
-    /// watchdog when stuck.
-    pub fn is_stuck(&self, limit: Duration) -> bool {
+    fn clear_video(&self) {
+        let mut s = self.lock_shared();
+        s.video_clear_gen = s.video_clear_gen.wrapping_add(1);
+        if let Some(ref mut p) = s.pending {
+            p.video = None;
+        }
+        self.shared.1.notify_one();
+    }
+
+    fn is_hidden(&self) -> bool {
+        let s = self.lock_shared();
+        s.wanted == TopView::Hidden && s.hidden_done
+    }
+
+    /// Returns `true` if the worker thread has made no progress for longer than `limit` (e.g.
+    /// blocked inside a hung window-manager or compositor call).
+    fn is_stuck(&self, limit: Duration) -> bool {
         self.lock_shared().last_heartbeat.elapsed() > limit
     }
 
-    /// Returns a human-readable degraded reason if the worker is retrying, reconnecting, or
-    /// missing a unit library, or `None` when healthy.
-    pub fn health(&self) -> Option<String> {
+    fn is_stopped(&self) -> bool {
+        self.lock_shared().stopped
+    }
+
+    fn health(&self) -> Option<String> {
         self.lock_shared().degraded.clone()
     }
 }
 
-impl Drop for TopScreen {
+impl Drop for ScreenWorker {
     fn drop(&mut self) {
         let Some(handle) = self.worker.take() else {
             return;
@@ -302,6 +363,155 @@ impl Drop for TopScreen {
         if stopped {
             let _ = handle.join();
         }
+    }
+}
+
+/// Non-blocking handle to the top-screen worker thread.
+///
+/// The worker thread owns the window manager connection, EGL context, and GLES2 renderer.
+/// None of the methods on `TopScreen` block on window manager or GPU calls (except `Drop`,
+/// which waits up to 2 seconds for the worker to give the screen back).
+pub struct TopScreen {
+    worker: ScreenWorker,
+}
+
+impl TopScreen {
+    /// Starts the real unit top-screen worker thread (EGL on display 2 + `WMDM` channel).
+    #[cfg(all(target_os = "linux", feature = "top-screen"))]
+    pub fn start() -> Self {
+        Self::start_with(crate::window_manager::UnitTopBackend::open, WorkerTimings::DEFAULT)
+    }
+
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
+    pub(crate) fn start_with<B, F>(open_backend: F, timings: WorkerTimings) -> Self
+    where
+        B: TopBackend,
+        F: Fn() -> Result<B, TopScreenError> + Send + 'static,
+    {
+        Self { worker: ScreenWorker::start("top-screen", (768, 400), open_backend, timings) }
+    }
+
+    /// Sets the view wanted by the instrument cluster (CAN `0x2D7`). Never blocks.
+    pub fn set_view(&self, view: TopView) {
+        self.worker.set_view(view);
+    }
+
+    /// Logical canvas pixel dimensions `(width, height)` when the screen is drawable, or `None`
+    /// when hidden or waiting for window-manager permission.
+    pub fn canvas_size(&self) -> Option<(u32, u32)> {
+        self.worker.canvas_size()
+    }
+
+    /// Records a picture into a reusable [`Canvas`] and hands it to the worker thread via buffer
+    /// swap (zero allocations once warmed up). Never blocks on rendering or the window manager.
+    pub fn draw(&mut self, f: impl FnOnce(&mut Canvas)) -> bool {
+        self.worker.draw_frame(None, f)
+    }
+
+    /// Returns `true` if the worker thread has made no progress for longer than `limit`.
+    pub fn is_stuck(&self, limit: Duration) -> bool {
+        self.worker.is_stuck(limit)
+    }
+
+    /// Returns a human-readable degraded reason, or `None` when healthy.
+    pub fn health(&self) -> Option<String> {
+        self.worker.health()
+    }
+}
+
+/// Non-blocking handle to the GLES2 touchscreen worker thread (thin wrapper over the shared
+/// screen worker, backed by Wayland + EGL on the unit).
+///
+/// Never blocks the caller's main loop on `dlopen`, `wl_display_roundtrip`, shader compilation,
+/// NV12 texture upload, or `eglSwapBuffers`.
+pub struct TouchScreen {
+    worker: ScreenWorker,
+}
+
+impl TouchScreen {
+    /// Starts the real unit GLES2 touchscreen worker thread (`wl_ivi` + `wl_egl_window`).
+    #[cfg(all(target_os = "linux", feature = "top-screen"))]
+    pub fn start(surface_name: impl Into<String>, width: i32, height: i32) -> Self {
+        let name = surface_name.into();
+        let timings =
+            WorkerTimings { poll_interval: Duration::from_millis(16), ..WorkerTimings::DEFAULT };
+        Self::start_with(
+            (width.max(1) as u32, height.max(1) as u32),
+            move || crate::wayland_egl::WaylandEglBackend::open(&name, width, height),
+            timings,
+        )
+    }
+
+    #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
+    pub(crate) fn start_with<B, F>(
+        size: (u32, u32),
+        open_backend: F,
+        timings: WorkerTimings,
+    ) -> Self
+    where
+        B: TopBackend,
+        F: Fn() -> Result<B, TopScreenError> + Send + 'static,
+    {
+        Self { worker: ScreenWorker::start("touch-screen", size, open_backend, timings) }
+    }
+
+    /// Opens (`true`) or closes (`false`) the touchscreen Wayland/EGL surface. Never blocks.
+    pub fn set_open(&self, open: bool) {
+        self.worker.set_view(if open { TopView::Full } else { TopView::Hidden });
+    }
+
+    /// Returns `true` once the worker has finished hiding/destroying the touchscreen surface.
+    pub fn is_hidden(&self) -> bool {
+        self.worker.is_hidden()
+    }
+
+    /// Returns `true` when the touchscreen surface is currently open and ready to accept frames.
+    pub fn can_draw(&self) -> bool {
+        self.worker.canvas_size().is_some()
+    }
+
+    /// Records the UI overlay and optional NV12 video frame and hands them to the worker thread
+    /// without blocking. Returns `true` if handed over.
+    pub fn draw(&mut self, video: Option<Nv12Frame>, f: impl FnOnce(&mut Canvas)) -> bool {
+        self.worker.draw_frame(video, f)
+    }
+
+    /// Hands an already-recorded [`crate::Picture`] and optional NV12 video frame to the worker
+    /// thread without blocking. Returns `true` if handed over.
+    pub fn present_picture(&mut self, video: Option<Nv12Frame>, picture: &crate::Picture) -> bool {
+        self.draw(video, |dst| *dst = picture.canvas().clone())
+    }
+
+    /// Withdraws any pending or waiting video frame immediately (even while covered) so an old
+    /// video frame can never be shown when uncovered.
+    pub fn clear_video(&self) {
+        self.worker.clear_video();
+    }
+
+    /// Drains any raw touch events received by the worker since the last call.
+    pub fn take_touches(&self) -> Vec<ScreenTouch> {
+        std::mem::take(&mut self.worker.lock_shared().touches)
+    }
+
+    /// Returns the most recent CPU-side handover timing, if a frame was presented since last call.
+    pub fn take_timing(&self) -> Option<SubmitTiming> {
+        self.worker.lock_shared().last_timing.take()
+    }
+
+    /// Returns `true` if the worker thread has made no progress for longer than `limit` (only
+    /// detected while the worker is inside a blocking backend call).
+    pub fn is_stuck(&self, limit: Duration) -> bool {
+        self.worker.is_stuck(limit)
+    }
+
+    /// Returns `true` if the worker thread has exited permanently.
+    pub fn is_stopped(&self) -> bool {
+        self.worker.is_stopped()
+    }
+
+    /// Returns a human-readable degraded status, or `None` when healthy.
+    pub fn health(&self) -> Option<String> {
+        self.worker.health()
     }
 }
 
@@ -361,7 +571,12 @@ where
     let (lock, cvar) = &*shared;
     let mut session: Option<Session<B>> = None;
     let mut latest_canvas: Option<Canvas> = None;
+    let mut latest_video: Option<Nv12Frame> = None;
     let mut shown_canvas: Option<Canvas> = None;
+    let mut shown_video_id: Option<u64> = None;
+    let mut last_video_clear_gen: u64 = 0;
+    let mut touch_buf: Vec<ScreenTouch> = Vec::new();
+    let mut last_timing: Option<SubmitTiming> = None;
     let mut last_wanted = TopView::Hidden;
     let mut degraded: Option<String> = None;
     let mut unrecoverable_degraded = false;
@@ -374,22 +589,33 @@ where
             lock.lock().unwrap_or_else(|e| e.into_inner()).spare = b;
         }
     };
-    let forget_pictures = |latest: &mut Option<Canvas>, shown: &mut Option<Canvas>| {
+    let forget_pictures = |latest: &mut Option<Canvas>,
+                           latest_vid: &mut Option<Nv12Frame>,
+                           shown: &mut Option<Canvas>,
+                           shown_vid: &mut Option<u64>| {
         recycle(latest.take().or_else(|| shown.take()));
         *shown = None;
+        *latest_vid = None;
+        *shown_vid = None;
     };
 
     loop {
-        // 1. Pull latest wanted view & pending picture.
-        let (wanted, shutdown) = {
+        // 1. Pull latest wanted view, video-clear generation & pending picture.
+        let (wanted, wanted_size, shutdown) = {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.last_heartbeat = Instant::now();
-            if let Some(new_canvas) = s.pending.take()
-                && let Some(old_latest) = latest_canvas.replace(new_canvas)
-            {
-                s.spare = old_latest;
+            if s.video_clear_gen != last_video_clear_gen {
+                last_video_clear_gen = s.video_clear_gen;
+                latest_video = None;
+                shown_video_id = None;
             }
-            (s.wanted, s.shutdown)
+            if let Some(new_frame) = s.pending.take() {
+                if let Some(old_latest) = latest_canvas.replace(new_frame.canvas) {
+                    s.spare = old_latest;
+                }
+                latest_video = new_frame.video;
+            }
+            (s.wanted, s.view_size(s.wanted), s.shutdown)
         };
 
         if shutdown {
@@ -419,6 +645,16 @@ where
                         degraded = None;
                     }
                 }
+                Err(TopScreenError::CannotReinit) => {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "nac-draw: graphics backend cannot re-initialize; stopping worker for restart"
+                    );
+                    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    s.can_draw = false;
+                    s.degraded = Some(TopScreenError::CannotReinit.to_string());
+                    return;
+                }
                 Err(err) => {
                     degraded = Some(err.to_string());
                     if err.is_unrecoverable() {
@@ -431,18 +667,31 @@ where
             }
         }
 
-        // 3. Step active session: reconcile view, monitor permission, and present.
+        // 3. Step active session: poll events, reconcile view, monitor permission, and present.
         let mut can_draw = false;
         let mut need_reopen = false;
 
         if let Some(ref mut sess) = session {
-            if sess.applied != Some(wanted) && Instant::now() >= sess.apply_retry_after {
+            if let Err(err) = sess.backend.poll_events(&mut touch_buf) {
+                degraded = Some(err.to_string());
+                need_reopen = true;
+            }
+
+            if !need_reopen
+                && sess.applied != Some(wanted)
+                && Instant::now() >= sess.apply_retry_after
+            {
                 match sess.backend.apply_view(wanted) {
                     Ok(()) => {
                         sess.applied = Some(wanted);
                         sess.disallowed_since = None;
                         sess.reset_apply_backoff(timings.apply_backoff_min);
-                        forget_pictures(&mut latest_canvas, &mut shown_canvas);
+                        forget_pictures(
+                            &mut latest_canvas,
+                            &mut latest_video,
+                            &mut shown_canvas,
+                            &mut shown_video_id,
+                        );
                         // For a visible view, only a successful `present` clears `degraded` so
                         // health never flaps while permission is still missing.
                         if wanted == TopView::Hidden {
@@ -452,7 +701,12 @@ where
                     Err(err) => {
                         sess.applied = None;
                         sess.disallowed_since = None;
-                        forget_pictures(&mut latest_canvas, &mut shown_canvas);
+                        forget_pictures(
+                            &mut latest_canvas,
+                            &mut latest_video,
+                            &mut shown_canvas,
+                            &mut shown_video_id,
+                        );
                         degraded = Some(err.to_string());
                         sess.apply_retry_after = Instant::now() + sess.apply_backoff;
                         sess.apply_backoff =
@@ -461,11 +715,16 @@ where
                 }
             }
 
-            if sess.applied == Some(wanted) {
+            if !need_reopen && sess.applied == Some(wanted) {
                 let (allowed, epoch) = sess.backend.rendering_state();
                 if sess.last_epoch != Some(epoch) {
                     sess.last_epoch = Some(epoch);
-                    forget_pictures(&mut latest_canvas, &mut shown_canvas);
+                    forget_pictures(
+                        &mut latest_canvas,
+                        &mut latest_video,
+                        &mut shown_canvas,
+                        &mut shown_video_id,
+                    );
                 }
 
                 if wanted != TopView::Hidden && !allowed {
@@ -483,23 +742,43 @@ where
 
                 can_draw = wanted != TopView::Hidden && sess.applied == Some(wanted) && allowed;
                 if !can_draw {
-                    forget_pictures(&mut latest_canvas, &mut shown_canvas);
+                    forget_pictures(
+                        &mut latest_canvas,
+                        &mut latest_video,
+                        &mut shown_canvas,
+                        &mut shown_video_id,
+                    );
                 } else if let Some(ref canvas) = latest_canvas
-                    && wanted.size() == Some(canvas.pixel_size())
+                    && wanted_size == Some(canvas.pixel_size())
                 {
-                    if shown_canvas.as_ref() == Some(canvas) {
+                    let cur_vid_id = latest_video.as_ref().map(|v| v.id);
+                    if shown_canvas.as_ref() == Some(canvas) && shown_video_id == cur_vid_id {
                         recycle(latest_canvas.take());
+                        latest_video = None;
                     } else {
-                        match sess.backend.present(canvas) {
-                            Ok(()) => {
+                        let frame = ScreenFrame { video: latest_video.as_ref(), canvas };
+                        match sess.backend.present(&frame) {
+                            Ok(timing) => {
                                 sess.present_errors = 0;
                                 open_backoff = timings.reopen_backoff_min;
                                 degraded = None;
+                                last_timing = Some(timing);
+                                shown_video_id = cur_vid_id;
+                                latest_video = None;
                                 let presented = latest_canvas.take();
                                 recycle(std::mem::replace(&mut shown_canvas, presented));
                             }
+                            Err(TopScreenError::FrameBusy) => {
+                                // Compositor frame callback not yet fired (e.g. window covered);
+                                // keep latest frame pending without counting as an error.
+                            }
                             Err(TopScreenError::PermissionLost) => {
-                                forget_pictures(&mut latest_canvas, &mut shown_canvas);
+                                forget_pictures(
+                                    &mut latest_canvas,
+                                    &mut latest_video,
+                                    &mut shown_canvas,
+                                    &mut shown_video_id,
+                                );
                                 can_draw = false;
                             }
                             Err(err) => {
@@ -515,23 +794,37 @@ where
             }
         }
 
-        // 4. Publish `can_draw`, `degraded`, and heartbeat in ONE place per round, BEFORE any
-        //    blocking backend drop so the main loop never waits on teardown!
+        // 4. Publish `can_draw`, `hidden_done`, `degraded`, touches, timing, and heartbeat in ONE
+        //    place per round, BEFORE any blocking backend drop so the main loop never waits!
+        let hidden_done = wanted == TopView::Hidden
+            && session.as_ref().is_none_or(|sess| sess.applied == Some(TopView::Hidden));
         {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.can_draw = can_draw && !need_reopen;
+            s.hidden_done = hidden_done && s.wanted == TopView::Hidden;
             s.degraded = degraded.clone();
+            if !touch_buf.is_empty() {
+                s.touches.append(&mut touch_buf);
+            }
+            if let Some(t) = last_timing.take() {
+                s.last_timing = Some(t);
+            }
             s.last_heartbeat = Instant::now();
         }
 
         if need_reopen {
-            forget_pictures(&mut latest_canvas, &mut shown_canvas);
+            forget_pictures(
+                &mut latest_canvas,
+                &mut latest_video,
+                &mut shown_canvas,
+                &mut shown_video_id,
+            );
             drop(session.take());
             if reopens >= MAX_REOPENS {
                 // Not `eprintln!`, which panics while the journal restarts.
                 let _ = writeln!(
                     std::io::stderr(),
-                    "nac-draw: top screen reopened {MAX_REOPENS} times; stopping worker for restart"
+                    "nac-draw: screen reopened {MAX_REOPENS} times; stopping worker for restart"
                 );
                 return;
             }
@@ -568,6 +861,25 @@ pub fn compare_cpu_and_gles_on_unit(
     Ok((cpu_frame, gles_frame))
 }
 
+/// On-unit helper for comparing a GLES2-rendered NV12 frame against the pure-Rust reference
+/// conversion on the live touchscreen EGL context.
+#[cfg(all(target_os = "linux", feature = "cpu", feature = "top-screen"))]
+#[doc(hidden)]
+pub fn compare_nv12_on_unit(
+    surface_name: &str,
+    width: i32,
+    height: i32,
+    frame: &Nv12Frame,
+) -> Result<(crate::Frame, crate::Frame), String> {
+    let ref_frame = frame.to_reference_rgba().map_err(str::to_owned)?;
+    let mut backend = crate::wayland_egl::WaylandEglBackend::open(surface_name, width, height)
+        .map_err(|e| e.to_string())?;
+    let empty = Canvas::new(width.max(1) as u32, height.max(1) as u32);
+    let gles_frame = backend.render_nv12_and_readback(frame, &empty).map_err(|e| e.to_string())?;
+    drop(backend);
+    Ok((ref_frame, gles_frame))
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -575,8 +887,11 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{MAX_REOPENS, TopBackend, TopScreen, TopScreenError, TopView, WorkerTimings};
-    use crate::{Canvas, Color, Shape};
+    use super::{
+        MAX_REOPENS, ScreenFrame, ScreenTouch, TopBackend, TopScreen, TopScreenError, TopView,
+        TouchScreen, WorkerTimings,
+    };
+    use crate::{Color, Nv12Frame, Shape, SubmitTiming};
 
     const WHITE: Color = Color::rgb(0xff_ff_ff);
 
@@ -658,7 +973,7 @@ mod tests {
             Ok(())
         }
 
-        fn present(&mut self, _canvas: &Canvas) -> Result<(), TopScreenError> {
+        fn present(&mut self, _frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
             if self
                 .ctl
                 .permission_lost_count
@@ -676,7 +991,7 @@ mod tests {
                 return Err(TopScreenError::Egl { call: "eglSwapBuffers", error: 0x300e });
             }
             self.ctl.present_calls.fetch_add(1, Ordering::AcqRel);
-            Ok(())
+            Ok(SubmitTiming::default())
         }
     }
 
@@ -969,5 +1284,133 @@ mod tests {
         // 1 initial open + MAX_REOPENS (10) reopenings = 11 total opens, then worker stops.
         assert_eq!(ctl.open_calls.load(Ordering::Acquire), (MAX_REOPENS + 1) as usize);
         assert!(screen.is_stuck(Duration::from_millis(80)));
+    }
+
+    #[test]
+    fn touchscreen_compositor_restart_drops_session_reopens_and_never_replays_stale_frame() {
+        struct FakeWlState {
+            open_calls: AtomicUsize,
+            poll_fail_once: AtomicBool,
+            presented_ids: Mutex<Vec<Option<u64>>>,
+            reinit_refused: AtomicBool,
+        }
+        struct FakeWl {
+            st: Arc<FakeWlState>,
+            open: bool,
+            epoch: u64,
+        }
+        impl TopBackend for FakeWl {
+            fn rendering_state(&self) -> (bool, u64) {
+                (self.open, self.epoch)
+            }
+            fn apply_view(&mut self, view: TopView) -> Result<(), TopScreenError> {
+                self.open = view != TopView::Hidden;
+                self.epoch += 1;
+                Ok(())
+            }
+            fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
+                self.st.presented_ids.lock().unwrap().push(frame.video.map(|v| v.id));
+                Ok(SubmitTiming { upload_us: 100, submit_us: 200 })
+            }
+            fn poll_events(
+                &mut self,
+                _touches: &mut Vec<ScreenTouch>,
+            ) -> Result<(), TopScreenError> {
+                if self.st.poll_fail_once.swap(false, Ordering::AcqRel) {
+                    return Err(TopScreenError::Egl { call: "wl_display_read_events", error: -1 });
+                }
+                Ok(())
+            }
+        }
+
+        let st = Arc::new(FakeWlState {
+            open_calls: AtomicUsize::new(0),
+            poll_fail_once: AtomicBool::new(false),
+            presented_ids: Mutex::new(Vec::new()),
+            reinit_refused: AtomicBool::new(false),
+        });
+        let st2 = Arc::clone(&st);
+        let timings = WorkerTimings {
+            poll_interval: Duration::from_millis(5),
+            permission_timeout: Duration::from_secs(5),
+            reopen_backoff_min: Duration::from_millis(10),
+            reopen_backoff_max: Duration::from_millis(20),
+            apply_backoff_min: Duration::from_millis(5),
+            apply_backoff_max: Duration::from_millis(10),
+        };
+        let mut ts = TouchScreen::start_with(
+            (800, 425),
+            move || {
+                let n = st2.open_calls.fetch_add(1, Ordering::AcqRel);
+                if n > 0 && st2.reinit_refused.load(Ordering::Acquire) {
+                    return Err(TopScreenError::CannotReinit);
+                }
+                Ok(FakeWl { st: Arc::clone(&st2), open: false, epoch: 1 })
+            },
+            timings,
+        );
+
+        ts.set_open(true);
+        assert!(wait_until(PATIENCE, || ts.can_draw()));
+        let mk_vid = |id: u64| Nv12Frame {
+            id,
+            y: Arc::from(vec![16u8; 32 * 16]),
+            uv: Arc::from(vec![128u8; 32 * 8]),
+            stride: 32,
+            coded_height: 16,
+            crop: (0, 0, 16, 16),
+            dest: (0, 0, 16, 16),
+            color_space: crate::Nv12ColorSpace::Bt601,
+        };
+        assert!(ts.draw(Some(mk_vid(1)), |_| {}));
+        assert!(wait_until(PATIENCE, || st.presented_ids.lock().unwrap().len() == 1));
+        assert_eq!(ts.take_timing(), Some(SubmitTiming { upload_us: 100, submit_us: 200 }));
+
+        // Simulate compositor restart: poll_events fails -> session dropped & reopened.
+        st.poll_fail_once.store(true, Ordering::Release);
+        assert!(wait_until(PATIENCE, || {
+            st.open_calls.load(Ordering::Acquire) >= 2 && ts.can_draw()
+        }));
+        // Stale frame #1 must NOT have been replayed after reopen.
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(*st.presented_ids.lock().unwrap(), vec![Some(1)]);
+
+        // Fresh frame #2 presents cleanly.
+        assert!(ts.draw(Some(mk_vid(2)), |_| {}));
+        assert!(
+            wait_until(PATIENCE, || *st.presented_ids.lock().unwrap() == vec![Some(1), Some(2)])
+        );
+
+        // Now simulate Vivante refusing second init after compositor restart -> worker stops cleanly.
+        st.reinit_refused.store(true, Ordering::Release);
+        st.poll_fail_once.store(true, Ordering::Release);
+        assert!(wait_until(PATIENCE, || ts.is_stopped()));
+    }
+
+    #[test]
+    fn touchscreen_compositor_frozen_marks_stuck_without_blocking_main_loop() {
+        let ctl = MockControl::new();
+        ctl.apply_delay_ms.store(300, Ordering::Release);
+        let ctl2 = Arc::clone(&ctl);
+        let ts = TouchScreen::start_with(
+            (800, 425),
+            move || Ok(MockBackend { ctl: Arc::clone(&ctl2) }),
+            WorkerTimings::DEFAULT,
+        );
+
+        let t0 = Instant::now();
+        ts.set_open(true);
+        assert!(t0.elapsed() < Duration::from_millis(100), "set_open must never block");
+        assert!(wait_until(PATIENCE, || ts.is_stuck(Duration::from_millis(80))));
+
+        ctl.apply_delay_ms.store(0, Ordering::Release);
+        assert!(wait_until(PATIENCE, || !ts.is_stuck(Duration::from_millis(80)) && ts.can_draw()));
+
+        // Hiding does not report `is_hidden()` until `apply_view(Hidden)` completes.
+        ctl.apply_delay_ms.store(150, Ordering::Release);
+        ts.set_open(false);
+        assert!(!ts.is_hidden(), "must not report hidden before apply_view(Hidden) finishes");
+        ctl.apply_delay_ms.store(0, Ordering::Release);
+        assert!(wait_until(PATIENCE, || ts.is_hidden()));
     }
 }

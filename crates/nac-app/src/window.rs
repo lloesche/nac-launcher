@@ -7,7 +7,7 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use nac_draw::Canvas;
+use nac_draw::{Canvas, Nv12Frame, SubmitTiming};
 
 use crate::Health;
 use crate::car::Car;
@@ -42,6 +42,16 @@ pub trait WindowApp {
     /// initial frame if covered at open), and shown only if the picture changed.
     fn draw(&self, _canvas: &mut Canvas) {}
 
+    /// Optional NV12 video frame drawn on the GPU behind [`WindowApp::draw`] when running under
+    /// [`gles_window`]. Ignored by the CPU renderer ([`window`]).
+    fn video_frame(&self) -> Option<Nv12Frame> {
+        None
+    }
+
+    /// Called after a frame is handed over to the GPU worker with CPU-side upload and submission
+    /// durations in microseconds.
+    fn on_submit_timing(&mut self, _timing: SubmitTiming) {}
+
     /// A finger touch on the touchscreen, in canvas pixels.
     fn touch(&mut self, _touch: Touch) {}
 
@@ -65,8 +75,8 @@ pub trait WindowApp {
     }
 }
 
-/// Runs a [`WindowApp`] on the head unit at 30 steps a second until `SIGTERM` or
-/// `/run/prohibit_service_start`.
+/// Runs a [`WindowApp`] on the head unit at 30 steps a second using the CPU (`wl_shm`) renderer
+/// until `SIGTERM` or `/run/prohibit_service_start`.
 pub fn window(app: impl WindowApp) -> ExitCode {
     #[cfg(unix)]
     {
@@ -79,11 +89,28 @@ pub fn window(app: impl WindowApp) -> ExitCode {
     }
 }
 
+/// Runs a [`WindowApp`] on the head unit at 30 steps a second using the hardware OpenGL ES 2.0
+/// (`nac_draw::top_screen::TouchScreen` worker thread) renderer with GPU NV12 video support.
+///
+/// Available on `armv7-unknown-linux-gnueabi` builds; returns [`ExitCode::FAILURE`] on other
+/// targets.
+pub fn gles_window(app: impl WindowApp) -> ExitCode {
+    #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+    {
+        unit_live::run_gles_window(app)
+    }
+    #[cfg(not(all(target_arch = "arm", target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = app;
+        ExitCode::FAILURE
+    }
+}
+
 #[cfg(any(test, unix))]
 mod runner {
     use std::time::{Duration, Instant};
 
-    use nac_draw::Picture;
+    use nac_draw::{Nv12Frame, Picture, SubmitTiming};
 
     use super::{Window, WindowAction, WindowApp};
     use crate::car::Car;
@@ -92,13 +119,53 @@ mod runner {
     use crate::systemd::Systemd;
     use crate::wayland::{SingleTouch, TouchEvent};
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum PresentOutcome {
+        Presented(Option<SubmitTiming>),
+        #[cfg_attr(not(unix), allow(dead_code))]
+        Skipped,
+        #[cfg_attr(
+            not(any(test, all(target_arch = "arm", target_os = "linux", target_env = "gnu"))),
+            allow(dead_code)
+        )]
+        FatalError,
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct TickOutcome {
+        pub(super) send_released: bool,
+        pub(super) exit_fatal: bool,
+    }
+
     /// Narrow surface abstraction so [`WindowStep`] is tested deterministically on the PC.
     pub(super) trait WindowSurface {
         fn open(&mut self);
         fn close(&mut self);
+        /// Returns `true` once the surface is actually hidden/destroyed (for asynchronous GPU
+        /// workers, `RELEASED` is held back until this returns `true`).
+        fn is_closed(&self) -> bool {
+            true
+        }
+        /// Clears any pending or cached video frame without presenting a new frame (used when the
+        /// app withdraws video while [`Window::Covered`]).
+        fn clear_video(&mut self) {}
         fn can_draw(&self) -> bool;
         fn needs_first_frame(&self) -> bool;
-        fn present(&mut self, picture: &Picture, now: Instant) -> bool;
+        fn take_fatal_error(&mut self) -> bool {
+            false
+        }
+        fn is_stuck(&self) -> bool {
+            false
+        }
+        fn screen_health(&self) -> Option<String> {
+            None
+        }
+        fn present(
+            &mut self,
+            video: Option<&Nv12Frame>,
+            picture: &Picture,
+            now: Instant,
+        ) -> PresentOutcome;
     }
 
     /// Pure step coordinator for a [`WindowApp`].
@@ -107,10 +174,12 @@ mod runner {
         pub(super) surface: S,
         held: bool,
         covered: bool,
+        pending_released: bool,
         touch: SingleTouch,
         picture: Picture,
         last_picture: Picture,
         have_drawn: bool,
+        last_video_id: Option<u64>,
         ignition: IgnitionEdge,
     }
 
@@ -121,10 +190,12 @@ mod runner {
                 surface,
                 held: false,
                 covered: false,
+                pending_released: false,
                 touch: SingleTouch::default(),
                 picture: Picture::new(),
                 last_picture: Picture::new(),
                 have_drawn: false,
+                last_video_id: None,
                 ignition: IgnitionEdge::default(),
             }
         }
@@ -141,10 +212,10 @@ mod runner {
 
         /// Processes incoming handover messages immediately.
         ///
-        /// Returns `true` if `RELEASED` must be sent back to `nac-launcher` (always AFTER the
-        /// Wayland surface has been destroyed).
+        /// Returns `true` if `RELEASED` can be sent back to `nac-launcher` right now (always AFTER
+        /// the Wayland surface is confirmed hidden/destroyed). If an async worker has not yet
+        /// confirmed hiding, `RELEASED` is deferred to [`WindowStep::tick`].
         pub(super) fn handle_handover(&mut self, msgs: &[ServerMsg]) -> bool {
-            let mut send_released = false;
             for &msg in msgs {
                 match msg {
                     ServerMsg::Show => {
@@ -154,12 +225,12 @@ mod runner {
                             self.have_drawn = false;
                             self.surface.open();
                         }
-                        send_released = false;
+                        self.pending_released = false;
                     }
                     ServerMsg::Release => {
                         if self.held {
                             self.close_surface();
-                            send_released = true;
+                            self.pending_released = true;
                         }
                     }
                     ServerMsg::Covered(c) => {
@@ -172,7 +243,16 @@ mod runner {
                     }
                 }
             }
-            send_released && !self.held
+            self.take_ready_released()
+        }
+
+        fn take_ready_released(&mut self) -> bool {
+            if self.pending_released && !self.held && self.surface.is_closed() {
+                self.pending_released = false;
+                true
+            } else {
+                false
+            }
         }
 
         /// Delivers raw Wayland touch events immediately while [`Window::Open`].
@@ -188,16 +268,13 @@ mod runner {
         }
 
         /// Runs one 30 Hz step (`update`, `draw`, health, watchdog).
-        ///
-        /// Returns `true` if `RELEASED` must be sent back to `nac-launcher` (always AFTER the
-        /// Wayland surface has been destroyed).
         pub(super) fn tick(
             &mut self,
             now: Instant,
             elapsed: Duration,
             car: &mut Car,
             systemd: &mut Systemd,
-        ) -> bool {
+        ) -> TickOutcome {
             let (entered_on, _) = self.ignition.update(car);
             if entered_on {
                 self.app.ignition_on();
@@ -207,14 +284,30 @@ mod runner {
             let action = self.app.update(car, self.state(), elapsed);
             car.clear_arrivals();
 
-            let mut send_released = false;
-            if action == WindowAction::Close && self.held {
+            let mut exit_fatal = false;
+            if self.surface.take_fatal_error() {
+                exit_fatal = true;
+                if self.held {
+                    self.close_surface();
+                    self.pending_released = true;
+                }
+            } else if action == WindowAction::Close && self.held {
                 self.close_surface();
-                send_released = true;
+                self.pending_released = true;
             }
             // Apps with an open window poll SensorFramework every 1 s; covered or closed windows
             // fall back to the 10 s interval.
             car.set_fast_poll(self.state() == Window::Open);
+
+            // If the app withdraws video while covered (e.g. parking brake released), clear any
+            // pending or cached video frame immediately so uncovering cannot flash an old picture.
+            if self.state() == Window::Covered
+                && self.last_video_id.is_some()
+                && self.app.video_frame().is_none()
+            {
+                self.surface.clear_video();
+                self.last_video_id = None;
+            }
 
             // Draw while Open, and also commit the first frame if Covered at SHOW so uncovering
             // never shows a black screen.
@@ -224,21 +317,39 @@ mod runner {
                 self.picture.record(WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32, |canvas| {
                     app.draw(canvas);
                 });
-                if (!self.have_drawn
+                let video = self.app.video_frame();
+                let video_id = video.as_ref().map(|v| v.id);
+                if !self.have_drawn
                     || self.surface.needs_first_frame()
-                    || self.picture != self.last_picture)
-                    && self.surface.present(&self.picture, now)
+                    || self.picture != self.last_picture
+                    || video_id != self.last_video_id
                 {
-                    std::mem::swap(&mut self.last_picture, &mut self.picture);
-                    self.have_drawn = true;
+                    match self.surface.present(video.as_ref(), &self.picture, now) {
+                        PresentOutcome::Presented(timing) => {
+                            std::mem::swap(&mut self.last_picture, &mut self.picture);
+                            self.have_drawn = true;
+                            self.last_video_id = video_id;
+                            if let Some(t) = timing {
+                                self.app.on_submit_timing(t);
+                            }
+                        }
+                        PresentOutcome::Skipped => {}
+                        PresentOutcome::FatalError => {
+                            self.close_surface();
+                            self.pending_released = true;
+                            exit_fatal = true;
+                        }
+                    }
                 }
             }
 
-            let status = health_status(car, None, self.app.health());
+            let status = health_status(car, self.surface.screen_health(), self.app.health());
             systemd.status(&status);
-            systemd.watchdog(now);
+            if !self.surface.is_stuck() {
+                systemd.watchdog(now);
+            }
 
-            send_released
+            TickOutcome { send_released: self.take_ready_released(), exit_fatal }
         }
 
         pub(super) fn close_surface(&mut self) {
@@ -246,6 +357,7 @@ mod runner {
             self.held = false;
             self.covered = false;
             self.have_drawn = false;
+            self.last_video_id = None;
             if let Some(cancel) = self.touch.cancel() {
                 self.app.touch(cancel);
             }
@@ -255,16 +367,17 @@ mod runner {
 
 #[cfg(unix)]
 mod unit_live {
+    use std::os::unix::io::RawFd;
     use std::os::unix::net::UnixStream;
     use std::path::Path;
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
 
     use nac_dbus::{Connection, Mode};
-    use nac_draw::{CpuRenderer, Picture};
+    use nac_draw::{CpuRenderer, Nv12Frame, Picture};
 
     use super::WindowApp;
-    use super::runner::{WindowStep, WindowSurface};
+    use super::runner::{PresentOutcome, WindowStep, WindowSurface};
     use crate::car::Car;
     use crate::dashboard::{Beat, STEP_INTERVAL};
     use crate::handover::unix::HandoverClient;
@@ -276,7 +389,13 @@ mod unit_live {
     use crate::signal::IGNITION_ID;
     use crate::sys::current_uid;
     use crate::systemd::Systemd;
+    use crate::wayland::TouchEvent;
     use crate::wayland::unix::Window as WaylandWindow;
+
+    trait LiveWindowSurface: WindowSurface {
+        fn step(&mut self, now: Instant) -> Vec<TouchEvent>;
+        fn poll_fd(&self) -> Option<RawFd>;
+    }
 
     struct LiveSurface {
         wl: WaylandWindow,
@@ -308,12 +427,138 @@ mod unit_live {
             self.wl.needs_first_frame()
         }
 
-        fn present(&mut self, picture: &Picture, now: Instant) -> bool {
-            self.wl.present_picture(&mut self.renderer, picture, now)
+        fn present(
+            &mut self,
+            _video: Option<&Nv12Frame>,
+            picture: &Picture,
+            now: Instant,
+        ) -> PresentOutcome {
+            if self.wl.present_picture(&mut self.renderer, picture, now) {
+                PresentOutcome::Presented(None)
+            } else {
+                PresentOutcome::Skipped
+            }
+        }
+    }
+
+    impl LiveWindowSurface for LiveSurface {
+        fn step(&mut self, now: Instant) -> Vec<TouchEvent> {
+            self.wl.step(now)
+        }
+
+        fn poll_fd(&self) -> Option<RawFd> {
+            self.wl.fd()
+        }
+    }
+
+    #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+    struct GlesLiveSurface {
+        screen: nac_draw::top_screen::TouchScreen,
+    }
+
+    #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+    impl GlesLiveSurface {
+        fn new() -> Self {
+            Self {
+                screen: nac_draw::top_screen::TouchScreen::start(
+                    WINDOW_SURFACE_NAME,
+                    WINDOW_WIDTH,
+                    WINDOW_HEIGHT,
+                ),
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+    impl WindowSurface for GlesLiveSurface {
+        fn open(&mut self) {
+            self.screen.set_open(true);
+        }
+
+        fn close(&mut self) {
+            self.screen.set_open(false);
+        }
+
+        fn is_closed(&self) -> bool {
+            self.screen.is_hidden()
+        }
+
+        fn clear_video(&mut self) {
+            self.screen.clear_video();
+        }
+
+        fn can_draw(&self) -> bool {
+            self.screen.can_draw()
+        }
+
+        fn needs_first_frame(&self) -> bool {
+            false
+        }
+
+        fn take_fatal_error(&mut self) -> bool {
+            self.screen.is_stopped()
+        }
+
+        fn is_stuck(&self) -> bool {
+            self.screen.is_stuck(Duration::from_secs(10))
+        }
+
+        fn screen_health(&self) -> Option<String> {
+            self.screen.health()
+        }
+
+        fn present(
+            &mut self,
+            video: Option<&Nv12Frame>,
+            picture: &Picture,
+            _now: Instant,
+        ) -> PresentOutcome {
+            if self.screen.is_stopped() {
+                return PresentOutcome::FatalError;
+            }
+            if self.screen.present_picture(video.cloned(), picture) {
+                PresentOutcome::Presented(self.screen.take_timing())
+            } else {
+                PresentOutcome::Skipped
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+    impl LiveWindowSurface for GlesLiveSurface {
+        fn step(&mut self, _now: Instant) -> Vec<TouchEvent> {
+            use nac_draw::top_screen::ScreenTouch;
+            self.screen
+                .take_touches()
+                .into_iter()
+                .map(|t| match t {
+                    ScreenTouch::Down { id, x, y } => {
+                        TouchEvent::Down { id, x: x.round() as i32, y: y.round() as i32 }
+                    }
+                    ScreenTouch::Motion { id, x, y } => {
+                        TouchEvent::Move { id, x: x.round() as i32, y: y.round() as i32 }
+                    }
+                    ScreenTouch::Up { id } => TouchEvent::Up { id },
+                    ScreenTouch::Cancel => TouchEvent::Cancel,
+                })
+                .collect()
+        }
+
+        fn poll_fd(&self) -> Option<RawFd> {
+            None
         }
     }
 
     pub(super) fn run_window(app: impl WindowApp) -> ExitCode {
+        run_window_with_surface(app, LiveSurface::new())
+    }
+
+    #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
+    pub(super) fn run_gles_window(app: impl WindowApp) -> ExitCode {
+        run_window_with_surface(app, GlesLiveSurface::new())
+    }
+
+    fn run_window_with_surface<S: LiveWindowSurface>(app: impl WindowApp, surface: S) -> ExitCode {
         let app_id = process::detect_app_id();
         process::install_panic_hook(app_id.clone());
 
@@ -329,7 +574,7 @@ mod unit_live {
         let mut car = Car::new();
         let mut sensor: SensorSession<UnixStream> = SensorSession::new(now, &[IGNITION_ID]);
         let mut handover = HandoverClient::new(WINDOW_SOCK_PATH, id_str);
-        let mut step = WindowStep::new(app, LiveSurface::new());
+        let mut step = WindowStep::new(app, surface);
         let mut beat = Beat::new(now, STEP_INTERVAL);
 
         let mut open = |path: &str, mode: Mode, deadline: Instant| {
@@ -338,6 +583,7 @@ mod unit_live {
 
         systemd.ready();
 
+        let mut exit_code = ExitCode::SUCCESS;
         while !shutdown.is_requested() {
             let now = Instant::now();
             let _ = sensor.step(now, &mut car, &mut open);
@@ -348,14 +594,18 @@ mod unit_live {
             }
 
             // Drive Wayland once right after handover so `Show` connects immediately.
-            let touches = step.surface.wl.step(now);
+            let touches = step.surface.step(now);
             step.handle_touches(&touches);
 
             if let Some(elapsed) = beat.take_due(now) {
-                let close_release = step.tick(now, elapsed, &mut car, &mut systemd);
+                let outcome = step.tick(now, elapsed, &mut car, &mut systemd);
                 sensor.subscribe(&car.requested_sensor_ids());
-                if close_release {
+                if outcome.send_released {
                     handover.send_released(Instant::now());
+                }
+                if outcome.exit_fatal {
+                    exit_code = ExitCode::FAILURE;
+                    break;
                 }
             }
 
@@ -363,7 +613,7 @@ mod unit_live {
             if let Some(fd) = handover.poll_fd() {
                 fds.push(fd);
             }
-            if let Some(fd) = step.surface.wl.fd() {
+            if let Some(fd) = step.surface.poll_fd() {
                 fds.push((fd, false));
             }
             if let Some(fd) = sensor.poll_fd() {
@@ -382,9 +632,12 @@ mod unit_live {
         }
 
         step.close_surface();
+        // Drop the screen/worker before sending RELEASED so the Wayland surface is guaranteed to
+        // be destroyed before the launcher claims it.
+        drop(step);
         handover.send_released(Instant::now());
         systemd.stopping();
-        ExitCode::SUCCESS
+        exit_code
     }
 }
 
@@ -392,9 +645,9 @@ mod unit_live {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use nac_draw::{Canvas, Color, Picture, Shape};
+    use nac_draw::{Canvas, Color, Nv12Frame, Picture, Shape, SubmitTiming};
 
-    use super::runner::{WindowStep, WindowSurface};
+    use super::runner::{PresentOutcome, WindowStep, WindowSurface};
     use super::{Touch, Window, WindowAction, WindowApp};
     use crate::car::Car;
     use crate::dashboard::STEP_INTERVAL;
@@ -404,13 +657,27 @@ mod tests {
 
     struct MockSurface {
         is_open: bool,
+        closed_confirmed: bool,
+        stuck: bool,
+        clear_video_calls: usize,
         events: Vec<&'static str>,
         presents: usize,
+        fail_next_present: bool,
+        fatal_on_open: bool,
     }
 
     impl MockSurface {
         fn new() -> Self {
-            Self { is_open: false, events: Vec::new(), presents: 0 }
+            Self {
+                is_open: false,
+                closed_confirmed: true,
+                stuck: false,
+                clear_video_calls: 0,
+                events: Vec::new(),
+                presents: 0,
+                fail_next_present: false,
+                fatal_on_open: false,
+            }
         }
     }
 
@@ -425,6 +692,15 @@ mod tests {
             self.events.push("close");
         }
 
+        fn is_closed(&self) -> bool {
+            self.closed_confirmed
+        }
+
+        fn clear_video(&mut self) {
+            self.clear_video_calls += 1;
+            self.events.push("clear_video");
+        }
+
         fn can_draw(&self) -> bool {
             self.is_open
         }
@@ -433,10 +709,28 @@ mod tests {
             self.is_open && self.presents == 0
         }
 
-        fn present(&mut self, _picture: &Picture, _now: Instant) -> bool {
+        fn take_fatal_error(&mut self) -> bool {
+            std::mem::take(&mut self.fatal_on_open)
+        }
+
+        fn is_stuck(&self) -> bool {
+            self.stuck
+        }
+
+        fn present(
+            &mut self,
+            _video: Option<&Nv12Frame>,
+            _picture: &Picture,
+            _now: Instant,
+        ) -> PresentOutcome {
+            if self.fail_next_present {
+                self.fail_next_present = false;
+                self.events.push("fatal");
+                return PresentOutcome::FatalError;
+            }
             self.presents += 1;
             self.events.push("present");
-            true
+            PresentOutcome::Presented(Some(SubmitTiming::default()))
         }
     }
 
@@ -445,6 +739,7 @@ mod tests {
         touches: Vec<Touch>,
         close_on_next: bool,
         frame_color: u32,
+        video: Option<Nv12Frame>,
     }
 
     impl TestApp {
@@ -454,6 +749,7 @@ mod tests {
                 touches: Vec::new(),
                 close_on_next: false,
                 frame_color: 0x112233,
+                video: None,
             }
         }
     }
@@ -464,6 +760,10 @@ mod tests {
                 Shape::rectangle((0.0, 0.0), (100.0, 100.0), 0.0),
                 Color::rgb(self.frame_color),
             );
+        }
+
+        fn video_frame(&self) -> Option<Nv12Frame> {
+            self.video.clone()
         }
 
         fn touch(&mut self, touch: Touch) {
@@ -489,14 +789,14 @@ mod tests {
         let mut step = WindowStep::new(TestApp::new(), MockSurface::new());
 
         // Starts closed: update runs, nothing drawn.
-        assert!(!step.tick(t0, STEP_INTERVAL, &mut car, &mut sd));
+        assert!(!step.tick(t0, STEP_INTERVAL, &mut car, &mut sd).send_released);
         assert_eq!(step.app.updates, vec![Window::Closed]);
         assert_eq!(step.surface.presents, 0);
 
         // SHOW + Covered(true) at open -> still draws the first frame so uncovering isn't black!
         assert!(!step.handle_handover(&[ServerMsg::Show, ServerMsg::Covered(true)]));
         assert_eq!(step.state(), Window::Covered);
-        assert!(!step.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &mut sd));
+        assert!(!step.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &mut sd).send_released);
         assert_eq!(step.surface.presents, 1);
 
         // Uncovered -> touches work.
@@ -506,7 +806,7 @@ mod tests {
 
         // Self-close via WindowAction::Close destroys surface before sending RELEASED.
         step.app.close_on_next = true;
-        assert!(step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut sd));
+        assert!(step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut sd).send_released);
         assert!(!step.surface.is_open);
         assert_eq!(step.state(), Window::Closed);
         assert_eq!(step.surface.events.last(), Some(&"close"));
@@ -613,27 +913,149 @@ mod tests {
         let dt = STEP_INTERVAL;
 
         // Closed: 10 s polling.
-        assert!(!step.tick(t0, dt, &mut car, &mut systemd));
+        assert!(!step.tick(t0, dt, &mut car, &mut systemd).send_released);
         assert!(!car.wants_fast_poll());
 
         // Open: 1 s polling survives clear_arrivals() inside tick.
         assert!(!step.handle_handover(&[ServerMsg::Show]));
-        assert!(!step.tick(t0 + dt, dt, &mut car, &mut systemd));
+        assert!(!step.tick(t0 + dt, dt, &mut car, &mut systemd).send_released);
         assert!(car.wants_fast_poll());
 
         // Covered: back to 10 s polling.
         assert!(!step.handle_handover(&[ServerMsg::Covered(true)]));
-        assert!(!step.tick(t0 + dt * 2, dt, &mut car, &mut systemd));
+        assert!(!step.tick(t0 + dt * 2, dt, &mut car, &mut systemd).send_released);
         assert!(!car.wants_fast_poll());
 
         // Uncovered: 1 s polling again.
         assert!(!step.handle_handover(&[ServerMsg::Covered(false)]));
-        assert!(!step.tick(t0 + dt * 3, dt, &mut car, &mut systemd));
+        assert!(!step.tick(t0 + dt * 3, dt, &mut car, &mut systemd).send_released);
         assert!(car.wants_fast_poll());
 
         // App closes itself: back to 10 s polling immediately on the same tick.
         step.app.close_on_next = true;
-        assert!(step.tick(t0 + dt * 4, dt, &mut car, &mut systemd));
+        assert!(step.tick(t0 + dt * 4, dt, &mut car, &mut systemd).send_released);
         assert!(!car.wants_fast_poll());
+    }
+
+    #[test]
+    fn fatal_surface_error_closes_window_and_exits_without_looping() {
+        let mut car = Car::new();
+        let mut systemd = Systemd::for_test();
+        let mut step = WindowStep::new(TestApp::new(), MockSurface::new());
+        let t0 = Instant::now();
+
+        // 1. EGL context lost during present -> immediately closes, sends RELEASED, and asks the
+        //    runner to exit fatally so systemd can restart the app cleanly.
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+        step.surface.fail_next_present = true;
+        let out = step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd);
+        assert!(out.send_released);
+        assert!(out.exit_fatal);
+        assert_eq!(step.state(), Window::Closed);
+        assert!(!step.surface.is_open);
+
+        // Next tick stays closed and does NOT reopen or loop.
+        let out2 = step.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &mut systemd);
+        assert!(!out2.send_released);
+        assert!(!out2.exit_fatal);
+        assert_eq!(step.state(), Window::Closed);
+
+        // 2. Surface open failure -> closes, sends RELEASED, and asks to exit fatally.
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+        step.surface.fatal_on_open = true;
+        let out3 = step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut systemd);
+        assert!(out3.send_released);
+        assert!(out3.exit_fatal);
+        assert_eq!(step.state(), Window::Closed);
+    }
+
+    #[test]
+    fn released_waits_until_surface_reports_closed() {
+        let mut car = Car::new();
+        let mut systemd = Systemd::for_test();
+        let mut surface = MockSurface::new();
+        surface.closed_confirmed = false;
+        let mut step = WindowStep::new(TestApp::new(), surface);
+        let t0 = Instant::now();
+
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+        // Launcher asks to release while async worker has not yet hidden the surface.
+        assert!(!step.handle_handover(&[ServerMsg::Release]));
+        assert_eq!(step.state(), Window::Closed);
+        assert!(!step.surface.is_open);
+
+        // While worker hasn't confirmed hidden, RELEASED is NOT sent.
+        assert!(!step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd).send_released);
+        assert!(
+            !step.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &mut systemd).send_released
+        );
+
+        // Once worker confirms hidden, the next tick sends RELEASED exactly once.
+        step.surface.closed_confirmed = true;
+        assert!(
+            step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut systemd).send_released
+        );
+        assert!(
+            !step.tick(t0 + STEP_INTERVAL * 3, STEP_INTERVAL, &mut car, &mut systemd).send_released
+        );
+    }
+
+    #[test]
+    fn withdrawing_video_while_covered_clears_it_immediately() {
+        let mut car = Car::new();
+        let mut systemd = Systemd::for_test();
+        let mut step = WindowStep::new(TestApp::new(), MockSurface::new());
+        let t0 = Instant::now();
+
+        let frame = Nv12Frame {
+            id: 7,
+            y: std::sync::Arc::from(vec![16u8; 64]),
+            uv: std::sync::Arc::from(vec![128u8; 32]),
+            stride: 8,
+            coded_height: 8,
+            crop: (0, 0, 8, 8),
+            dest: (0, 0, 800, 425),
+            color_space: nac_draw::Nv12ColorSpace::Bt601,
+        };
+        step.app.video = Some(frame);
+
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+        assert!(!step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd).send_released);
+        assert_eq!(step.surface.presents, 1);
+
+        // Window becomes covered and app withdraws video (e.g. parking brake released).
+        assert!(!step.handle_handover(&[ServerMsg::Covered(true)]));
+        step.app.video = None;
+        assert!(
+            !step.tick(t0 + STEP_INTERVAL, STEP_INTERVAL, &mut car, &mut systemd).send_released
+        );
+        assert_eq!(
+            step.surface.clear_video_calls, 1,
+            "withdrawing video while covered must clear the pending/cached video immediately"
+        );
+        // Repeating while still covered and None does not spam clear_video.
+        assert!(
+            !step.tick(t0 + STEP_INTERVAL * 2, STEP_INTERVAL, &mut car, &mut systemd).send_released
+        );
+        assert_eq!(step.surface.clear_video_calls, 1);
+    }
+
+    #[test]
+    fn stuck_worker_stops_feeding_systemd_watchdog() {
+        let mut car = Car::new();
+        let mut systemd = Systemd::for_test();
+        let mut step = WindowStep::new(TestApp::new(), MockSurface::new());
+        let t0 = Instant::now();
+
+        // Healthy tick feeds WATCHDOG=1.
+        let _ = step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd);
+        let before = systemd.recorded().iter().filter(|m| m.as_str() == "WATCHDOG=1").count();
+        assert_eq!(before, 1);
+
+        // Worker becomes stuck -> even past WATCHDOG_INTERVAL, WATCHDOG=1 is NOT sent.
+        step.surface.stuck = true;
+        let _ = step.tick(t0 + Duration::from_secs(5), STEP_INTERVAL, &mut car, &mut systemd);
+        let after = systemd.recorded().iter().filter(|m| m.as_str() == "WATCHDOG=1").count();
+        assert_eq!(after, 1, "stuck worker must stop feeding systemd watchdog");
     }
 }

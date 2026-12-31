@@ -9,11 +9,12 @@ description = "2D drawing canvas, CPU/GLES2 renderers, golden-picture tests, and
 [features]
 default = ["cpu"]
 cpu = ["dep:tiny-skia"]
-gles2 = ["dep:femtovg"]
+gles2 = ["dep:femtovg", "dep:glow"]
 top-screen = ["gles2", "dep:libc", "dep:log"]
 
 [dependencies]
 femtovg = { version = "0.29", default-features = false, optional = true }
+glow = { version = "0.18", default-features = false, optional = true }
 libc = { version = "0.2", default-features = false, optional = true }
 log = { version = "0.4", default-features = false, optional = true }
 png = { version = "0.18", default-features = false }

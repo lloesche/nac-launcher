@@ -29,11 +29,14 @@ pub use car::Car;
 pub use dashboard::assert_pictures;
 pub use dashboard::{Dashboard, dashboard, number};
 pub use ensure::ensure;
-pub use nac_draw::{Align, BadImage, Canvas, Color, Image, Point, Shape, Size, TextStyle};
+pub use nac_draw::{
+    Align, BadImage, Canvas, Color, Image, Nv12ColorSpace, Nv12Frame, Point, Shape, Size,
+    SubmitTiming, TextStyle,
+};
 pub use process::catch_panic;
 pub use signal::{Gear, Position, Signal, StopStart, Switch};
 pub use store::Store;
-pub use window::{Touch, Window, WindowAction, WindowApp, window};
+pub use window::{Touch, Window, WindowAction, WindowApp, gles_window, window};
 
 /// Low-level unit runtime helpers used by `nac-launcher` (not needed by regular apps).
 pub mod runtime {

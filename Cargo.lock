@@ -581,6 +581,7 @@ name = "nac-draw"
 version = "0.0.0"
 dependencies = [
  "femtovg",
+ "glow",
  "libc",
  "log",
  "png",

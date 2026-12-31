@@ -90,11 +90,16 @@ launcher in the right order when closed, covered, or stopped.
 
 ```rust
 pub fn window(app: impl WindowApp) -> ExitCode;
+pub fn gles_window(app: impl WindowApp) -> ExitCode;
 
 pub trait WindowApp {
     /// Draws the page (800x425). Called while the window is `Open` (and once for the first frame
     /// if covered at open) and shown only if the picture changed.
     fn draw(&self, canvas: &mut Canvas) {}
+    /// Optional NV12 video frame drawn on the GPU behind `draw` when running under `gles_window`.
+    fn video_frame(&self) -> Option<Nv12Frame> { None }
+    /// CPU-side handover timings (`upload_us`, `submit_us`) reported by `gles_window`.
+    fn on_submit_timing(&mut self, timing: SubmitTiming) {}
     /// A finger touch on the touchscreen, in canvas pixels.
     fn touch(&mut self, touch: Touch) {}
     /// 30 steps a second, also while the window is `Covered` or `Closed`.

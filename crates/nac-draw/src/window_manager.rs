@@ -5,15 +5,17 @@
 //! unmap code still executed by `libWindowManagerLib.so`'s background threads). All safe state
 //! management and thread orchestration live in [`crate::top_screen`].
 
-use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use log::{debug, warn};
 
 use crate::canvas::Canvas;
+use crate::dynlib::{dlopen_permanent, dlsym_opt, dlsym_req, preload_bundled_glibc};
 use crate::gles2::GlesRenderer;
-use crate::top_screen::{TOP_SURFACE_SIZE, TopBackend, TopScreenError, TopView};
+use crate::nv12::SubmitTiming;
+use crate::top_screen::{ScreenFrame, TOP_SURFACE_SIZE, TopBackend, TopScreenError, TopView};
 
 // WindowManagerService return codes (observed in libWindowManagerLib.so).
 const WM_STATUS_INITIALIZED: c_int = 2;
@@ -95,18 +97,11 @@ fn loaded_libs() -> Result<&'static LoadedLibs, TopScreenError> {
 }
 
 fn load_libs_once() -> Result<LoadedLibs, TopScreenError> {
-    // Preload glibc 2.36 sub-libraries via our executable's DT_RPATH so unit libraries opened
-    // next (e.g. libWindowManagerLib.so -> libgobject/libgio) reuse our bundled glibc instead of
-    // falling back to /lib/libpthread.so.0 or /lib/libresolv.so.2 from glibc 2.11.
-    for preload in [c"libpthread.so.0", c"librt.so.1", c"libdl.so.2", c"libresolv.so.2"] {
-        // SAFETY: `preload` is a static NUL-terminated library name; `dlopen` is thread-safe and
-        // intentionally never closed so the preloaded symbols remain live for process lifetime.
-        let _ = unsafe { libc::dlopen(preload.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-    }
+    preload_bundled_glibc();
 
-    let wm = dlopen_permanent(c"libWindowManagerLib.so")?;
-    let egl = dlopen_permanent(c"libEGL.so.1")?;
-    let gles = dlopen_permanent(c"libGLESv2.so.2")?;
+    let wm = dlopen_permanent(c"libWindowManagerLib.so", true)?;
+    let egl = dlopen_permanent(c"libEGL.so.1", true)?;
+    let gles = dlopen_permanent(c"libGLESv2.so.2", true)?;
 
     // SAFETY: `wm` is a valid permanent `dlopen` handle and `c"gRunStreamHandler"` is NUL-terminated.
     let g_run_ptr = unsafe { libc::dlsym(wm, c"gRunStreamHandler".as_ptr()) } as usize;
@@ -143,49 +138,6 @@ fn load_libs_once() -> Result<LoadedLibs, TopScreenError> {
             egl_get_error: dlsym_req(egl, "libEGL.so.1", c"eglGetError")?,
         })
     }
-}
-
-fn dlopen_permanent(cname: &'static CStr) -> Result<*mut c_void, TopScreenError> {
-    let name = cname.to_str().unwrap_or("<non-utf8>");
-    // SAFETY: `cname` is a valid NUL-terminated static string; handle is kept for process lifetime.
-    let handle = unsafe { libc::dlopen(cname.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-    if handle.is_null() {
-        // SAFETY: `dlerror()` returns either null or a NUL-terminated diagnostic string.
-        let err_ptr = unsafe { libc::dlerror() };
-        let detail = if err_ptr.is_null() {
-            "unknown dlopen error".to_owned()
-        } else {
-            // SAFETY: Non-null pointer returned by `dlerror()` is a valid C string.
-            unsafe { CStr::from_ptr(err_ptr) }.to_string_lossy().into_owned()
-        };
-        return Err(TopScreenError::Library { name, detail });
-    }
-    Ok(handle)
-}
-
-/// # Safety
-/// `T` must be a C function pointer matching the exact ABI of `csym`.
-unsafe fn dlsym_req<T: Copy>(
-    handle: *mut c_void,
-    library: &'static str,
-    csym: &'static CStr,
-) -> Result<T, TopScreenError> {
-    let symbol = csym.to_str().unwrap_or("<non-utf8>");
-    // SAFETY: Caller guarantees `T` matches the exact C ABI of `csym` in `handle`.
-    unsafe { dlsym_opt(handle, csym) }.ok_or(TopScreenError::Symbol { library, symbol })
-}
-
-/// # Safety
-/// `T` must be a C function pointer matching the exact ABI of `csym`.
-unsafe fn dlsym_opt<T: Copy>(handle: *mut c_void, csym: &'static CStr) -> Option<T> {
-    // SAFETY: `handle` is a valid open `dlopen` handle and `csym` is NUL-terminated.
-    let ptr = unsafe { libc::dlsym(handle, csym.as_ptr()) };
-    if ptr.is_null() {
-        return None;
-    }
-    debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
-    // SAFETY: Non-null function pointer from `dlsym` has the same size as `T`.
-    Some(unsafe { std::mem::transmute_copy(&ptr) })
 }
 
 fn wm_check(call: &'static str, rc: c_int, expected: c_int) -> Result<(), TopScreenError> {
@@ -408,8 +360,8 @@ impl TopBackend for UnitTopBackend {
         }
     }
 
-    fn present(&mut self, canvas: &Canvas) -> Result<(), TopScreenError> {
-        self.renderer.render(canvas, TOP_SURFACE_SIZE)?;
+    fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
+        self.renderer.render(frame.canvas, TOP_SURFACE_SIZE)?;
         // Re-check rendering permission between render and swap so we never present over the
         // navigation or reversing camera if permission was withdrawn mid-frame.
         if !RENDERING_ALLOWED.load(Ordering::Acquire) {
@@ -424,6 +376,6 @@ impl TopBackend for UnitTopBackend {
             let err = unsafe { (self.session.libs.egl_get_error)() };
             return Err(TopScreenError::Egl { call: "eglSwapBuffers", error: err });
         }
-        Ok(())
+        Ok(SubmitTiming::default())
     }
 }

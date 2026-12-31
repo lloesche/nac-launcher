@@ -78,11 +78,14 @@ launcher (an install may be in progress).
   a second time goes forward again.
 
 A third kind, `kind = "window"`, is a long-running app with an 800×425 window on the touchscreen.
-It lives on while its window is closed. The launcher and `nac-app` share one Wayland client and
-coordinate handover over `/run/nac-launcher/window.sock` (`SHOW`, `RELEASE`, `COVERED`, `RELEASED`):
-the launcher destroys its own Wayland surface before sending `SHOW`, the app destroys its surface
-before replying `RELEASED`, and if an app crashes (socket EOF) or hangs on `RELEASE` (2 s timeout)
-the launcher stops a hung app and reclaims the touchscreen by itself.
+It lives on while its window is closed. Regular apps draw on the CPU (`nac_app::window`), while
+dynamic `gnueabi` apps that display video draw on the GPU (`nac_app::gles_window`) using the same
+off-main-loop worker thread as the top screen (`nac_draw::top_screen`) with a 2-texture NV12
+shader and cached UI overlay FBO. The launcher and `nac-app` coordinate handover over
+`/run/nac-launcher/window.sock` (`SHOW`, `RELEASE`, `COVERED`, `RELEASED`): the launcher destroys
+its own Wayland surface before sending `SHOW`, the app destroys its surface (and waits for the GPU
+worker to confirm hidden) before replying `RELEASED`, and if an app crashes (socket EOF) or hangs
+on `RELEASE` (2 s timeout) the launcher stops a hung app and reclaims the touchscreen by itself.
 
 ## The library
 
