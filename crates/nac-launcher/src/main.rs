@@ -121,10 +121,7 @@ fn apply_test_update_override(
     struct TestOverride {
         manifest_url: String,
         release_download_base: String,
-        public_key_hex: String,
         ca_der_path: String,
-        #[serde(default)]
-        allowed_redirect_hosts: Vec<String>,
     }
 
     let path = cfg.runtime_dir.join("test-update.toml");
@@ -135,31 +132,16 @@ fn apply_test_update_override(
     };
     let parsed: TestOverride =
         toml::from_str(&raw).map_err(|err| format!("parse {}: {err}", path.display()))?;
-    if parsed.public_key_hex.len() != 64 {
-        return Err("public_key_hex must be 64 hex characters".to_owned());
-    }
-    let mut key = [0u8; 32];
-    for (idx, chunk) in parsed.public_key_hex.as_bytes().chunks_exact(2).enumerate() {
-        let hex = std::str::from_utf8(chunk).map_err(|_| "invalid hex".to_owned())?;
-        key[idx] = u8::from_str_radix(hex, 16).map_err(|_| "invalid hex".to_owned())?;
-    }
     let ca_der = std::fs::read(&parsed.ca_der_path)
         .map_err(|err| format!("read CA {}: {err}", parsed.ca_der_path))?;
 
     cfg.manifest_url = parsed.manifest_url;
     cfg.release_download_base = parsed.release_download_base;
-    cfg.public_key = key;
     cfg.http = cfg
         .http
         .clone()
         .with_der_root_cert(ca_der)
         .map_err(|err| format!("load CA {}: {err}", parsed.ca_der_path))?;
-    cfg.http.redirect_policy =
-        nac_http::RedirectPolicy::AllowHosts(if parsed.allowed_redirect_hosts.is_empty() {
-            vec!["127.0.0.1".to_owned()]
-        } else {
-            parsed.allowed_redirect_hosts
-        });
     Ok(())
 }
 

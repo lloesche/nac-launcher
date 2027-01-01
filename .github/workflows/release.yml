@@ -3,9 +3,9 @@ name: Release
 # Builds ready-to-use `nac-launcher-install` downloads for Windows, Linux (x86_64 and arm64), and
 # macOS (arm64 and x86_64), all embedding the exact same ARMv7 unit bundle built once on Linux.
 #
-# - A push to `main` publishes the latest downloads as the pre-release `latest`, in place of the
-#   previous one, and uploads a hash-named glibc/libgcc source archive to the `sources` pre-release
-#   whenever `scripts/glibc-bookworm-sources.sha256` changes.
+# - A push to `main` publishes the latest downloads and the update packages as the pre-release
+#   `latest`, in place of the previous one, and uploads a hash-named glibc/libgcc source archive to
+#   the `sources` pre-release whenever `scripts/glibc-bookworm-sources.sha256` changes.
 # - A tag `v<version>` publishes them as a release of its own, with the glibc/libgcc sources
 #   attached directly.
 #
@@ -40,8 +40,6 @@ jobs:
       release_tag: ${{ steps.name.outputs.release_tag }}
       has_sources: ${{ steps.sources.outputs.has_sources }}
       sources_archive: ${{ steps.sources.outputs.sources_archive }}
-      packages_sha256: ${{ steps.packages.outputs.packages_sha256 }}
-      expected_pubkey: ${{ steps.packages.outputs.expected_pubkey }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -87,19 +85,23 @@ jobs:
           path: arm-out
           if-no-files-found: error
           retention-days: 7
-      - name: Build per-app and launcher update packages for tagged releases
-        id: packages
-        if: github.ref_type == 'tag'
+      - name: Build per-app and launcher update packages
         env:
+          RELEASE_TAG: ${{ steps.name.outputs.release_tag }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           version=$(bash release/pack.sh version)
           mkdir -p prev-release packages-out
-          # Fail immediately on any GitHub API error so unchanged-app checks are never skipped.
-          prev_tag=$(gh release list --exclude-drafts --exclude-pre-releases \
-            --json tagName,isLatest --jq '[.[] | select(.isLatest)][0].tagName // empty')
+          # Only a tagged release is compared with the one before: on `main` an app may change
+          # without a new version number.
+          prev_tag=
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            # Fail immediately on any GitHub API error so unchanged-app checks are never skipped.
+            prev_tag=$(gh release list --exclude-drafts --exclude-pre-releases \
+              --json tagName,isLatest --jq '[.[] | select(.isLatest)][0].tagName // empty')
+          fi
           if [ -n "$prev_tag" ]; then
             assets=$(gh release view "$prev_tag" --json assets --jq '.assets[].name')
             if printf '%s\n' "$assets" | grep -Fxq update.toml; then
@@ -107,15 +109,9 @@ jobs:
             fi
           fi
           cargo run --release --locked -p nac-launcher-setup --example pack_packages -- \
-            "$version" arm-out/bundle arm-out/nac-launcher-setup packages-out \
+            "$version" "${RELEASE_TAG:-latest}" arm-out/bundle arm-out/nac-launcher-setup packages-out \
             --prev-dir prev-release
-          pkg_sum=$(sha256sum packages-out/packages.sha256 | awk '{print $1}')
-          echo "packages_sha256=$pkg_sum" >>"$GITHUB_OUTPUT"
-          pubkey=$(cargo run --release --locked -p nac-launcher-setup --example pack_packages -- \
-            pubkey crates/nac-launcher/src/update/mod.rs)
-          echo "expected_pubkey=$pubkey" >>"$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type == 'tag'
         with:
           name: update-packages
           path: packages-out
@@ -241,7 +237,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # Runs nothing from the repository; never has access to the tag-only signing key.
+    # Runs nothing from the repository.
     permissions:
       contents: write
       id-token: write
@@ -276,6 +272,10 @@ jobs:
               --title "Corresponding sources (glibc and libgcc)" \
               --notes "Debian 12 (bookworm) armel corresponding source packages for the bundled runtime."
           fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-packages
+          path: out
       - name: Compute SHA256SUMS
         run: |
           cd out
@@ -285,7 +285,8 @@ jobs:
         run: |
           cat >notes.md <<'END'
           Ready-to-use `nac-launcher-install` downloads with the launcher, unit runtime, and
-          bundled apps embedded.
+          bundled apps embedded, together with `update.toml` and individual `.nacb` update
+          packages.
 
           Licences and `SOURCES.txt` are included in every archive.
           END
@@ -309,13 +310,12 @@ jobs:
           done
 
   publish-release:
-    name: Sign and publish tagged release
+    name: Publish tagged release
     needs: [arm-bundle, installer, checks]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    # Restricted to `v*` tags only; runs nothing from the repository.
-    environment: release
+    # Runs nothing from the repository.
     permissions:
       contents: write
       id-token: write
@@ -324,8 +324,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       SOURCES_ARCHIVE: ${{ needs.arm-bundle.outputs.sources_archive }}
-      PACKAGES_SHA256: ${{ needs.arm-bundle.outputs.packages_sha256 }}
-      EXPECTED_PUBKEY: ${{ needs.arm-bundle.outputs.expected_pubkey }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -340,52 +338,9 @@ jobs:
         with:
           name: glibc-sources
           path: sources
-      - name: Verify update-packages integrity before signing
-        run: |
-          set -euo pipefail
-          [ -n "$PACKAGES_SHA256" ] || { echo "::error::missing packages_sha256 output"; exit 1; }
-          printf '%s  packages/packages.sha256\n' "$PACKAGES_SHA256" | sha256sum -c -
-          (cd packages && sha256sum -c packages.sha256)
-      - name: Sign and verify update.toml with Ed25519 release key
-        env:
-          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-          if [ -z "$SIGNING_KEY" ]; then
-            echo "::error::SIGNING_KEY secret is not configured in the 'release' environment"
-            exit 1
-          fi
-          tmp_dir=$(mktemp -d)
-          trap 'rm -rf "$tmp_dir"' EXIT
-          key_file="$tmp_dir/key.pem"
-          pub_file="$tmp_dir/pub.pem"
-          sig_bin="$tmp_dir/sig.bin"
-          body_check="$tmp_dir/body.toml"
-          chmod 0700 "$tmp_dir"
-          printf '%s\n' "$SIGNING_KEY" >"$key_file"
-          chmod 0600 "$key_file"
-          openssl pkey -in "$key_file" -pubout -out "$pub_file"
-          derived_pubkey=$(openssl pkey -pubin -in "$pub_file" -outform DER | tail -c 32 | xxd -p -c 32 | tr -d '\n')
-          [ -n "$EXPECTED_PUBKEY" ] || {
-            echo "::error::missing expected_pubkey output from arm-bundle"
-            exit 1
-          }
-          if [ "$derived_pubkey" != "$EXPECTED_PUBKEY" ]; then
-            echo "::error::SIGNING_KEY public key ($derived_pubkey) does not match committed RELEASE_PUBLIC_KEY ($EXPECTED_PUBKEY)"
-            exit 1
-          fi
-          openssl pkeyutl -sign -inkey "$key_file" -rawin -in packages/update-body.toml -out "$sig_bin"
-          sig=$(xxd -p -c 64 "$sig_bin" | tr -d '\n')
-          [ "${#sig}" -eq 128 ] || {
-            echo "::error::Ed25519 signature has unexpected length (${#sig} hex chars)"
-            exit 1
-          }
-          printf '# ed25519: %s\n' "$sig" | cat - packages/update-body.toml >out/update.toml
-          tail -n +2 out/update.toml >"$body_check"
-          openssl pkeyutl -verify -pubin -inkey "$pub_file" -rawin -in "$body_check" -sigfile "$sig_bin"
       - name: Assemble release files and SHA256SUMS
         run: |
-          cp packages/*.nacb out/
+          cp packages/update.toml packages/*.nacb out/
           cp "sources/$SOURCES_ARCHIVE" out/
           cd out
           sha256sum -- * >SHA256SUMS
@@ -400,7 +355,7 @@ jobs:
         run: |
           cat >notes.md <<'END'
           Ready-to-use `nac-launcher-install` downloads with the launcher, unit runtime, and
-          bundled apps embedded, together with signed `update.toml` and individual `.nacb` update
+          bundled apps embedded, together with `update.toml` and individual `.nacb` update
           packages.
 
           Licences and `SOURCES.txt` are included in every archive.

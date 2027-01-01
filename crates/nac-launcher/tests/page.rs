@@ -10,9 +10,7 @@ use nac_launcher::manifest::{AppId, AppKind, AppManifest, AppVersion};
 use nac_launcher::render::draw_page;
 use nac_launcher::settings::LauncherSettings;
 use nac_launcher::units::{ActiveState, UnitSnapshot};
-use nac_launcher::update::manifest::{
-    AppPackage, LauncherPackage, MANIFEST_SCHEMA, UpdateManifest,
-};
+use nac_launcher::update::manifest::{AppPackage, LauncherPackage, UpdateManifest};
 use nac_launcher::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
 
 fn golden_base(name: &str) -> PathBuf {
@@ -217,12 +215,10 @@ fn site_grid_matches_reference_picture() {
 fn sample_update_manifest() -> UpdateManifest {
     let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
     UpdateManifest {
-        schema: MANIFEST_SCHEMA,
-        release: AppVersion::parse("0.2.0").unwrap(),
+        release: "v0.2.0".to_owned(),
         launcher: LauncherPackage {
             version: AppVersion::parse("0.2.0").unwrap(),
             file: "nac-launcher-0.2.0.nacb".to_owned(),
-            size: 1_000_000,
             sha256: hash.clone(),
         },
         apps: vec![
@@ -231,7 +227,6 @@ fn sample_update_manifest() -> UpdateManifest {
                 name: "Van Diesel".to_owned(),
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "van-diesel-0.2.0.nacb".to_owned(),
-                size: 500_000,
                 sha256: hash.clone(),
                 min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
@@ -240,7 +235,6 @@ fn sample_update_manifest() -> UpdateManifest {
                 name: "Light Foot".to_owned(),
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "light-foot-0.2.0.nacb".to_owned(),
-                size: 500_000,
                 sha256: hash.clone(),
                 min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
@@ -249,7 +243,6 @@ fn sample_update_manifest() -> UpdateManifest {
                 name: "Road Notes".to_owned(),
                 version: AppVersion::parse("0.1.0").unwrap(),
                 file: "road-notes-0.1.0.nacb".to_owned(),
-                size: 400_000,
                 sha256: hash,
                 min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
@@ -356,12 +349,10 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
     );
     let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
     let manifest = UpdateManifest {
-        schema: MANIFEST_SCHEMA,
-        release: AppVersion::parse("0.2.0").unwrap(),
+        release: "v0.2.0".to_owned(),
         launcher: LauncherPackage {
             version: AppVersion::parse("0.1.0").unwrap(),
             file: "nac-launcher-0.1.0.nacb".to_owned(),
-            size: 1_000_000,
             sha256: hash.clone(),
         },
         apps: vec![
@@ -370,7 +361,6 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
                 name: "Light Foot".to_owned(),
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "light-foot-0.2.0.nacb".to_owned(),
-                size: 500_000,
                 sha256: hash.clone(),
                 min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
@@ -379,7 +369,6 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
                 name: "Drive-in".to_owned(),
                 version: AppVersion::parse("0.1.0").unwrap(),
                 file: "drive-in-0.1.0.nacb".to_owned(),
-                size: 500_000,
                 sha256: hash.clone(),
                 min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
@@ -388,7 +377,6 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
                 name: "Start/Stop Stopper".to_owned(),
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "start-stop-stopper-0.2.0.nacb".to_owned(),
-                size: 400_000,
                 sha256: hash,
                 min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },

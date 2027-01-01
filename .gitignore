@@ -5,9 +5,8 @@
 /local.mk
 /CLAUDE.local.md
 
-# anything taken from a unit or its firmware, or private signing keys
+# anything taken from a unit or its firmware
 *.key
-*.pem
 *.img
 *.fsn*
 

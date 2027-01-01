@@ -1,8 +1,8 @@
 //! End-to-end tests for the RAM-only HTTPS update worker against an in-process TLS 1.3 server.
 //!
-//! Covers every `#4694` failure mode: happy path, bad Ed25519 signature, wrong unit clock,
+//! Covers every `#4694` failure mode: happy path, wrong unit clock,
 //! hanging DNS, no network, slow network, mid-byte disconnect, captive portal (302 & 200 HTML),
-//! unexpected HTTPS redirect, oversized package, SHA-256 mismatch, cancellation mid-download, and
+//! redirect to a host without a valid certificate, oversized package, SHA-256 mismatch, cancellation mid-download, and
 //! double-tap locking.
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ use nac_apps::nacb::encode_map;
 use nac_http::{Clock, Config as HttpConfig, RedirectPolicy, Resolver};
 use nac_launcher::update::installer::{ServiceControl, SetupResult, UnitInstaller};
 use nac_launcher::update::manifest::{
-    ALLOWED_REDIRECT_HOSTS, AppPackage, LauncherPackage, SIG_HEADER_PREFIX,
+    AppPackage, LauncherPackage, RELEASE_DOWNLOAD_BASE, UpdateManifest, verify_sha256,
 };
 use nac_launcher::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, read_cached_manifest, read_status,
@@ -31,7 +31,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, SanType,
 };
 use ring::digest::{SHA256, digest};
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
@@ -309,16 +308,6 @@ impl PackageInstaller for RecordingInstaller {
     }
 }
 
-fn encode_signed_manifest(payload: &str, sig: &[u8; 64]) -> String {
-    let mut out = String::from(SIG_HEADER_PREFIX);
-    for b in sig {
-        let _ = write!(out, "{b:02x}");
-    }
-    out.push('\n');
-    out.push_str(payload);
-    out
-}
-
 fn encode_nacb(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
     let map: std::collections::BTreeMap<String, (u32, Vec<u8>)> =
         entries.iter().map(|&(p, m, d)| (p.to_owned(), (m, d.to_vec()))).collect();
@@ -334,34 +323,24 @@ fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn build_signed_manifest(
-    seed: &[u8; 32],
-    app_bytes: &[u8],
-    launcher_bytes: &[u8],
-) -> ([u8; 32], Vec<u8>) {
-    let kp = Ed25519KeyPair::from_seed_unchecked(seed).unwrap();
-    let pub_key: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
-    let payload = format!(
-        "schema = 1\nrelease = \"0.2.0\"\n\n\
+fn build_manifest(app_bytes: &[u8], launcher_bytes: &[u8]) -> Vec<u8> {
+    format!(
+        "release = \"v0.2.0\"\n\n\
          [launcher]\nversion = \"0.2.0\"\nfile = \"nac-launcher-0.2.0.nacb\"\n\
-         size = {}\nsha256 = \"{}\"\n\n\
+         sha256 = \"{}\"\n\n\
          [[apps]]\nid = \"van-diesel\"\nname = \"Van Diesel\"\nversion = \"0.2.0\"\n\
-         file = \"van-diesel-0.2.0.nacb\"\nsize = {}\nsha256 = \"{}\"\n\
+         file = \"van-diesel-0.2.0.nacb\"\nsha256 = \"{}\"\n\
          min_launcher_version = \"0.1.0\"\n",
-        launcher_bytes.len(),
         sha256_hex(launcher_bytes),
-        app_bytes.len(),
         sha256_hex(app_bytes),
-    );
-    let sig: [u8; 64] = kp.sign(payload.as_bytes()).as_ref().try_into().unwrap();
-    (pub_key, encode_signed_manifest(&payload, &sig).into_bytes())
+    )
+    .into_bytes()
 }
 
 fn worker_cfg(
     runtime_dir: PathBuf,
     addr: SocketAddr,
     roots: RootCertStore,
-    pub_key: [u8; 32],
     unix_secs: u64,
 ) -> WorkerConfig {
     WorkerConfig {
@@ -369,16 +348,13 @@ fn worker_cfg(
         runtime_dir,
         manifest_url: format!("https://nacapps.opensourcery.eu:{}/update.toml", addr.port()),
         release_download_base: format!("https://github.com:{}/releases/download", addr.port()),
-        public_key: pub_key,
         launcher_version: nac_apps::AppVersion::parse("0.1.0").unwrap(),
         http: HttpConfig {
             dns_timeout: Duration::from_secs(2),
             connect_timeout: Duration::from_secs(2),
             idle_timeout: Duration::from_millis(400),
             total_timeout: Duration::from_secs(5),
-            redirect_policy: RedirectPolicy::AllowHosts(
-                ALLOWED_REDIRECT_HOSTS.iter().map(|&h| h.to_owned()).collect(),
-            ),
+            redirect_policy: RedirectPolicy::AllowAnyHttps,
             resolver: Arc::new(StaticResolver(addr)),
             clock: Arc::new(FixedClock(unix_secs)),
             root_store: Some(roots),
@@ -388,11 +364,11 @@ fn worker_cfg(
 }
 
 #[test]
-fn check_and_app_update_happy_path_over_tls_with_allowed_redirect() {
+fn check_and_app_update_happy_path_over_tls_with_redirect() {
     let pki = make_pki(&["nacapps.opensourcery.eu", "github.com", "objects.githubusercontent.com"]);
     let app_pkg = vec![0xABu8; 64 * 1024];
     let launcher_pkg = vec![0xCDu8; 32 * 1024];
-    let (pub_key, manifest_doc) = build_signed_manifest(&[0x11; 32], &app_pkg, &launcher_pkg);
+    let manifest_doc = build_manifest(&app_pkg, &launcher_pkg);
 
     let mut table: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     table.insert("/update.toml".to_owned(), manifest_doc);
@@ -416,7 +392,7 @@ fn check_and_app_update_happy_path_over_tls_with_allowed_redirect() {
     port_holder.store(server.addr.port() as u64, Ordering::Relaxed);
 
     let dir = temp_runtime("happy");
-    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, 1_780_000_000);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut installer = RecordingInstaller::new();
 
@@ -441,12 +417,12 @@ fn check_and_app_update_happy_path_over_tls_with_allowed_redirect() {
 #[test]
 fn rejects_wrong_clock_without_disabling_cert_checks() {
     let pki = make_pki(&["nacapps.opensourcery.eu", "github.com"]);
-    let (pub_key, manifest_doc) = build_signed_manifest(&[0x22; 32], b"app", b"launcher");
+    let manifest_doc = build_manifest(b"app", b"launcher");
     let server =
         MockServer::start(pki.server_cfg, Arc::new(move |_| Reply::Ok(manifest_doc.clone())));
     let dir = temp_runtime("clock");
     // 2015-01-01 (unit wall clock not yet set).
-    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_420_070_400);
+    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, 1_420_070_400);
     let mut installer = RecordingInstaller::new();
 
     let res = run_worker(&cfg, UpdateOp::Check, Arc::new(AtomicBool::new(false)), &mut installer);
@@ -462,16 +438,10 @@ fn rejects_wrong_clock_without_disabling_cert_checks() {
 #[test]
 fn handles_hanging_dns_and_offline_network() {
     let pki = make_pki(&["github.com"]);
-    let (pub_key, _) = build_signed_manifest(&[0x33; 32], b"app", b"launcher");
     let dir = temp_runtime("dns");
     let release = Arc::new(AtomicBool::new(false));
-    let mut cfg = worker_cfg(
-        dir.clone(),
-        "127.0.0.1:1".parse().unwrap(),
-        pki.roots.clone(),
-        pub_key,
-        1_780_000_000,
-    );
+    let mut cfg =
+        worker_cfg(dir.clone(), "127.0.0.1:1".parse().unwrap(), pki.roots.clone(), 1_780_000_000);
     cfg.http.dns_timeout = Duration::from_millis(150);
     cfg.http.resolver = Arc::new(HangingResolver(Arc::clone(&release)));
 
@@ -490,7 +460,6 @@ fn handles_hanging_dns_and_offline_network() {
 #[test]
 fn blocks_captive_portal_redirect_and_html_and_evil_https_redirect() {
     let pki = make_pki(&["nacapps.opensourcery.eu", "github.com"]);
-    let (pub_key, _) = build_signed_manifest(&[0x44; 32], b"app", b"launcher");
 
     let server = MockServer::start(
         pki.server_cfg,
@@ -503,7 +472,7 @@ fn blocks_captive_portal_redirect_and_html_and_evil_https_redirect() {
     );
 
     let dir = temp_runtime("portal");
-    let mut cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let mut cfg = worker_cfg(dir.clone(), server.addr, pki.roots, 1_780_000_000);
     let mut installer = RecordingInstaller::new();
 
     cfg.manifest_url = format!("https://nacapps.opensourcery.eu:{}/portal-302", server.addr.port());
@@ -515,17 +484,12 @@ fn blocks_captive_portal_redirect_and_html_and_evil_https_redirect() {
     let r2 = run_worker(&cfg, UpdateOp::Check, Arc::new(AtomicBool::new(false)), &mut installer);
     assert_eq!(
         r2,
-        WorkerOutcome::Failed("Update signature check failed; nothing was changed.".to_owned())
+        WorkerOutcome::Failed("Update file is invalid; nothing was changed.".to_owned())
     );
 
     cfg.manifest_url = format!("https://nacapps.opensourcery.eu:{}/evil-https", server.addr.port());
     let r3 = run_worker(&cfg, UpdateOp::Check, Arc::new(AtomicBool::new(false)), &mut installer);
-    assert_eq!(
-        r3,
-        WorkerOutcome::Failed(
-            "Wi-Fi network requires sign-in or redirected unexpectedly.".to_owned()
-        )
-    );
+    assert_eq!(r3, WorkerOutcome::Failed("Secure connection to update server failed.".to_owned()));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -534,7 +498,7 @@ fn blocks_captive_portal_redirect_and_html_and_evil_https_redirect() {
 fn rejects_mid_byte_disconnect_oversized_package_bad_sha256_slow_stall_and_cancel() {
     let pki = make_pki(&["nacapps.opensourcery.eu", "github.com"]);
     let good_pkg = vec![0x77u8; 16 * 1024];
-    let (pub_key, manifest_doc) = build_signed_manifest(&[0x55; 32], &good_pkg, b"launcher");
+    let manifest_doc = build_manifest(&good_pkg, b"launcher");
 
     let mode = Arc::new(AtomicUsize::new(0));
     let stall_release = Arc::new(AtomicBool::new(false));
@@ -558,13 +522,13 @@ fn rejects_mid_byte_disconnect_oversized_package_bad_sha256_slow_stall_and_cance
                     announced: pkg_ref.len(),
                     send: pkg_ref[..pkg_ref.len() / 2].to_vec(),
                 },
-                // 1: Oversized package (size + 1 without Content-Length)
+                // 1: Oversized package (limit + 1 without Content-Length)
                 1 => {
                     let mut extra = pkg_ref.clone();
                     extra.push(0x99);
                     Reply::Oversize { send: extra }
                 }
-                // 2: Exact size, 1 bit flipped -> SHA-256 mismatch
+                // 2: 1 bit flipped -> SHA-256 mismatch
                 2 => {
                     let mut bad = pkg_ref.clone();
                     bad[0] ^= 0x01;
@@ -587,9 +551,10 @@ fn rejects_mid_byte_disconnect_oversized_package_bad_sha256_slow_stall_and_cance
     );
 
     let dir = temp_runtime("pkg-fails");
-    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let mut cfg = worker_cfg(dir.clone(), server.addr, pki.roots, 1_780_000_000);
     let mut installer = RecordingInstaller::new();
     let id = AppId::parse("van-diesel").unwrap();
+    cfg.http.max_body_bytes = good_pkg.len() as u64;
 
     // First cache the valid manifest.
     assert_eq!(
@@ -666,9 +631,7 @@ fn double_tap_returns_already_running_without_clobbering_status() {
     let _held = UpdateLock::try_acquire(&dir).unwrap().unwrap();
 
     let pki = make_pki(&["github.com"]);
-    let (pub_key, _) = build_signed_manifest(&[0x66; 32], b"a", b"b");
-    let cfg =
-        worker_cfg(dir.clone(), "127.0.0.1:1".parse().unwrap(), pki.roots, pub_key, 1_780_000_000);
+    let cfg = worker_cfg(dir.clone(), "127.0.0.1:1".parse().unwrap(), pki.roots, 1_780_000_000);
     let mut installer = RecordingInstaller::new();
 
     assert_eq!(
@@ -736,7 +699,7 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
     ]);
 
     let pki = make_pki(&["nacapps.opensourcery.eu", "github.com"]);
-    let (pub_key, manifest_doc) = build_signed_manifest(&[0x77; 32], &v2_nacb, b"launcher");
+    let manifest_doc = build_manifest(&v2_nacb, b"launcher");
     let m_ref = manifest_doc.clone();
     let p_ref = v2_nacb.clone();
     let server = MockServer::start(
@@ -750,7 +713,7 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
         }),
     );
 
-    let mut cfg = worker_cfg(runtime_dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let mut cfg = worker_cfg(runtime_dir.clone(), server.addr, pki.roots, 1_780_000_000);
     cfg.apps_dir = apps_dir.clone();
     let id = AppId::parse("van-diesel").unwrap();
     let mut installer = UnitInstaller {
@@ -762,7 +725,7 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
         services: FakeServices { running: true },
     };
 
-    // 1. Check for updates (no redirects allowed on manifest).
+    // 1. Check for updates.
     assert_eq!(
         run_worker(&cfg, UpdateOp::Check, Arc::new(AtomicBool::new(false)), &mut installer),
         WorkerOutcome::Done(String::new())
@@ -830,11 +793,10 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
 #[test]
 fn check_treats_manifest_404_as_no_updates_published_yet() {
     let pki = make_pki(&["nacapps.opensourcery.eu"]);
-    let (pub_key, _) = build_signed_manifest(&[0x66; 32], b"pkg", b"launcher");
     let server = MockServer::start(pki.server_cfg, Arc::new(|_| Reply::NotFound));
 
     let dir = temp_runtime("manifest-404");
-    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let cfg = worker_cfg(dir.clone(), server.addr, pki.roots, 1_780_000_000);
     let mut installer = RecordingInstaller::new();
 
     assert_eq!(
@@ -847,7 +809,7 @@ fn check_treats_manifest_404_as_no_updates_published_yet() {
 
 #[cfg(not(target_arch = "arm"))]
 #[test]
-fn release_packer_output_passes_launcher_validate_manifest() {
+fn launcher_reads_the_release_packers_manifest_and_packages() {
     let root = temp_runtime("packer-manifest-contract");
     let bundle = root.join("bundle");
     fs::create_dir_all(bundle.join("launcher/glibc")).unwrap();
@@ -867,11 +829,21 @@ fn release_packer_output_passes_launcher_validate_manifest() {
     fs::write(&setup, &elf).unwrap();
     let out = root.join("out");
 
-    nac_launcher_setup::packages::build_release_packages("0.2.0", &bundle, &setup, &out, None)
-        .unwrap();
-    let raw = fs::read_to_string(out.join("update-body.toml")).unwrap();
-    let parsed: nac_launcher::update::manifest::UpdateManifest = toml::from_str(&raw).unwrap();
-    nac_launcher::update::manifest::validate_manifest(&parsed).unwrap();
+    nac_launcher_setup::packages::build_release_packages(
+        "0.2.0", "latest", &bundle, &setup, &out, None,
+    )
+    .unwrap();
+    let manifest = UpdateManifest::parse(&fs::read(out.join("update.toml")).unwrap()).unwrap();
+    assert_eq!(
+        manifest.package_url_with_base(RELEASE_DOWNLOAD_BASE, &manifest.apps[0].file),
+        format!("{RELEASE_DOWNLOAD_BASE}/latest/demo-0.2.0.nacb")
+    );
+    for (file, sha256) in [
+        (&manifest.launcher.file, &manifest.launcher.sha256),
+        (&manifest.apps[0].file, &manifest.apps[0].sha256),
+    ] {
+        assert!(verify_sha256(&fs::read(out.join(file)).unwrap(), sha256), "{file}");
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -880,7 +852,7 @@ fn release_packer_output_passes_launcher_validate_manifest() {
 fn launcher_self_update_downloads_verifies_and_refuses_already_up_to_date() {
     let pki = make_pki(&["nacapps.opensourcery.eu", "github.com"]);
     let launcher_pkg = b"verified-launcher-nacb-payload".to_vec();
-    let (pub_key, manifest_doc) = build_signed_manifest(&[0x44; 32], b"app-pkg", &launcher_pkg);
+    let manifest_doc = build_manifest(b"app-pkg", &launcher_pkg);
 
     let m_ref = manifest_doc.clone();
     let l_ref = launcher_pkg.clone();
@@ -898,7 +870,7 @@ fn launcher_self_update_downloads_verifies_and_refuses_already_up_to_date() {
     );
 
     let dir = temp_runtime("launcher-self-update");
-    let mut cfg = worker_cfg(dir.clone(), server.addr, pki.roots, pub_key, 1_780_000_000);
+    let mut cfg = worker_cfg(dir.clone(), server.addr, pki.roots, 1_780_000_000);
     let mut installer = RecordingInstaller::new();
 
     assert_eq!(

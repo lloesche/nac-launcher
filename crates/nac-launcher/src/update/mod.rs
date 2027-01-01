@@ -1,6 +1,5 @@
-//! On-unit app updates and offline revert: signed manifest verification, `NACB` package
-//! unpacking, RAM-only worker status/lock files, systemd template unit generation, and the
-//! isolated worker.
+//! On-unit app updates and offline revert: update manifest, `NACB` package unpacking, RAM-only
+//! worker status/lock files, systemd template unit generation, and the isolated worker.
 //!
 //! All network and installation work runs outside the launcher's main loop in a dedicated
 //! transient systemd template unit (`nac-update@.service`) invoking `nac-launcher --update %i`.
@@ -32,23 +31,6 @@ pub const UPDATE_TEMPLATE_UNIT: &str = "nac-update@.service";
 /// Monotonic grace window after dispatching `StartUpdate` during which an `active == false` poll
 /// with no status file yet will not clear `busy` before the worker acquires `update.lock`.
 const START_GRACE_WINDOW: Duration = Duration::from_secs(5);
-
-/// Compiled-in 32-byte Ed25519 public key used to verify `update.toml` from tagged releases.
-///
-/// Generated and committed by the project owner (see `docs/update-signing.md`). An all-zero key
-/// means no release key is configured yet, and signature verification fails closed.
-pub const RELEASE_PUBLIC_KEY: [u8; 32] = [0u8; 32];
-
-/// Returns `true` when `key` has been populated with a non-zero release key.
-pub const fn is_release_key_configured(key: &[u8; 32]) -> bool {
-    let mut i = 0;
-    let mut acc = 0u8;
-    while i < 32 {
-        acc |= key[i];
-        i += 1;
-    }
-    acc != 0
-}
 
 /// Returns the systemd instance unit name for `op` (e.g. `nac-update@check.service`,
 /// `nac-update@app-van-diesel.service`).
@@ -250,14 +232,6 @@ impl UpdateState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn zero_public_key_counts_as_unconfigured() {
-        assert!(!is_release_key_configured(&[0u8; 32]));
-        let mut key = [0u8; 32];
-        key[31] = 1;
-        assert!(is_release_key_configured(&key));
-    }
 
     #[test]
     fn update_template_unit_isolates_worker_with_safe_limits() {

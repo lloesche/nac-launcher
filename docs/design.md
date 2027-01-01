@@ -318,26 +318,25 @@ launcher that was started again goes on exactly like one that has just been star
    the app (`SIGTERM`, 3 s, `SIGKILL`) and shows `"Stopping…"` until it is gone, without restarting
    it automatically.
    - `"Check for updates"` at the top right fetches `https://nacapps.opensourcery.eu/update.toml`
-     (zero redirects, Ed25519 signature verified over raw bytes before parsing, older releases
-     refused). Nothing touches the network until tapped; before a check, status cells stay blank.
+     over HTTPS. Nothing touches the network until tapped; before a check, status cells stay blank.
    - Bundled apps offer `"Update to <ver>"`, `"Install"`, `"Up to date"`, or an inactive
      `"Needs launcher <min>"`. Unmanaged apps show their version and switches only.
    - Any bundled app with a local `.bak` folder shows its revert button immediately — offline and
      before any check.
    - All network and folder-swap work runs outside the launcher's main loop in a systemd template
      unit (`nac-update@.service`, written once at startup so triggering it needs no `Reload`, with
-     `KillMode=process` and `TimeoutStopSec=15`). Downloads stay in RAM (32 MiB cap) and are
-     verified by exact size and SHA-256. App packages unpack into `.stg` before stopping the app,
-     swapping via `nac-apps`, reloading systemd only if the unit file changed, and restarting the
-     app if it was running. Launcher updates (`nac-update@launcher.service`) extract
-     `nac-launcher-setup` from the verified `nac-launcher-<ver>.nacb` package into
-     `/run/nac-launcher/setup-<pid>-<seq>` (`create_new`) and run `install-launcher <len>` (240 s
-     wait budget; the worker never kills setup, leaving it to finish if the wait expires, and maps
-     its `DONE` line to a short page notice while logging details). Setup tests `--version`, swaps
-     launcher and glibc, watches the restarted launcher for 45 s, and rolls back automatically on
-     failure. One operation runs at a time; leaving `"App info"` does not cancel it, and the
-     launcher's start queue waits only while an app folder is being exchanged (never during check,
-     download, or launcher self-update).
+     `KillMode=process` and `TimeoutStopSec=15`). Downloads stay in RAM (32 MiB cap), and a package
+     is only installed if its SHA-256 is the one in `update.toml`. App packages unpack into `.stg`
+     before stopping the app, swapping via `nac-apps`, reloading systemd only if the unit file
+     changed, and restarting the app if it was running. Launcher updates
+     (`nac-update@launcher.service`) extract `nac-launcher-setup` from the `nac-launcher-<ver>.nacb`
+     package into `/run/nac-launcher/setup-<pid>-<seq>` (`create_new`) and run `install-launcher
+     <len>` (240 s wait budget; the worker never kills setup, leaving it to finish if the wait
+     expires, and maps its `DONE` line to a short page notice while logging details). Setup tests
+     `--version`, swaps launcher and glibc, watches the restarted launcher for 45 s, and rolls back
+     automatically on failure. One operation runs at a time; leaving `"App info"` does not cancel
+     it, and the launcher's start queue waits only while an app folder is being exchanged (never
+     during check, download, or launcher self-update).
    - In safe mode, switches keep their saved rule positions in muted colours and ignore taps while
      the safe-mode banner appears in the footer; updates and reverts remain available. The
      bottom-right corner (`"Apps"` with a grid icon) returns to the grid, and the bottom-left

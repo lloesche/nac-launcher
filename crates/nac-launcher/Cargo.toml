@@ -7,8 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Opt-in test hook allowing `nac-launcher --update` to read a throwaway test server and public key
-# from `/run/nac-launcher/test-update.toml`. Never enabled in production builds.
+# Opt-in test hook allowing `nac-launcher --update` to read a throwaway test server from
+# `/run/nac-launcher/test-update.toml`. Never enabled in production builds.
 test-update-override = []
 
 [dependencies]

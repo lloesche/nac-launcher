@@ -1,10 +1,9 @@
 //! Isolated RAM-only HTTPS update worker (`nac-launcher --update ...`).
 //!
 //! Runs inside `nac-update@.service`, acquires `/run/nac-launcher/update.lock` so double-taps are
-//! ignored, downloads manifests and `.nacb` packages strictly into RAM with fixed size caps,
-//! enforces TLS → Ed25519 signature → schema/filename/release-floor → live-app ownership/version
-//! → size & SHA-256 verification order, and reports progress atomically to
-//! `/run/nac-launcher/update-status.toml`.
+//! ignored, downloads manifests and `.nacb` packages over HTTPS into RAM with a fixed size cap,
+//! compares each package's SHA-256 with the manifest before it is installed, and reports progress
+//! atomically to `/run/nac-launcher/update-status.toml`.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -17,11 +16,10 @@ use nac_apps::{AppId, AppVersion};
 use nac_http::{Client, Config as HttpConfig, Error as HttpError, RedirectPolicy, Request};
 
 use crate::units::RUNTIME_DIR;
-use crate::update::RELEASE_PUBLIC_KEY;
 use crate::update::installer::APPS_DIR;
 use crate::update::manifest::{
-    ALLOWED_REDIRECT_HOSTS, AppPackage, LauncherPackage, MANIFEST_URL, MAX_MANIFEST_BYTES,
-    MAX_PACKAGE_BYTES, RELEASE_DOWNLOAD_BASE, verify_and_parse, verify_sha256,
+    AppPackage, LauncherPackage, MANIFEST_URL, MAX_DOWNLOAD_BYTES, RELEASE_DOWNLOAD_BASE,
+    UpdateManifest, verify_sha256,
 };
 use crate::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, UpdateStatus, read_cached_manifest, write_cached_manifest,
@@ -31,7 +29,7 @@ use crate::update::status::{
 /// Overall deadline for downloading a 32 MiB package over a slow mobile connection (15 minutes).
 const PACKAGE_TOTAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Overall deadline for fetching the 64 KiB signed manifest (60 seconds).
+/// Overall deadline for fetching the manifest (60 seconds).
 const MANIFEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Minimum percentage step between `update-status.toml` rewrites during a download.
@@ -44,7 +42,6 @@ pub struct WorkerConfig {
     pub apps_dir: PathBuf,
     pub manifest_url: String,
     pub release_download_base: String,
-    pub public_key: [u8; 32],
     pub launcher_version: AppVersion,
     pub http: HttpConfig,
 }
@@ -59,21 +56,18 @@ impl Default for WorkerConfig {
             apps_dir: PathBuf::from(APPS_DIR),
             manifest_url: MANIFEST_URL.to_owned(),
             release_download_base: RELEASE_DOWNLOAD_BASE.to_owned(),
-            public_key: RELEASE_PUBLIC_KEY,
             launcher_version,
             http: default_http_config(),
         }
     }
 }
 
-/// Default `nac-http` configuration for on-car updates: HTTPS-only GitHub Releases redirect
-/// allowlist, 32 MiB cap, and 15-minute bulk download ceiling.
+/// Default `nac-http` configuration for on-car updates: redirects to any HTTPS host (GitHub
+/// serves release files from another one), 32 MiB cap, and 15-minute bulk download ceiling.
 pub fn default_http_config() -> HttpConfig {
     HttpConfig {
-        redirect_policy: RedirectPolicy::AllowHosts(
-            ALLOWED_REDIRECT_HOSTS.iter().map(|&h| h.to_owned()).collect(),
-        ),
-        max_body_bytes: MAX_PACKAGE_BYTES,
+        redirect_policy: RedirectPolicy::AllowAnyHttps,
+        max_body_bytes: MAX_DOWNLOAD_BYTES,
         total_timeout: PACKAGE_TOTAL_TIMEOUT,
         ..HttpConfig::default()
     }
@@ -161,11 +155,8 @@ fn run_check(
     reporter: &mut StatusReporter<'_>,
 ) -> Result<String, String> {
     reporter.report(UpdatePhase::Checking, None, "");
-    // Manifest lives at a single fixed address: zero redirects allowed.
-    let manifest_http = HttpConfig { redirect_policy: RedirectPolicy::Deny, ..cfg.http.clone() };
-    let client = Client::new(manifest_http).map_err(describe_http_error)?;
+    let client = Client::new(cfg.http.clone()).map_err(describe_http_error)?;
     let req = Request::get(&cfg.manifest_url)
-        .max_body_bytes(MAX_MANIFEST_BYTES as u64)
         .total_timeout(MANIFEST_TOTAL_TIMEOUT)
         .cancel(Arc::clone(cancel));
     let resp = client.send(req).map_err(describe_http_error)?;
@@ -177,9 +168,8 @@ fn run_check(
     }
     let bytes = resp.into_bytes().map_err(describe_http_error)?;
 
-    reporter.report(UpdatePhase::Verifying, None, "");
-    let manifest = verify_and_parse(&bytes, &cfg.public_key, cfg.launcher_version)
-        .map_err(|e| e.user_message().to_owned())?;
+    let manifest = UpdateManifest::parse(&bytes)
+        .ok_or_else(|| "Update file is invalid; nothing was changed.".to_owned())?;
     write_cached_manifest(&cfg.runtime_dir, &manifest)
         .map_err(|_| "Could not store update information in RAM.".to_owned())?;
     Ok(String::new())
@@ -199,8 +189,7 @@ fn run_launcher_update(
     }
 
     let url = manifest.package_url_with_base(&cfg.release_download_base, &pkg.file);
-    let bytes =
-        download_verified_package(&cfg.http, &url, pkg.size, &pkg.sha256, cancel, reporter)?;
+    let bytes = download_verified_package(&cfg.http, &url, &pkg.sha256, cancel, reporter)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Update cancelled.".to_owned());
     }
@@ -245,8 +234,7 @@ fn run_app_update(
     verify_live_app_for_update(&cfg.apps_dir, id, pkg.version)?;
 
     let url = manifest.package_url_with_base(&cfg.release_download_base, &pkg.file);
-    let bytes =
-        download_verified_package(&cfg.http, &url, pkg.size, &pkg.sha256, cancel, reporter)?;
+    let bytes = download_verified_package(&cfg.http, &url, &pkg.sha256, cancel, reporter)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Update cancelled.".to_owned());
     }
@@ -278,34 +266,24 @@ fn run_revert(
     installer.revert_app(id)
 }
 
-/// Streams a package into RAM with a hard byte cap of `expected_size.min(MAX_PACKAGE_BYTES)`,
-/// rejecting truncated, oversized, or checksum-mismatched payloads.
+/// Streams a package into RAM, capped at `http_cfg.max_body_bytes`, and compares its SHA-256.
 fn download_verified_package(
     http_cfg: &HttpConfig,
     url: &str,
-    expected_size: u64,
     expected_sha256: &str,
     cancel: &Arc<AtomicBool>,
     reporter: &mut StatusReporter<'_>,
 ) -> Result<Vec<u8>, String> {
-    if expected_size == 0 || expected_size > MAX_PACKAGE_BYTES {
-        return Err("Download larger than expected.".to_owned());
-    }
-    let expected_usize =
-        usize::try_from(expected_size).map_err(|_| "Download larger than expected.".to_owned())?;
-
     reporter.report(UpdatePhase::Downloading, Some(0), "");
     let client = Client::new(http_cfg.clone()).map_err(describe_http_error)?;
-    let req = Request::get(url)
-        .max_body_bytes(expected_size)
-        .total_timeout(http_cfg.total_timeout)
-        .cancel(Arc::clone(cancel));
+    let req = Request::get(url).total_timeout(http_cfg.total_timeout).cancel(Arc::clone(cancel));
     let mut resp = client.send(req).map_err(describe_http_error)?;
     if resp.status() != 200 {
         return Err(format!("Update server returned status {}.", resp.status()));
     }
 
-    let mut out = Vec::with_capacity(expected_usize.min(256 * 1024));
+    let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
+    let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     let mut last_pct: u8 = 0;
 
@@ -316,11 +294,11 @@ fn download_verified_package(
         match resp.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if out.len().saturating_add(n) > expected_usize {
-                    return Err("Download larger than expected.".to_owned());
-                }
                 out.extend_from_slice(&buf[..n]);
-                let pct = ((out.len() as u64 * 100) / expected_size).min(100) as u8;
+                let Some(pct) = total.and_then(|t| (out.len() as u64 * 100).checked_div(t)) else {
+                    continue;
+                };
+                let pct = pct.min(100) as u8;
                 if pct >= last_pct.saturating_add(PROGRESS_STEP_PCT) {
                     last_pct = pct;
                     reporter.report(UpdatePhase::Downloading, Some(pct), "");
@@ -328,10 +306,6 @@ fn download_verified_package(
             }
             Err(err) => return Err(classify_stream_io_error(&err, cancel)),
         }
-    }
-
-    if out.len() != expected_usize {
-        return Err("Download interrupted.".to_owned());
     }
 
     reporter.report(UpdatePhase::Verifying, None, "");

@@ -1,18 +1,18 @@
 //! End-to-end live integration test for on-unit app updates and offline revert via `nac-testbed`.
 //!
 //! Runs against a real emulated head unit (systemd 204) with a local HTTPS server inside the guest
-//! and a fresh throwaway Ed25519 signing key + throwaway TLS certificate generated per run.
+//! and a throwaway TLS certificate generated per run.
 //! Requires `nac-launcher` built with `--features test-update-override` (never enabled in
 //! production builds) and the `test_update_server` example binary.
 //!
 //! Verifies:
-//! 1. `nac-update@check.service` fetches and verifies the signed `update.toml` over TLS.
+//! 1. `nac-update@check.service` fetches `update.toml` over TLS.
 //! 2. `nac-update@app-demo.service` stops the running `nac-app-demo.service` (0.1.0), installs
 //!    `demo-0.2.0.app` with `demo-0.1.0.bak`, rewrites its unit file, and restarts it (0.2.0).
 //! 3. With the server stopped (offline), `nac-update@revert-demo.service` stops 0.2.0, swaps back
 //!    to `demo-0.1.0.app`, and restarts 0.1.0.
 //! 4. A truncated `.nacb` download fails cleanly without touching the live app or leaving `.stg`.
-//! 5. A wrong Ed25519 signature on `update.toml` fails cleanly without changing anything.
+//! 5. A package with another checksum than in `update.toml` is not installed.
 //! 6. `SIGKILL` of the worker mid-download leaves a non-terminal status while releasing the lock,
 //!    and a subsequent `nac-update@check.service` recovers cleanly.
 //!
@@ -29,14 +29,12 @@ mod common;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use nac_apps::AppVersion;
 use nac_apps::nacb::encode_map;
-use nac_launcher::update::manifest::{SIG_HEADER_PREFIX, verify_and_parse};
+use nac_launcher::update::manifest::UpdateManifest;
 use nac_launcher::update::status::{UpdatePhase, UpdateStatus};
 use nac_testbed::{Options, TestUnit};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use ring::digest;
-use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 const SERVER_PORT: u16 = 18443;
 
@@ -53,11 +51,6 @@ fn encode_nacb(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
     let map: BTreeMap<String, (u32, Vec<u8>)> =
         entries.iter().map(|&(p, m, d)| (p.to_owned(), (m, d.to_vec()))).collect();
     encode_map(&map).expect("valid nacb entries")
-}
-
-fn sign_manifest(body: &str, kp: &Ed25519KeyPair) -> String {
-    let sig = kp.sign(body.as_bytes());
-    format!("{SIG_HEADER_PREFIX}{}\n{body}", hex_lower(sig.as_ref()))
 }
 
 fn read_unit_status(unit: &TestUnit) -> UpdateStatus {
@@ -121,7 +114,7 @@ fn run_update_unit_timeout(unit: &TestUnit, instance: &str, timeout: Duration) {
 fn live_app_update_revert_and_failure_modes_on_unit() {
     let server_bin = common::required_binary("NAC_TEST_UPDATE_SERVER");
 
-    // 1. Generate throwaway TLS cert for 127.0.0.1 and throwaway Ed25519 keypair.
+    // 1. Generate throwaway TLS cert for 127.0.0.1.
     let mut cert_params = CertificateParams::default();
     cert_params.distinguished_name.push(DnType::CommonName, "127.0.0.1");
     cert_params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
@@ -130,11 +123,7 @@ fn live_app_update_revert_and_failure_modes_on_unit() {
     let cert_der = tls_cert.der().to_vec();
     let key_der = tls_key.serialize_der();
 
-    let ed_seed = [0x42u8; 32];
-    let ed_kp = Ed25519KeyPair::from_seed_unchecked(&ed_seed).expect("Ed25519 keypair");
-    let pub_hex = hex_lower(ed_kp.public_key().as_ref());
-
-    // 2. Build valid demo-0.2.0.nacb (with a real ARM32 ELF `demo` binary) and signed update.toml.
+    // 2. Build valid demo-0.2.0.nacb (with a real ARM32 ELF `demo` binary) and update.toml.
     let app_toml_v2 = b"id = \"demo\"\nversion = \"0.2.0\"\nname = \"Demo\"\nprogram = \"demo\"\nkind = \"task\"\non_boot = true\non_ignition = false\n";
     let demo_v2_nacb = encode_nacb(&[
         ("app.toml", 0o644, app_toml_v2),
@@ -143,20 +132,16 @@ fn live_app_update_revert_and_failure_modes_on_unit() {
     ]);
     let v2_sha = hex_lower(digest::digest(&digest::SHA256, &demo_v2_nacb).as_ref());
 
-    let manifest_body = format!(
-        "schema = 1\nrelease = \"0.2.0\"\n\n\
+    let manifest = format!(
+        "release = \"v0.2.0\"\n\n\
          [launcher]\nversion = \"0.2.0\"\nfile = \"nac-launcher-0.2.0.nacb\"\n\
-         size = 1024\nsha256 = \"{}\"\n\n\
+         sha256 = \"{}\"\n\n\
          [[apps]]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.2.0\"\n\
-         file = \"demo-0.2.0.nacb\"\nsize = {}\nsha256 = \"{v2_sha}\"\n\
+         file = \"demo-0.2.0.nacb\"\nsha256 = \"{v2_sha}\"\n\
          min_launcher_version = \"0.1.0\"\n",
         "00".repeat(32),
-        demo_v2_nacb.len(),
     );
-    let signed_manifest = sign_manifest(&manifest_body, &ed_kp);
-    let pub_key_arr: [u8; 32] = ed_kp.public_key().as_ref().try_into().unwrap();
-    verify_and_parse(signed_manifest.as_bytes(), &pub_key_arr, AppVersion::parse("0.1.0").unwrap())
-        .expect("host self-check of signed manifest");
+    UpdateManifest::parse(manifest.as_bytes()).expect("host self-check of the manifest");
 
     // 3. Boot fresh emulated unit and install the test-override launcher via shared `tests/common`.
     let mut unit = TestUnit::start_with(Options {
@@ -227,7 +212,7 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     unit.put_bytes(&key_der, "/tmp/update-key.der", 0o600, Duration::from_secs(60))
         .expect("upload key.der");
     unit.put_bytes(
-        signed_manifest.as_bytes(),
+        manifest.as_bytes(),
         "/tmp/update-srv/update.toml",
         0o644,
         Duration::from_secs(60),
@@ -244,9 +229,7 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     let override_toml = format!(
         "manifest_url = \"https://127.0.0.1:{SERVER_PORT}/update.toml\"\n\
          release_download_base = \"https://127.0.0.1:{SERVER_PORT}/releases/download\"\n\
-         public_key_hex = \"{pub_hex}\"\n\
-         ca_der_path = \"/tmp/update-cert.der\"\n\
-         allowed_redirect_hosts = [\"127.0.0.1\"]\n"
+         ca_der_path = \"/tmp/update-cert.der\"\n"
     );
     unit.put_bytes(
         override_toml.as_bytes(),
@@ -359,20 +342,24 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     assert!(!ls_after_trunc.stdout.contains(".stg"), "leftover .stg: {}", ls_after_trunc.stdout);
     let _ = unit.exec("rm -f /tmp/update-srv/.truncate", Duration::from_secs(10));
 
-    // --- Scenario 5: Wrong signature ---
-    let mut tampered_bytes = signed_manifest.as_bytes().to_vec();
-    let idx = SIG_HEADER_PREFIX.len();
-    tampered_bytes[idx] = if tampered_bytes[idx] == b'0' { b'1' } else { b'0' };
-    unit.put_bytes(&tampered_bytes, "/tmp/update-srv/update.toml", 0o644, Duration::from_secs(60))
-        .expect("upload tampered update.toml");
+    // --- Scenario 5: Wrong checksum ---
+    let wrong_sum = manifest.replace(&v2_sha, &"00".repeat(32));
+    unit.put_bytes(
+        wrong_sum.as_bytes(),
+        "/tmp/update-srv/update.toml",
+        0o644,
+        Duration::from_secs(60),
+    )
+    .expect("upload update.toml with a wrong checksum");
     run_update_unit(&unit, "check");
+    run_update_unit(&unit, "app-demo");
     let st = read_unit_status(&unit);
-    assert_eq!(st.phase, UpdatePhase::Error, "wrong signature must fail: {st:?}");
-    assert_eq!(st.message, "Update signature check failed; nothing was changed.");
+    assert_eq!(st.phase, UpdatePhase::Error, "wrong checksum must fail: {st:?}");
+    assert_eq!(st.message, "Download checksum mismatch; nothing was changed.");
 
     // --- Scenario 6: Worker killed (SIGKILL) in the middle ---
     unit.put_bytes(
-        signed_manifest.as_bytes(),
+        manifest.as_bytes(),
         "/tmp/update-srv/update.toml",
         0o644,
         Duration::from_secs(60),
@@ -473,9 +460,6 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     let cert_der = tls_cert.der().to_vec();
     let key_der = tls_key.serialize_der();
 
-    let ed_kp = Ed25519KeyPair::from_seed_unchecked(&[0x53u8; 32]).expect("Ed25519 keypair");
-    let pub_hex = hex_lower(ed_kp.public_key().as_ref());
-
     let pkg_v2 = encode_nacb(&[
         ("nac-launcher-setup", 0o755, &setup_bin),
         ("launcher/nac-launcher", 0o755, &v2_bin),
@@ -491,13 +475,10 @@ fn live_launcher_self_update_rollback_and_power_cut() {
 
     let make_manifest = |ver: &str, file: &str, pkg: &[u8]| {
         let sha = hex_lower(digest::digest(&digest::SHA256, pkg).as_ref());
-        let body = format!(
-            "schema = 1\nrelease = \"{ver}\"\n\n\
-             [launcher]\nversion = \"{ver}\"\nfile = \"{file}\"\n\
-             size = {}\nsha256 = \"{sha}\"\n",
-            pkg.len()
-        );
-        sign_manifest(&body, &ed_kp)
+        format!(
+            "release = \"v{ver}\"\n\n\
+             [launcher]\nversion = \"{ver}\"\nfile = \"{file}\"\nsha256 = \"{sha}\"\n"
+        )
     };
     let manifest_v2 = make_manifest("0.2.0", "nac-launcher-0.2.0.nacb", &pkg_v2);
     let manifest_bad = make_manifest("0.3.0", "nac-launcher-0.3.0.nacb", &pkg_bad);
@@ -555,9 +536,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     let override_toml = format!(
         "manifest_url = \"https://127.0.0.1:{SERVER_PORT}/update.toml\"\n\
          release_download_base = \"https://127.0.0.1:{SERVER_PORT}/releases/download\"\n\
-         public_key_hex = \"{pub_hex}\"\n\
-         ca_der_path = \"/tmp/update-cert.der\"\n\
-         allowed_redirect_hosts = [\"127.0.0.1\"]\n"
+         ca_der_path = \"/tmp/update-cert.der\"\n"
     );
     unit.put_bytes(
         override_toml.as_bytes(),

@@ -1,6 +1,6 @@
 name: Pages
 
-# Publishes `site/` together with the signed `update.toml` from the newest tagged release.
+# Publishes `site/` together with the `update.toml` from the newest tagged release.
 #
 # - Runs when `site/` or this workflow changes on `main`.
 # - Runs on manual `release: [published]` (non-prerelease) and via `workflow_run` on `main` after

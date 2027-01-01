@@ -11,12 +11,12 @@ use nac_app::runtime::write_atomic;
 use nac_apps::{AppId, read_bounded};
 use serde::{Deserialize, Serialize};
 
-use crate::update::manifest::{MAX_MANIFEST_BYTES, UpdateManifest, validate_manifest};
+use crate::update::manifest::{MAX_DOWNLOAD_BYTES, UpdateManifest};
 
 /// Status file written by `nac-update@.service` and polled by `nac-launcher`.
 pub const UPDATE_STATUS_FILE: &str = "update-status.toml";
 
-/// Verified manifest cached for the current boot after a successful check.
+/// Manifest cached for the current boot after a successful check.
 pub const UPDATE_MANIFEST_FILE: &str = "update-manifest.toml";
 
 /// Lock file held exclusively by `nac-update@.service` while an operation runs.
@@ -100,19 +100,17 @@ pub fn read_status(runtime_dir: &Path) -> Option<UpdateStatus> {
     toml::from_str(&text).ok()
 }
 
-/// Atomically caches a signature-verified manifest in `<runtime_dir>/update-manifest.toml`.
+/// Atomically caches the manifest in `<runtime_dir>/update-manifest.toml`.
 pub fn write_cached_manifest(runtime_dir: &Path, manifest: &UpdateManifest) -> io::Result<()> {
     let text = toml::to_string(manifest)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     write_atomic(&manifest_path(runtime_dir), text.as_bytes(), false)
 }
 
-/// Loads and re-validates `<runtime_dir>/update-manifest.toml`, returning `None` if missing or invalid.
+/// Loads `<runtime_dir>/update-manifest.toml`, returning `None` if missing or invalid.
 pub fn read_cached_manifest(runtime_dir: &Path) -> Option<UpdateManifest> {
-    let text = read_bounded_utf8(&manifest_path(runtime_dir), MAX_MANIFEST_BYTES)?;
-    let manifest: UpdateManifest = toml::from_str(&text).ok()?;
-    validate_manifest(&manifest).ok()?;
-    Some(manifest)
+    let raw = read_bounded(&manifest_path(runtime_dir), MAX_DOWNLOAD_BYTES).ok()?;
+    UpdateManifest::parse(&raw)
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {

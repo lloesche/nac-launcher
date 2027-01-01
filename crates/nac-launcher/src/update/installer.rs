@@ -2,7 +2,7 @@
 //! `main.rs` so every swap, stop/reload/restart, and cleanup path is unit-testable on the PC.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use nac_apps::nacb::{BUNDLED_MARKER, extract_entry, is_arm32_elf, is_bundled_app, unpack_stream};
+use nac_apps::nacb::{extract_entry, is_arm32_elf, is_bundled_app, unpack_stream};
 use nac_apps::{AppId, AppManifest, AppVersion};
 
 use crate::units::{RUNTIME_DIR, unit_name, write_unit_file};
@@ -306,7 +306,7 @@ impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
 
     fn install_app(&mut self, pkg: &AppPackage, nacb_bytes: &[u8]) -> Result<String, String> {
         let stage_dir = self.apps_dir.join(format!("{}-{}.stg", pkg.id, pkg.version));
-        unpack_app_package(nacb_bytes, &stage_dir, &pkg.id, &pkg.version, self.require_arm_elf)?;
+        unpack_app_package(nacb_bytes, &stage_dir)?;
         let was_running = match self.stop_before_swap(&pkg.id) {
             Ok(r) => r,
             Err(err) => {
@@ -403,31 +403,8 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
-/// Unpacks a verified per-app `NACB` package into `stage_dir` via [`nac_apps::nacb::unpack_stream`],
-/// validating `.bundled`, `app.toml` id/version, and (when `require_arm_elf` is true) that the
-/// app binary is a 32-bit ARM ELF executable. Cleans up `stage_dir` on any error.
-pub fn unpack_app_package(
-    nacb_bytes: &[u8],
-    stage_dir: &Path,
-    expected_id: &AppId,
-    expected_version: &AppVersion,
-    require_arm_elf: bool,
-) -> Result<(), String> {
-    let res =
-        unpack_app_inner(nacb_bytes, stage_dir, expected_id, expected_version, require_arm_elf);
-    if res.is_err() {
-        let _ = fs::remove_dir_all(stage_dir);
-    }
-    res
-}
-
-fn unpack_app_inner(
-    nacb_bytes: &[u8],
-    stage_dir: &Path,
-    expected_id: &AppId,
-    expected_version: &AppVersion,
-    require_arm_elf: bool,
-) -> Result<(), String> {
+/// Unpacks a downloaded per-app `NACB` package into `stage_dir`, cleaning up on any error.
+fn unpack_app_package(nacb_bytes: &[u8], stage_dir: &Path) -> Result<(), String> {
     if stage_dir.exists() {
         fs::remove_dir_all(stage_dir)
             .map_err(|e| format!("Could not clean staging folder [{e}]."))?;
@@ -435,44 +412,11 @@ fn unpack_app_inner(
     fs::create_dir_all(stage_dir).map_err(|e| format!("Could not create staging folder [{e}]."))?;
 
     let mut slice = nacb_bytes;
-    let written = unpack_stream(&mut slice, nacb_bytes.len(), stage_dir, None, &[])?;
-    if written.is_empty() {
-        return Err("Package is empty.".to_owned());
+    let res = unpack_stream(&mut slice, nacb_bytes.len(), stage_dir, None, &[]);
+    if res.is_err() {
+        let _ = fs::remove_dir_all(stage_dir);
     }
-    if let Some(bad) = written.iter().find(|p| p.starts_with("apps/") || p.starts_with("launcher/"))
-    {
-        return Err(format!("Unexpected path in app package: {bad}"));
-    }
-    if !is_bundled_app(stage_dir, expected_id) {
-        return Err(format!("App package is missing valid {BUNDLED_MARKER} marker."));
-    }
-    let manifest = nac_apps::load_manifest(stage_dir.to_path_buf())
-        .map_err(|e| format!("Invalid app.toml in package: {e}"))?;
-    if &manifest.id != expected_id {
-        return Err(format!(
-            "Package app id '{}' does not match expected '{expected_id}'.",
-            manifest.id
-        ));
-    }
-    if &manifest.version != expected_version {
-        return Err(format!(
-            "Package app version '{}' does not match signed version '{expected_version}'.",
-            manifest.version
-        ));
-    }
-    let prog_path = manifest.program_path();
-    if !prog_path.is_file() {
-        return Err("Package is missing its app binary.".to_owned());
-    }
-    if require_arm_elf {
-        let mut hdr = [0u8; 52];
-        let mut f =
-            File::open(&prog_path).map_err(|e| format!("Could not open app binary [{e}]."))?;
-        if f.read_exact(&mut hdr).is_err() || !is_arm32_elf(&hdr) {
-            return Err("App binary is not a 32-bit ARM ELF executable.".to_owned());
-        }
-    }
-    Ok(())
+    res.map(|_| ())
 }
 
 /// Filters `all_backups` (from a single `nac-apps` scan) down to bundled apps (those carrying a
@@ -602,7 +546,6 @@ mod tests {
             name: "Van Diesel".to_owned(),
             version: AppVersion::parse("0.2.0").unwrap(),
             file: "van-diesel-0.2.0.nacb".to_owned(),
-            size: v2_nacb.len() as u64,
             sha256: "0".repeat(64),
             min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
         };
@@ -651,43 +594,6 @@ mod tests {
     }
 
     #[test]
-    fn unpack_app_package_rejects_version_mismatch_and_non_arm_elf_and_cleans_stage() {
-        let root = temp_root("unpack-checks");
-        let stg = root.join("van-diesel-0.2.0.stg");
-        let id = AppId::parse("van-diesel").unwrap();
-        let ver = AppVersion::parse("0.2.0").unwrap();
-        let toml = b"id = \"van-diesel\"\nversion = \"0.2.0\"\nname = \"Van Diesel\"\nprogram = \"van-diesel\"\nkind = \"top\"\n";
-        let mut elf = vec![0u8; 64];
-        elf[..6].copy_from_slice(b"\x7fELF\x01\x01");
-        elf[18..20].copy_from_slice(&[40, 0]);
-
-        let good_pkg = encode_nacb(&[
-            ("app.toml", 0o644, toml),
-            ("van-diesel", 0o755, &elf),
-            (".bundled", 0o644, b"van-diesel\n"),
-        ]);
-        unpack_app_package(&good_pkg, &stg, &id, &ver, true).unwrap();
-        assert!(is_bundled_app(&stg, &id));
-
-        let err =
-            unpack_app_package(&good_pkg, &stg, &id, &AppVersion::parse("0.3.0").unwrap(), true)
-                .unwrap_err();
-        assert!(err.contains("signed version"), "{err}");
-        assert!(!stg.exists(), "failed unpack must clean up stage_dir");
-
-        let bad_elf_pkg = encode_nacb(&[
-            ("app.toml", 0o644, toml),
-            ("van-diesel", 0o755, b"not-an-elf"),
-            (".bundled", 0o644, b"van-diesel\n"),
-        ]);
-        let err2 = unpack_app_package(&bad_elf_pkg, &stg, &id, &ver, true).unwrap_err();
-        assert!(err2.contains("ARM ELF"), "{err2}");
-        assert!(!stg.exists());
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn install_launcher_parses_done_line_and_rejects_missing_setup_or_missing_done() {
         let root = temp_root("install-launcher");
         let run_dir = root.join("run");
@@ -698,7 +604,6 @@ mod tests {
         let pkg = LauncherPackage {
             version: AppVersion::parse("0.2.0").unwrap(),
             file: "nac-launcher-0.2.0.nacb".to_owned(),
-            size: 128,
             sha256: "0".repeat(64),
         };
         let good_nacb = encode_nacb(&[
