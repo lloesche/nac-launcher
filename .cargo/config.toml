@@ -1,12 +1,12 @@
 # Cross-compilation link settings for Continental NAC Wave 2 (ARMv7 Cortex-A9 with VFPv3).
 #
-# Static programs (launcher, setup, tasks, and windowed apps) use `armv7-unknown-linux-musleabihf`
-# with Rust's self-contained musl and `rust-lld`.
+# Static programs (launcher, setup, and tasks) use `armv7-unknown-linux-musleabihf` with Rust's
+# self-contained musl and `rust-lld`.
 #
-# Dynamic dashboards use `armv7-unknown-linux-gnueabi` linked directly with `rust-lld` against
-# the reproducible Debian 12 (bookworm) armel glibc 2.36 runtime and sysroot fetched by
-# `make glibc` (`scripts/fetch-glibc.sh`). No external C compiler, zig, or patchelf is required
-# on Windows or Linux.
+# Dynamic apps (dashboards and the film player) use `armv7-unknown-linux-gnueabi` linked directly
+# with `rust-lld` against the reproducible Debian 12 (bookworm) armel glibc 2.36 runtime and sysroot
+# fetched by `make glibc` (`scripts/fetch-glibc.sh`). Linking needs no external C compiler, zig, or
+# patchelf on Windows or Linux.
 
 [target.armv7-unknown-linux-musleabihf]
 linker = "rust-lld"

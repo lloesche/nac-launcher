@@ -428,19 +428,6 @@ fn a_single_season_opens_without_its_series() {
     assert_eq!(unit.sent(), [Request::Episodes { season: "season 1".into() }]);
 }
 
-#[cfg(not(feature = "video-playback"))]
-#[test]
-fn a_film_only_says_that_it_cannot_be_played() {
-    let mut unit = many_films();
-    let before = unit.picture();
-    unit.tap(130, 120);
-    assert!(unit.picture() != before);
-    assert!(matches!(unit.app.top, Page::Home(_)));
-    unit.steps(Duration::from_secs(3));
-    assert!(unit.picture() == before);
-}
-
-#[cfg(feature = "video-playback")]
 #[test]
 fn a_film_without_a_route_opens_connection_error() {
     let mut unit = many_films();

@@ -62,7 +62,7 @@ runtime libraries, and the apps bundled with the installer. Any apps you added y
 | `nac-apps` | shared app folder layout, manifest parsing, locking, tidying, update, and revert |
 | `nac-app` | the Rust library for apps: main loop, screens, drawing, the car's signals |
 | installer | sets a unit up over SSH from a PC, and undoes it |
-| apps | Start/Stop Stopper switches Stop and Start off every time the ignition comes on; Van Diesel and Light Foot are dashboards for the top screen; Drive-in for Plex shows films and series from the user's own Plex server |
+| apps | Start/Stop Stopper switches Stop and Start off every time the ignition comes on; Van Diesel and Light Foot are dashboards for the top screen; Drive-in for Plex plays films and series from the user's own Plex server on the touchscreen, with a button that moves the film to the top screen |
 
 [nactwin](https://github.com/lloesche/nactwin), an emulator of the head unit, is where all of this is
 developed and tested.

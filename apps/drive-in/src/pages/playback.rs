@@ -509,7 +509,6 @@ pub fn x_to_ms(x: f32, duration_ms: u64) -> u64 {
 /// Self-contained playback host shared by `DriveIn` and the live touchscreen probe.
 ///
 /// Owns the [`crate::player::Player`] and active [`PlaybackUi`].
-#[cfg(feature = "video-playback")]
 #[derive(Default)]
 pub struct PlaybackHost {
     player: Option<crate::player::Player>,
@@ -521,7 +520,6 @@ pub struct PlaybackHost {
     pending_open: Option<(crate::player::stream::PlayItem, PlaybackInfo, u64)>,
 }
 
-#[cfg(feature = "video-playback")]
 impl PlaybackHost {
     pub fn new() -> Self {
         Self::default()
@@ -630,11 +628,7 @@ impl PlaybackHost {
         Some(cmd)
     }
 
-    pub(super) fn open_item<B: super::Backend>(
-        &mut self,
-        backend: &B,
-        item: &crate::plex::Item,
-    ) -> bool {
+    pub(super) fn open_item<B: super::Backend>(&mut self, backend: &B, item: &crate::plex::Item) {
         let subtitle = match item.kind {
             crate::plex::ItemKind::Film => item.number.map(|y| y.to_string()),
             crate::plex::ItemKind::Episode => item.number.map(|e| format!("Episode {e}")),
@@ -663,7 +657,6 @@ impl PlaybackHost {
             self.pending_open = Some((play_item, info, item.view_offset_ms));
             self.ui = Some(ui);
         }
-        true
     }
 
     /// Returns what the arrow back means for the window once it was tapped: `Keep` for the library,

@@ -150,26 +150,18 @@ pub struct Player {
 }
 
 impl Player {
-    /// Creates a production player using PulseAudio (`PulseOutput`) and default timings.
+    /// Creates a production player using the video chip (`nac_video::vpu`), PulseAudio
+    /// (`PulseOutput`) and default timings.
     pub fn new(http_config: Config) -> Self {
         let sink_factory: SinkFactory = Arc::new(|rate, stop| {
             nac_video::audio::PulseOutput::open(rate, stop)
                 .map(|s| Box::new(s) as Box<dyn AudioSink>)
         });
-        let decoder_factory: DecoderFactory = Arc::new(|_stop| {
-            #[cfg(feature = "vpu-decoder")]
-            {
-                nac_video::vpu::open(_stop).map(Some)
-            }
-            #[cfg(all(feature = "test-decoder", not(feature = "vpu-decoder")))]
-            {
-                Ok(Some(Box::new(pattern::PatternDecoder::new()) as Box<dyn VideoDecoder>))
-            }
-            #[cfg(not(feature = "video-playback"))]
-            {
-                Ok(None)
-            }
-        });
+        #[cfg(not(feature = "test-decoder"))]
+        let decoder_factory: DecoderFactory = Arc::new(|stop| nac_video::vpu::open(stop).map(Some));
+        #[cfg(feature = "test-decoder")]
+        let decoder_factory: DecoderFactory =
+            Arc::new(|_| Ok(Some(Box::new(pattern::PatternDecoder::new()))));
         Self::with_factories(http_config, WorkerTiming::default(), sink_factory, decoder_factory)
     }
 

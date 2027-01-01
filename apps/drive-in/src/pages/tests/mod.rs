@@ -25,7 +25,6 @@ struct Line {
     events: VecDeque<Event>,
     /// Nothing was sent since the backend was told to rest.
     rests: bool,
-    #[cfg(feature = "video-playback")]
     play_target: Option<crate::plex::PlayTarget>,
 }
 
@@ -66,7 +65,6 @@ impl Backend for Fake {
         self.line.borrow_mut().rests = true;
     }
 
-    #[cfg(feature = "video-playback")]
     fn play_target(&self) -> Option<crate::plex::PlayTarget> {
         self.line.borrow().play_target.clone()
     }

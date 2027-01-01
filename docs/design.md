@@ -18,7 +18,7 @@ What runs on the unit, and what happens when something goes wrong. What an app l
 | `apps/start-stop-stopper` | unit | switches Stop and Start off |
 | `apps/van-diesel` | unit | racing dashboard on the top screen |
 | `apps/light-foot` | unit | eco dashboard on the top screen |
-| `apps/drive-in` | unit | films and series from the user's own Plex server, on the touchscreen |
+| `apps/drive-in` | unit | films and series from the user's own Plex server, on the touchscreen or the top screen |
 
 Each app contains its own copy of the library: updating one app never breaks another. Using the
 library is optional; any program that behaves as the unit file below expects is an app, too.
@@ -77,15 +77,16 @@ launcher (an install may be in progress).
   wins on the next start, so nothing happened and the driver can try again. Running the same swap
   a second time goes forward again.
 
-A third kind, `kind = "window"`, is a long-running app with an 800×425 window on the touchscreen.
-It lives on while its window is closed. Regular apps draw on the CPU (`nac_app::window`), while
-dynamic `gnueabi` apps that display video draw on the GPU (`nac_app::gles_window`) using the same
-off-main-loop worker thread as the top screen (`nac_draw::top_screen`) with a 2-texture NV12
-shader and cached UI overlay FBO. The launcher and `nac-app` coordinate handover over
-`/run/nac-launcher/window.sock` (`SHOW`, `RELEASE`, `COVERED`, `RELEASED`): the launcher destroys
-its own Wayland surface before sending `SHOW`, the app destroys its surface (and waits for the GPU
-worker to confirm hidden) before replying `RELEASED`, and if an app crashes (socket EOF) or hangs
-on `RELEASE` (2 s timeout) the launcher stops a hung app and reclaims the touchscreen by itself.
+A third kind, `kind = "window"`, is a long-running app with an 800×425 window on the touchscreen. It
+lives on while its window is closed. An app can draw on the CPU (`nac_app::window`); one that
+displays video, as Drive-in does, is a dynamic `gnueabi` program and draws on the GPU
+(`nac_app::gles_window`) using the same off-main-loop worker thread as the top screen
+(`nac_draw::top_screen`) with a 2-texture NV12 shader and cached UI overlay FBO. The launcher and
+`nac-app` coordinate handover over `/run/nac-launcher/window.sock` (`SHOW`, `RELEASE`, `COVERED`,
+`RELEASED`): the launcher destroys its own Wayland surface before sending `SHOW`, the app destroys
+its surface (and waits for the GPU worker to confirm hidden) before replying `RELEASED`, and if an
+app crashes (socket EOF) or hangs on `RELEASE` (2 s timeout) the launcher stops a hung app and
+reclaims the touchscreen by itself.
 
 Sound ownership uses the same `/run/nac-launcher/window.sock` channel (`SOUND ON` / `SOUND OFF`
 from app to launcher; `SOUND PLAYING` / `SOUND PAUSED` / `SOUND LOST` from launcher to app). The
@@ -206,14 +207,15 @@ may ship, contained in the program.
 
 ### Two kinds of programs
 
-The launcher, the tasks and the apps with a window are static (`armv7-unknown-linux-musleabihf`).
-They use none of the unit's libraries, so they may pass numbers in the processor's floating point
-registers and calculate there: drawing a page takes a fifth of the instructions that it takes with
-floating point in software. A dashboard needs the unit's OpenGL library, which passes numbers the
-old way, and Rust needs a newer glibc than the unit's: such an app (`armv7-unknown-linux-gnueabi`)
-brings its own glibc and loader, in `/mnt/mmc_ovip_rw/launcher/glibc`, used by nothing else on the
-unit. The build sets the program's loader and its `DT_RPATH` (not `DT_RUNPATH`, which the libraries
-it loads wouldn't inherit).
+The launcher and the tasks are static (`armv7-unknown-linux-musleabihf`). They use none of the unit's
+libraries, so they may pass numbers in the processor's floating point registers and calculate there:
+drawing a page takes a fifth of the instructions that it takes with floating point in software. A
+dashboard needs the unit's OpenGL library, and Drive-in also the ones for the video chip and for
+sound. These pass numbers the old way, and Rust needs a newer glibc than the unit's: such an app
+(`armv7-unknown-linux-gnueabi`) brings its own glibc and loader, in
+`/mnt/mmc_ovip_rw/launcher/glibc`, used by nothing else on the unit. The build sets the
+program's loader and its `DT_RPATH` (not `DT_RUNPATH`, which the libraries it loads wouldn't
+inherit).
 
 ### The top screen
 

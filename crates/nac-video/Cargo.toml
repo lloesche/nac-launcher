@@ -6,10 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# Real i.MX6 libvpu.so.4 hardware video decoder; opt-in until real-car verification passes.
-vpu = []
-
 [dependencies]
 nac-draw = { path = "../nac-draw" }
 symphonia-codec-aac = "0.5"

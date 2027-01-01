@@ -18,9 +18,7 @@ mod load;
 mod look;
 mod pictures;
 mod pins;
-#[cfg(any(test, feature = "video-playback"))]
 pub mod playback;
-#[cfg(any(test, feature = "video-playback"))]
 pub mod playback_draw;
 mod rows;
 mod scroll;
@@ -44,6 +42,7 @@ use icons::Icon;
 use link::Link;
 use pictures::Pictures;
 use pins::Pins;
+use playback::PlaybackHost;
 use rows::HEADER_HEIGHT;
 use series::Series;
 use servers::Servers;
@@ -54,52 +53,6 @@ use view::{Go, View};
 const EVENTS_PER_STEP: usize = 64;
 /// The arrow back, on each page but the main one: that has a button of its own to the other apps.
 const BACK: Rect = Rect::new(0.0, 0.0, 72.0, HEADER_HEIGHT);
-const NOTICE_TIME: Duration = Duration::from_millis(2500);
-
-#[cfg(not(feature = "video-playback"))]
-#[derive(Default)]
-struct PlaybackHost;
-
-#[cfg(not(feature = "video-playback"))]
-impl PlaybackHost {
-    fn new() -> Self {
-        Self
-    }
-    fn is_active(&self) -> bool {
-        false
-    }
-    fn open_item<B: Backend>(&mut self, _backend: &B, _item: &crate::plex::Item) -> bool {
-        false
-    }
-    fn handle_touch<B: Backend>(&mut self, _backend: &B, _touch: Touch) -> Option<WindowAction> {
-        None
-    }
-    fn cancel_touch(&mut self) {}
-    fn update(&mut self, _window: Window, _elapsed: Duration) -> bool {
-        false
-    }
-    fn draw(&self, _canvas: &mut Canvas) -> bool {
-        false
-    }
-    fn video_frame(&self) -> Option<nac_draw::Nv12Frame> {
-        None
-    }
-    fn wants_top_screen(&self) -> bool {
-        false
-    }
-    fn top_frame(&self) -> Option<nac_draw::Nv12Frame> {
-        None
-    }
-    fn top_screen(&mut self, _notice: nac_app::TopNotice) {}
-    fn sound(&mut self, _notice: nac_app::SoundNotice) {}
-    fn take_sound_request(&mut self) -> Option<bool> {
-        None
-    }
-    fn on_stop(&mut self) {}
-}
-
-#[cfg(feature = "video-playback")]
-use playback::PlaybackHost;
 
 /// What the pages use of [`Service`], so that tests can do without a network.
 pub trait Backend {
@@ -108,10 +61,8 @@ pub trait Backend {
     fn saved(&self) -> &Saved;
     fn pin(&mut self, server: SavedServer, libraries: Vec<String>);
     fn rest(&self);
-    #[cfg(feature = "video-playback")]
-    fn play_target(&self) -> Option<crate::plex::PlayTarget> {
-        None
-    }
+    /// How to reach the chosen server for playing, or `None` without a way to it.
+    fn play_target(&self) -> Option<crate::plex::PlayTarget>;
 }
 
 impl Backend for Service {
@@ -135,7 +86,6 @@ impl Backend for Service {
         Service::rest(self);
     }
 
-    #[cfg(feature = "video-playback")]
     fn play_target(&self) -> Option<crate::plex::PlayTarget> {
         Service::play_target(self)
     }
@@ -201,8 +151,6 @@ pub struct DriveIn<B> {
     /// Other pictures may be seen than before, so they have to be worked out again.
     view_changed: bool,
     finger: Finger,
-    /// How much longer the message about playing is shown.
-    notice: Duration,
     /// The window is on the screen, or only covered.
     open: bool,
     /// A touch has asked to close the window, which happens with the next step.
@@ -232,7 +180,6 @@ impl<B: Backend> DriveIn<B> {
             pictures: Pictures::default(),
             view_changed: true,
             finger: Finger::default(),
-            notice: Duration::ZERO,
             open: false,
             closing: false,
             playback: PlaybackHost::new(),
@@ -501,7 +448,6 @@ impl<B: Backend> DriveIn<B> {
 
     fn closed(&mut self) {
         self.closing = false;
-        self.notice = Duration::ZERO;
         self.finger = Finger::default();
         self.playback.cancel_touch();
         self.pictures.clear();
@@ -512,12 +458,9 @@ impl<B: Backend> DriveIn<B> {
     }
 
     fn open_playable(&mut self, item: crate::plex::Item) {
-        if self.playback.open_item(&self.backend, &item) {
-            self.finger = Finger::default();
-            self.view_changed = true;
-        } else {
-            self.notice = NOTICE_TIME;
-        }
+        self.playback.open_item(&self.backend, &item);
+        self.finger = Finger::default();
+        self.view_changed = true;
     }
 
     fn after_playback_ended(&mut self) {
@@ -540,9 +483,6 @@ impl<B: Backend> WindowApp for DriveIn<B> {
         self.top.view().draw(canvas, &self.pictures);
         if self.has_arrow() {
             Icon::Back.draw(canvas, BACK.centre(), look::PRIMARY);
-        }
-        if !self.notice.is_zero() {
-            look::notice(canvas, "Playing isn't built in yet");
         }
     }
 
@@ -627,7 +567,6 @@ impl<B: Backend> WindowApp for DriveIn<B> {
         if !open {
             return WindowAction::Keep;
         }
-        self.notice = self.notice.saturating_sub(elapsed);
         self.view_changed |= self.top.view_mut().step(elapsed);
         // Behind another page of the unit, nobody waits for anything.
         if window == Window::Open {

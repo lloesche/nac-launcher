@@ -5,8 +5,8 @@ workspace programs.
     release/app-licenses.py <target>:<package> [<target>:<package> ...]
 
 Each crate's licence/notice files come from cargo's local crate source; a crate without one gets
-the standard text of Apache-2.0 or MIT from the installed Rust toolchain. A crate with an unknown
-licence or an unrecognised embedded font is an error.
+the standard text of Apache-2.0 or MIT from the installed Rust toolchain, or that of MPL-2.0 from
+`LICENSES/`. A crate with an unknown licence or an unrecognised embedded font is an error.
 """
 
 import json
@@ -29,6 +29,12 @@ def run(*cmd):
 
 
 RUST_DOCS = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
+# The licences that a crate without a text of its own may have, by preference.
+STANDARD_TEXTS = {
+    "Apache-2.0": RUST_DOCS / "licenses/Apache-2.0.txt",
+    "MIT": RUST_DOCS / "licenses/MIT.txt",
+    "MPL-2.0": Path(__file__).resolve().parent.parent / "LICENSES/MPL-2.0.txt",
+}
 
 
 def section(title, *parts):
@@ -104,14 +110,14 @@ def standard_text(package):
     """The licence of a crate that ships no licence file of its own."""
     lic = package.get("license") or ""
     offered = set(re.split(r"[\s/()]+", lic))
-    for licence in ("Apache-2.0", "MIT"):
+    for licence, file in STANDARD_TEXTS.items():
         if licence in offered:
             break
     else:
         raise SystemExit(
             f"app-licenses.py: {package['name']} has no licence text ({lic or 'none'})"
         )
-    text = read(RUST_DOCS / f"licenses/{licence}.txt")
+    text = read(file)
     if licence == "MIT":
         holders = ", ".join(package["authors"]) or f"the authors of {package['name']}"
         text = re.sub(

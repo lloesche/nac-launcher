@@ -26,11 +26,6 @@ use ffi::{
     VpuMemDesc, VpuOps,
 };
 
-/// Sentinel checked by `release/bundle.sh` so the opt-in VPU decoder never ships accidentally
-/// before real-car verification passes.
-#[used]
-static VPU_DECODER_SENTINEL: &[u8] = b"NAC_VPU_DECODER_DO_NOT_SHIP";
-
 /// Default monotonic wall-clock timeout waiting for one hardware frame decode (1 s).
 pub const DEFAULT_HANG_TIMEOUT: Duration = Duration::from_secs(1);
 /// Default bitstream ring buffer size (512 KiB, 1024-byte aligned).
@@ -100,9 +95,6 @@ impl<O: VpuOps> VpuDecoder<O> {
     /// Creates a [`VpuDecoder`] over `ops`, blocking termination signals on the decode thread,
     /// calling `vpu_Init`, allocating bitstream/PS/slice buffers, and calling `vpu_DecOpen`.
     pub fn with_ops(ops: O, claim: Claim, hang_timeout: Duration) -> Result<Self, DecoderError> {
-        // Touch sentinel so it is retained when the `vpu` feature is enabled.
-        std::hint::black_box(VPU_DECODER_SENTINEL[0]);
-
         ops.block_term_signals();
 
         let mut dec = Self {

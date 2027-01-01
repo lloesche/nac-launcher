@@ -30,13 +30,15 @@ parse_toml_field() {
   sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$file" | head -n 1
 }
 
+# Tasks are static. What shows pictures draws with the unit's OpenGL library, which takes a program
+# linked against the bundled glibc.
 app_target() {
   local toml="$1"
   local kind
   kind="$(parse_toml_field "$toml" kind)"
   case "$kind" in
-    task | window) echo "$MUSL_TARGET" ;;
-    top)           echo "$GNU_TARGET" ;;
+    task)         echo "$MUSL_TARGET" ;;
+    top | window) echo "$GNU_TARGET" ;;
     *)
       echo "error: unknown kind '$kind' in $toml" >&2
       exit 1
@@ -85,11 +87,11 @@ for id in "${BUNDLED_APPS[@]}"; do
   cp -f "$TARGET_DIR/$target/release/$program" "$app_dst/$program"
   if [ "$id" = "drive-in" ]; then
     if grep -q "NAC_TEST_PATTERN_DECODER_DO_NOT_SHIP" "$app_dst/$program"; then
-      echo "error: drive-in bundle binary contains test-decoder sentinel!" >&2
+      echo "error: drive-in is built with the test pattern (test-decoder)" >&2
       exit 1
     fi
-    if grep -q "NAC_VPU_DECODER_DO_NOT_SHIP" "$app_dst/$program" || grep -q "vpu_DecOpen" "$app_dst/$program"; then
-      echo "error: drive-in bundle binary contains vpu-decoder sentinel!" >&2
+    if ! grep -q "vpu_DecOpen" "$app_dst/$program"; then
+      echo "error: drive-in is built without the decoder for the unit's video chip" >&2
       exit 1
     fi
   fi

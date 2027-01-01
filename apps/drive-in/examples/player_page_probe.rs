@@ -1,11 +1,12 @@
 //! Live head-unit touch probe running Drive-in's real `PlaybackUi`, `playback_draw`, `Player`,
-//! and `PatternDecoder` (`--features test-decoder`) inside `nac_app::gles_window`.
+//! and video decoder (the unit's chip, or `PatternDecoder` with `--features test-decoder`) inside
+//! `nac_app::gles_window`.
 //!
 //! Starts on a single library tile; tapping it opens the real playback controls page so live tests
 //! can exercise every touch interaction: start, hide, pause, resume, tap-seek, drag-seek, to the top
 //! screen and back, and Back.
 
-#[cfg(all(unix, feature = "video-playback"))]
+#[cfg(unix)]
 fn main() -> std::process::ExitCode {
     use std::env;
     use std::fs;
@@ -286,7 +287,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(all(unix, feature = "video-playback")))]
+#[cfg(not(unix))]
 fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }

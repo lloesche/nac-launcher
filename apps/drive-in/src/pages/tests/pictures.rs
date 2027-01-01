@@ -1,8 +1,6 @@
 //! The main states of all pages, compared with the pictures in `tests/pages`.
 
 use std::path::Path;
-#[cfg(not(feature = "video-playback"))]
-use std::time::Duration;
 
 use nac_app::{Touch, WindowApp};
 use nac_draw::assert_picture;
@@ -131,22 +129,14 @@ fn series() {
     unit.settle();
     check(&unit, "series");
     unit.tap(500, 200);
-    #[cfg(not(feature = "video-playback"))]
-    {
-        check(&unit, "notice");
-        unit.steps(Duration::from_secs(3));
-    }
-    #[cfg(feature = "video-playback")]
-    {
-        assert_eq!(
-            unit.app.playback.screen(),
-            Some(crate::pages::playback::PlaybackScreen::Error {
-                error: crate::player::state::PlaybackError::Connection,
-            })
-        );
-        unit.tap(36, 36);
-        assert!(!unit.app.playback.is_active());
-    }
+    assert_eq!(
+        unit.app.playback.screen(),
+        Some(crate::pages::playback::PlaybackScreen::Error {
+            error: crate::player::state::PlaybackError::Connection,
+        })
+    );
+    unit.tap(36, 36);
+    assert!(!unit.app.playback.is_active());
     unit.tap(100, 100);
     unit.step();
     check(&unit, "series-loading");

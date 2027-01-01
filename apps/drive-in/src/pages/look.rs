@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use nac_app::{Align, Canvas, Color, Point, Shape, TextStyle};
 
-use super::geometry::{HEIGHT, MIDDLE, Rect};
+use super::geometry::Rect;
 use super::gesture::Gesture;
 use super::icons::Icon;
 use super::load::Gap;
@@ -165,16 +165,6 @@ pub fn retry_tapped(x: f32, gap: Gap, gesture: Gesture) -> bool {
 
 const fn retry_button(x: f32) -> Rect {
     Rect::new(x - 81.0, 300.0, 162.0, 58.0)
-}
-
-/// A short message over the lower part of any page.
-pub fn notice(canvas: &mut Canvas, text: &str) {
-    const BOX: Rect = Rect::new(MIDDLE - 180.0, HEIGHT - 86.0, 360.0, 60.0);
-    let shape = Shape::rectangle(BOX.at(), BOX.size(), 8.0);
-    canvas.fill(shape, BAR);
-    canvas.stroke(shape, 2.0, ACCENT);
-    let (x, y) = BOX.centre();
-    canvas.text(text, (x, y + 8.0), &centred(23.0, PRIMARY));
 }
 
 #[cfg(test)]

@@ -293,7 +293,6 @@ fn parse_pes_timestamp(b: &[u8]) -> Option<u64> {
 
 /// The first H.264 SPS NAL unit (type 7) in `annex_b`, without its start code and the zeros that may
 /// follow it, so that two of them can be compared.
-#[cfg(feature = "vpu")]
 pub(crate) fn annexb_sps(annex_b: &[u8]) -> Option<&[u8]> {
     let (_, nal) = scan_annexb_nals(annex_b).find(|(nal_type, _)| *nal_type == 7)?;
     let start = nal.iter().position(|b| *b != 0)? + 1;
