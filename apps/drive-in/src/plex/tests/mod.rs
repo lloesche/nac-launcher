@@ -350,6 +350,12 @@ fn shelves_seasons_and_episodes() {
     let Event::Shelves { shelves, .. } = next(&mut service) else { panic!("no shelves") };
     assert_eq!(shelves.len(), 1);
     assert_eq!((shelves[0].title.as_str(), shelves[0].items[0].kind), ("New", ItemKind::Series));
+    let call = server.calls_to("/hubs/sections/2").remove(0);
+    let fields = call.target.split('&').find_map(|part| part.strip_prefix("includeFields="));
+    let fields: Vec<_> = fields.unwrap().split(',').collect();
+    for cover in ["thumb", "parentThumb", "grandparentThumb"] {
+        assert!(fields.contains(&cover), "the server leaves out {cover}");
+    }
 
     service.send(Request::Seasons { series: "9".into() });
     let Event::Seasons { seasons, .. } = next(&mut service) else { panic!("no seasons") };

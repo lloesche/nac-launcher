@@ -59,17 +59,21 @@ pub fn shelf(entry: &Value) -> Option<Shelf> {
     (!items.is_empty()).then_some(Shelf { title, items })
 }
 
-/// Among others, "Episode 3" says little: here the series comes first.
+/// Among others, "Episode 3" and its wide still say little: here an entry has the name and the
+/// cover of its series.
 fn shelved_item(entry: &Value) -> Option<Item> {
     let mut item = item(entry)?;
-    let series = match item.kind {
-        ItemKind::Film | ItemKind::Series => None,
-        ItemKind::Season => text(entry, "parentTitle"),
-        ItemKind::Episode => text(entry, "grandparentTitle"),
+    let (series, cover) = match item.kind {
+        ItemKind::Film | ItemKind::Series => return Some(item),
+        ItemKind::Season => ("parentTitle", "parentThumb"),
+        ItemKind::Episode => ("grandparentTitle", "grandparentThumb"),
     };
-    if let Some(series) = series {
+    if let Some(series) = text(entry, series) {
         item.title = format!("{series} – {}", item.title);
         item.letter = letter(series);
+    }
+    if let Some(cover) = text(entry, cover) {
+        item.picture = Some(cover.to_owned());
     }
     Some(item)
 }
@@ -210,5 +214,29 @@ mod tests {
         assert_eq!(shelf.items.len(), 1);
         assert_eq!(shelf.items[0].title, "Lost – Pilot");
         assert_eq!(shelf.items[0].letter, 'L');
+    }
+
+    #[test]
+    fn only_on_a_shelf_episodes_and_seasons_have_the_cover_of_their_series() {
+        let episode = json!({
+            "type": "episode", "ratingKey": "1", "title": "Pilot", "thumb": "/still",
+            "parentThumb": "/season", "grandparentThumb": "/series"
+        });
+        let season = json!({
+            "type": "season", "ratingKey": "2", "title": "Season 1", "thumb": "/season",
+            "parentThumb": "/series"
+        });
+        for (entry, own) in [(episode, "/still"), (season, "/season")] {
+            assert_eq!(shelved_item(&entry).unwrap().picture.as_deref(), Some("/series"));
+            assert_eq!(item(&entry).unwrap().picture.as_deref(), Some(own));
+        }
+    }
+
+    #[test]
+    fn without_a_cover_of_the_series_an_entry_keeps_its_own() {
+        for kind in ["episode", "season"] {
+            let entry = json!({"type": kind, "ratingKey": "1", "title": "One", "thumb": "/own"});
+            assert_eq!(shelved_item(&entry).unwrap().picture.as_deref(), Some("/own"));
+        }
     }
 }

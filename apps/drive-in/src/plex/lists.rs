@@ -16,9 +16,9 @@ const ITEMS_ON_A_SHELF: usize = 20;
 
 /// All that [`item`] and [`shelf`] read, so that the server leaves out the rest, such as the plot.
 const FIELDS: &str = "includeFields=type,ratingKey,title,titleSort,year,index,childCount,leafCount,\
-    viewedLeafCount,viewCount,viewOffset,duration,thumb,parentTitle,grandparentTitle,\
-    hubIdentifier&excludeElements=Media,Part,Image,Actor,Collection,Country,Director,Genre,Guid,\
-    Label,Mood,Producer,Rating,Role,Similar,Style,Writer";
+    viewedLeafCount,viewCount,viewOffset,duration,thumb,parentTitle,parentThumb,\
+    grandparentTitle,grandparentThumb,hubIdentifier&excludeElements=Media,Part,Image,Actor,\
+    Collection,Country,Director,Genre,Guid,Label,Mood,Producer,Rating,Role,Similar,Style,Writer";
 
 pub fn run(api: &Api, desk: &Desk) {
     while let Some(task) = desk.list_task() {

@@ -178,7 +178,8 @@ pub enum ItemKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shelf {
     pub title: String,
-    /// Seasons and episodes have the name of their series in front of the title.
+    /// Seasons and episodes have the name of their series in front of the title, and the cover of
+    /// the series.
     pub items: Vec<Item>,
 }
 
