@@ -39,13 +39,20 @@ const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(150);
 /// Wall-clock limit for `status`.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Fixed hint printed after a successful `install`.
+/// Printed after [`RESTART_AFTER_INSTALL`].
 pub const CODING_HINT: &str =
-    "Note: if the Connect Apps icon stays grey, enable it with: nac-coding set BZ3=on EHT=on";
+    "If Connect Apps is still missing or grey after that: nac-coding set BZ3=on EHT=on";
 
-/// Fixed note printed after `install` or `uninstall` when `/etc/windowmanager.conf` changed.
-pub const TOP_SCREEN_NOTE: &str =
-    "Note: the top-screen priority change takes effect after the unit's next real start.";
+/// Printed after an `install` that changed `/etc/windowmanager.conf`, above all the first one. The
+/// unit reads that file only when it starts, and its own page behind Connect Apps may still wait
+/// for the original browser.
+pub const RESTART_AFTER_INSTALL: &str = "Now restart the unit: hold its phone button for \
+     10 seconds, then let go. Until then, Connect Apps can be black or grey, and apps can't use the \
+     top screen.";
+
+/// Printed after an `uninstall` that changed `/etc/windowmanager.conf`.
+pub const RESTART_AFTER_UNINSTALL: &str = "Now restart the unit to finish: hold its phone \
+     button for 10 seconds, then let go.";
 
 /// Installs or updates the embedded launcher, runtime, and bundled apps on the unit at `address`.
 pub fn install(address: &Address, out: &mut impl Write) -> Result<(), String> {
@@ -58,9 +65,9 @@ pub fn install(address: &Address, out: &mut impl Write) -> Result<(), String> {
     let (done, _) =
         run_setup(address, &format!("install {len}"), bundle.to_vec(), INSTALL_TIMEOUT, out)?;
     let _ = writeln!(out, "{}", done.message);
-    let _ = writeln!(out, "{CODING_HINT}");
     if done.wm_changed {
-        let _ = writeln!(out, "{TOP_SCREEN_NOTE}");
+        let _ = writeln!(out, "{RESTART_AFTER_INSTALL}");
+        let _ = writeln!(out, "{CODING_HINT}");
     }
     Ok(())
 }
@@ -70,7 +77,7 @@ pub fn uninstall(address: &Address, out: &mut impl Write) -> Result<(), String> 
     let (done, _) = run_setup(address, "uninstall", Vec::new(), UNINSTALL_TIMEOUT, out)?;
     let _ = writeln!(out, "{}", done.message);
     if done.wm_changed {
-        let _ = writeln!(out, "{TOP_SCREEN_NOTE}");
+        let _ = writeln!(out, "{RESTART_AFTER_UNINSTALL}");
     }
     Ok(())
 }

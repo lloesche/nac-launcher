@@ -55,6 +55,9 @@ nac-launcher-install status      # show what is installed, its version, and whet
 nac-launcher-install uninstall   # restore the original browser and remove bundled files
 ```
 
+After the first installation, restart the unit: hold its phone button for 10 seconds, then let go.
+Until then, `Connect Apps` can be black or grey, and apps can't use the top screen.
+
 `uninstall` restores `/etc/windowmanager.conf` and removes the systemd drop-in, the launcher, its
 runtime libraries, and the apps bundled with the installer. Any apps you added yourself under
 `/mnt/mmc_ovip_rw/apps/` are kept.
