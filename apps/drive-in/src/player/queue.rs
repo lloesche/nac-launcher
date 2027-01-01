@@ -13,7 +13,11 @@ use std::time::Duration;
 pub const FETCH_LOW_WATER_BYTES: usize = 3 * 1024 * 1024;
 
 pub(crate) enum PopResult {
-    Segment(Vec<u8>),
+    /// A segment and the time in the film at which it starts.
+    Segment {
+        start_ms: u64,
+        bytes: Vec<u8>,
+    },
     Empty,
     Eof,
     Stopped,
@@ -27,7 +31,7 @@ pub(crate) struct StreamQueue {
 }
 
 struct StreamQueueInner {
-    segments: VecDeque<Vec<u8>>,
+    segments: VecDeque<(u64, Vec<u8>)>,
     bytes: usize,
     eof: bool,
     buffered: bool,
@@ -65,13 +69,14 @@ impl StreamQueue {
         g.bytes < low_water && !stop.load(Ordering::Acquire)
     }
 
-    pub(crate) fn push_segment(&self, seg: Vec<u8>) {
-        if seg.is_empty() {
+    /// Queues a segment that starts at `start_ms` in the film.
+    pub(crate) fn push_segment(&self, start_ms: u64, bytes: Vec<u8>) {
+        if bytes.is_empty() {
             return;
         }
         let mut g = self.inner.lock().unwrap();
-        g.bytes += seg.len();
-        g.segments.push_back(seg);
+        g.bytes += bytes.len();
+        g.segments.push_back((start_ms, bytes));
         if g.bytes >= g.prebuf_bytes {
             g.buffered = true;
         }
@@ -118,10 +123,10 @@ impl StreamQueue {
 
     pub(crate) fn pop(&self, timeout: Duration, stop: &AtomicBool) -> PopResult {
         let mut g = self.inner.lock().unwrap();
-        if let Some(c) = g.segments.pop_front() {
-            g.bytes = g.bytes.saturating_sub(c.len());
+        if let Some((start_ms, bytes)) = g.segments.pop_front() {
+            g.bytes = g.bytes.saturating_sub(bytes.len());
             self.not_full.notify_one();
-            return PopResult::Segment(c);
+            return PopResult::Segment { start_ms, bytes };
         }
         if g.eof {
             return PopResult::Eof;
@@ -133,10 +138,10 @@ impl StreamQueue {
         if stop.load(Ordering::Acquire) {
             return PopResult::Stopped;
         }
-        if let Some(c) = g.segments.pop_front() {
-            g.bytes = g.bytes.saturating_sub(c.len());
+        if let Some((start_ms, bytes)) = g.segments.pop_front() {
+            g.bytes = g.bytes.saturating_sub(bytes.len());
             self.not_full.notify_one();
-            PopResult::Segment(c)
+            PopResult::Segment { start_ms, bytes }
         } else if g.eof {
             PopResult::Eof
         } else {

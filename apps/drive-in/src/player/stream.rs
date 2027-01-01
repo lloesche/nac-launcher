@@ -19,11 +19,18 @@ use crate::plex::api::{encoded as percent_encode, with_plex_headers};
 pub const VIDEO_RESOLUTION: &str = "800x424";
 /// Fixed target video bitrate in kbit/s (`1.2 Mbit/s`).
 pub const VIDEO_BITRATE_KBPS: u32 = 1200;
-/// Fixed AAC stereo limitation profile extra.
+/// The server needs the name of a profile that it knows, or it refuses every film: it finds none
+/// for a platform "Linux".
+const PROFILE_NAME: &str = "Generic";
+/// What to change in that profile: H.264 and AAC stereo only, in place of its own HLS formats.
 const PROFILE_EXTRA: &str = "add-transcode-target(type=videoProfile&context=streaming&protocol=hls\
-    &container=mpegts&videoCodec=h264&audioCodec=aac)\
+    &container=mpegts&videoCodec=h264&audioCodec=aac&replace=true)\
     +add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.channels&value=2)\
     +add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.bitrate&value=128)";
+
+/// Length of the pieces. The server starts a film at the beginning of one, so this is also how far
+/// a start or a jump can be off; its own choice would be 8 seconds.
+const SECONDS_PER_SEGMENT: u32 = 2;
 
 /// Timeline reporting cadence on mobile data (20 s).
 pub const TIMELINE_INTERVAL: Duration = Duration::from_secs(20);
@@ -86,18 +93,34 @@ impl TimelineState {
     }
 }
 
-/// Parsed HLS media playlist.
+/// Parsed HLS media playlist. The server always lists the whole film, wherever it starts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaPlaylist {
     pub segments: Vec<Segment>,
     pub end_list: bool,
 }
 
+impl MediaPlaylist {
+    /// The segment that holds `offset_ms`, or the last one, and the time in the film at which it
+    /// starts.
+    pub fn segment_at(&self, offset_ms: u64) -> (usize, u64) {
+        let mut start_ms = 0;
+        for (n, segment) in self.segments.iter().enumerate() {
+            let end_ms = start_ms + segment.duration_ms;
+            if offset_ms < end_ms || n + 1 == self.segments.len() {
+                return (n, start_ms);
+            }
+            start_ms = end_ms;
+        }
+        (0, 0)
+    }
+}
+
 /// One MPEG-TS segment in an HLS media playlist.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Segment {
     pub uri: String,
-    pub duration_secs: f32,
+    pub duration_ms: u64,
 }
 
 /// Errors returned by [`PlexStream`] (never contain the Plex token).
@@ -110,6 +133,16 @@ pub enum StreamError {
     Network(String),
     Playlist(String),
     Cancelled,
+}
+
+impl StreamError {
+    /// Names the request in a refusal, for the log.
+    fn refused_at(self, request: &str) -> Self {
+        match self {
+            Self::Refused(why) => Self::Refused(format!("{request}: {why}")),
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for StreamError {
@@ -172,11 +205,15 @@ impl PlexStream {
     pub fn start(&self, item: &PlayItem, offset_ms: u64) -> Result<String, StreamError> {
         let query = self.transcode_query(item, offset_ms);
         let decision_url = format!("{}/video/:/transcode/universal/decision?{query}", self.base());
-        let decision_bytes = self.get_control(&decision_url, CONTROL_TIMEOUT)?;
+        let decision_bytes = self
+            .get_control(&decision_url, CONTROL_TIMEOUT)
+            .map_err(|err| err.refused_at("decision"))?;
         check_decision_json(&decision_bytes)?;
 
         let master_url = format!("{}/video/:/transcode/universal/start.m3u8?{query}", self.base());
-        let master_bytes = self.get_control(&master_url, CONTROL_TIMEOUT)?;
+        let master_bytes = self
+            .get_control(&master_url, CONTROL_TIMEOUT)
+            .map_err(|err| err.refused_at("start"))?;
         let master_text = String::from_utf8_lossy(&master_bytes);
         let variant_rel = parse_master_playlist(&master_text)?;
         let resolved = resolve_url(&master_url, &variant_rel);
@@ -292,10 +329,11 @@ impl PlexStream {
         format!(
             "path={}&protocol=hls&directPlay=0&directStream=0&directStreamAudio=1\
              &autoAdjustQuality=0&videoResolution={}&videoBitrate={}&audioBoost=100\
-             &subtitles=burn&location=wan&offset={}&session={}",
+             &subtitles=burn&location=wan&secondsPerSegment={}&offset={}&session={}",
             percent_encode(&item.key),
             VIDEO_RESOLUTION,
             VIDEO_BITRATE_KBPS,
+            SECONDS_PER_SEGMENT,
             offset_secs,
             percent_encode(&self.session_id),
         )
@@ -323,6 +361,7 @@ impl PlexStream {
             Some(&self.target.token),
         )
         .header("Accept", "application/json")
+        .header("X-Plex-Client-Profile-Name", PROFILE_NAME)
         .header("X-Plex-Client-Profile-Extra", PROFILE_EXTRA)
         .total_timeout(timeout);
         if cancellable { req.cancel(Arc::clone(&self.stop)) } else { req }
@@ -387,7 +426,7 @@ fn parse_master_playlist(text: &str) -> Result<String, StreamError> {
 fn parse_media_playlist(text: &str, base_url: &str) -> Result<MediaPlaylist, StreamError> {
     let mut segments = Vec::new();
     let mut end_list = false;
-    let mut next_dur = 0.0f32;
+    let mut next_duration_ms = 0;
     for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -395,15 +434,16 @@ fn parse_media_playlist(text: &str, base_url: &str) -> Result<MediaPlaylist, Str
         }
         if let Some(rest) = line.strip_prefix("#EXTINF:") {
             let num = rest.split(',').next().unwrap_or("0").trim();
-            next_dur = num.parse::<f32>().unwrap_or(0.0);
+            next_duration_ms = (num.parse::<f32>().unwrap_or(0.0) * 1000.0).round() as u64;
         } else if line == "#EXT-X-ENDLIST" {
             end_list = true;
         } else if !line.starts_with('#') {
             if segments.len() >= MAX_PLAYLIST_SEGMENTS {
                 return Err(StreamError::Playlist("playlist exceeds segment limit".into()));
             }
-            segments.push(Segment { uri: resolve_url(base_url, line), duration_secs: next_dur });
-            next_dur = 0.0;
+            segments
+                .push(Segment { uri: resolve_url(base_url, line), duration_ms: next_duration_ms });
+            next_duration_ms = 0;
         }
     }
     if segments.is_empty() {
@@ -527,6 +567,7 @@ mod tests {
                 seen_bg.lock().unwrap().push(first.clone());
                 assert!(req.contains(&format!("X-Plex-Token: {SECRET_TOKEN}")));
                 assert!(req.contains("X-Plex-Device: Head unit"));
+                assert!(req.contains("X-Plex-Client-Profile-Name: Generic\r\n"));
 
                 let (status, body): (u16, Vec<u8>) = if path
                     .starts_with("/video/:/transcode/universal/decision")
@@ -611,6 +652,7 @@ mod tests {
         let reqs = srv.seen.lock().unwrap();
         assert!(reqs.iter().any(|r| r.contains("videoResolution=800x424")
             && r.contains("videoBitrate=1200")
+            && r.contains("secondsPerSegment=2")
             && r.contains("offset=30")));
         assert!(reqs.iter().any(|r| r.starts_with("POST /:/timeline?")));
         assert!(reqs.iter().any(|r| r.contains("/ping?session=sess-1")));
@@ -656,5 +698,28 @@ mod tests {
         assert!(!err_ref.to_string().contains(SECRET_TOKEN));
         srv_ref.done.store(true, Ordering::Release);
         srv_ref.handle.join().unwrap();
+
+        let srv400 =
+            spawn_fake_plex(FakeBehavior { decision_status: 400, ..FakeBehavior::default() });
+        let err400 =
+            make_stream(srv400.base_url, srv400.roots).start(&sample_item(), 0).unwrap_err();
+        assert_eq!(err400, StreamError::Refused("decision: HTTP 400".into()));
+        srv400.done.store(true, Ordering::Release);
+        srv400.handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_time_in_the_film_belongs_to_the_segment_that_holds_it() {
+        let text = "#EXTINF:2,\na.ts\n#EXTINF:2,\nb.ts\n#EXTINF:1.5,\nc.ts\n#EXT-X-ENDLIST\n";
+        let playlist = parse_media_playlist(text, "https://host/index.m3u8").unwrap();
+        for (offset_ms, want) in [
+            (0, (0, 0)),
+            (1_999, (0, 0)),
+            (2_000, (1, 2_000)),
+            (5_400, (2, 4_000)),
+            (60_000, (2, 4_000)),
+        ] {
+            assert_eq!(playlist.segment_at(offset_ms), want, "{offset_ms}");
+        }
     }
 }

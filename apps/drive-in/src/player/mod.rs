@@ -1732,15 +1732,16 @@ mod tests {
 
     #[test]
     fn restart_after_404_drops_in_flight_segment_and_reanchors_pts() {
-        // Initial stream starts at PTS ~1.4 s; segment 1 returns 404 once; restarted stream
-        // starts at PTS ~0.0 s (different base!) and must keep position_ms monotonic without
-        // replaying buffered segments twice.
-        let init_seg = make_av_ts_with_opts(12, 12, 64, 5_000_000);
-        let restart_seg = make_av_ts_with_opts(12, 12, 64, 0);
+        // The film starts with its segment 20 at PTS ~0 s; the next segment returns 404 once. The
+        // restarted stream starts at PTS ~5 s (different base!), again with segment 20, its last. So
+        // the position may go back to the start of that segment, but never past its end, and no
+        // buffered one is played twice.
+        let init_seg = make_av_ts_with_opts(12, 12, 64, 0);
+        let restart_seg = make_av_ts_with_opts(12, 12, 64, 5_000_000);
         let srv = spawn_server(ServerOpts {
-            segments: vec![init_seg; 3],
-            fail_seg1_404_once: true,
-            restart_segments: Some(vec![restart_seg]),
+            segments: vec![init_seg; 23],
+            fail_second_segment_404: true,
+            restart_segments: Some(vec![restart_seg; 21]),
             ..Default::default()
         });
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -1784,8 +1785,8 @@ mod tests {
             }
             let pos = player.position_ms();
             assert!(
-                pos + 50 >= max_pos,
-                "position_ms must not jump backwards after 404 restart ({pos} < {max_pos})"
+                (10_000..10_600).contains(&pos) && pos + 500 >= max_pos,
+                "position_ms must stay within a segment after 404 restart ({pos}, {max_pos})"
             );
             max_pos = max_pos.max(pos);
             if matches!(player.state(), PlayerState::Idle) {
@@ -1809,6 +1810,76 @@ mod tests {
         player.shutdown(Instant::now() + Duration::from_secs(2));
         srv.done.store(true, Ordering::Release);
         srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_new_server_address_in_the_middle_of_a_film_goes_on_with_the_next_segment() {
+        // The old address refuses the token from the fifth segment on, which starts at 2 s.
+        let segments: Vec<Vec<u8>> =
+            (0..6).map(|i| make_av_ts_with_opts(12, 12, 64, i * 500_000)).collect();
+        let old = spawn_server(ServerOpts {
+            segments: segments.clone(),
+            segment_status: Some((4, 401)),
+            ..Default::default()
+        });
+        let new = spawn_server(ServerOpts { segments, ..Default::default() });
+        let mut roots = old.roots.clone();
+        roots.extend(new.roots.roots.iter().cloned());
+
+        let sink_factory: SinkFactory = Arc::new(|rate, _| {
+            Ok(Box::new(RealTimeSink::new(rate, Arc::default(), Arc::default())))
+        });
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(roots),
+            fast_timing(),
+            sink_factory,
+            Arc::new(|_| Ok(None)),
+        );
+        player.on_safety(SafetyGate { safe: true, reason: None });
+        player.on_picture_visible(true);
+        let new_url = new.base_url.clone();
+        player.start(
+            PlexTarget {
+                base_url: old.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            Some(Arc::new(move |_| {
+                Some(playback::RenewedRoute { base_url: new_url.clone(), token: "tok-2".into() })
+            })),
+        );
+
+        let mut last_pos = 0;
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline && !matches!(player.state(), PlayerState::Idle) {
+            player.step();
+            if let Some(true) = player.take_sound_request() {
+                player.on_sound(SoundNotice::Playing);
+            }
+            if let PlayerState::Stopped { error: Some(e) } = player.state() {
+                panic!("the new address didn't work: {e}");
+            }
+            if !matches!(player.state(), PlayerState::Idle) {
+                let pos = player.position_ms();
+                assert!(pos >= last_pos, "went back from {last_pos} to {pos}");
+                last_pos = pos;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert!(matches!(player.state(), PlayerState::Idle), "the film never ended");
+        assert_eq!(*old.segments_asked.lock().unwrap(), [0, 1, 2, 3, 4]);
+        assert_eq!(*new.starts.lock().unwrap(), [2]);
+        assert_eq!(*new.segments_asked.lock().unwrap(), [4, 5]);
+        assert!((2_000..=3_100).contains(&last_pos), "{last_pos}");
+
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        for srv in [old, new] {
+            srv.done.store(true, Ordering::Release);
+            srv.handle.join().unwrap();
+        }
     }
 
     #[test]

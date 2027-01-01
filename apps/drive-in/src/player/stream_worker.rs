@@ -10,29 +10,56 @@ use super::queue::{FETCH_LOW_WATER_BYTES, StreamQueue};
 use super::state::{PlaybackError, SessionError};
 use super::stream::{MediaPlaylist, PlayItem, PlexStream, StreamError, TimelineState};
 
+/// Limits how long the film goes on trying while nothing new arrives, and how often it tries.
 struct OutageTracker {
     accumulated: Duration,
-    last_tick: Option<Instant>,
+    last_error: Option<Instant>,
+    retry_delay: Duration,
+    /// The last segment that the server said it doesn't have. A new session starts a little before
+    /// it, so segments that arrive again don't show that the film gets any further.
+    gone_seg: Option<usize>,
 }
 
 impl OutageTracker {
-    fn new() -> Self {
-        Self { accumulated: Duration::ZERO, last_tick: None }
-    }
-
-    /// Resets ONLY when a segment actually arrives (never on playlist success).
-    fn on_segment_ok(&mut self) {
-        self.accumulated = Duration::ZERO;
-        self.last_tick = None;
-    }
-
-    /// Advances outage duration only when not `user_paused`; returns remaining budget.
-    fn on_error(&mut self, user_paused: bool, limit: Duration) -> Duration {
-        let now = Instant::now();
-        if !user_paused && let Some(prev) = self.last_tick {
-            self.accumulated = self.accumulated.saturating_add(now.duration_since(prev));
+    fn new(retry_base: Duration) -> Self {
+        Self {
+            accumulated: Duration::ZERO,
+            last_error: None,
+            retry_delay: retry_base,
+            gone_seg: None,
         }
-        self.last_tick = Some(now);
+    }
+
+    /// Ends the outage once the film gets further (never on playlist success). Before that, only
+    /// stops the clock until the next error.
+    fn on_segment_ok(&mut self, seg: usize, retry_base: Duration) {
+        if self.gone_seg.is_none_or(|gone| seg >= gone) {
+            *self = Self::new(retry_base);
+        } else if let Some(prev) = self.last_error.take() {
+            self.accumulated += prev.elapsed();
+        }
+    }
+
+    /// Counts the time since the last error and returns the remaining budget. While `user_paused`,
+    /// the film waits for the network without a limit, but not for a server that answers "gone".
+    fn on_error(
+        &mut self,
+        err: &StreamError,
+        next_seg: Option<usize>,
+        user_paused: bool,
+        limit: Duration,
+    ) -> Duration {
+        let now = Instant::now();
+        let gone = *err == StreamError::SessionGone;
+        if gone {
+            self.gone_seg = self.gone_seg.max(next_seg);
+        }
+        if let Some(prev) = self.last_error
+            && (gone || !user_paused)
+        {
+            self.accumulated += now.duration_since(prev);
+        }
+        self.last_error = Some(now);
         limit.saturating_sub(self.accumulated)
     }
 }
@@ -72,12 +99,13 @@ pub(crate) fn run_stream_worker(
 ) {
     let mut media_url: Option<String> = None;
     let mut playlist: Option<MediaPlaylist> = None;
-    let mut next_seg = 0usize;
+    // The segment to fetch next, which starts at `current_offset_ms`. `None` until the playlist shows
+    // which one holds the offset asked for.
+    let mut next_seg: Option<usize> = None;
     let mut fetched_all = false;
     let mut last_timeline = Instant::now();
     let mut last_ping = Instant::now();
-    let mut outage = OutageTracker::new();
-    let mut retry_delay = timing.retry_base;
+    let mut outage = OutageTracker::new(timing.retry_base);
     let mut last_new_seg = Instant::now();
     let mut refreshed_401 = false;
     let mut was_user_paused = false;
@@ -101,10 +129,9 @@ pub(crate) fn run_stream_worker(
             current_offset_ms = new_offset;
             media_url = None;
             playlist = None;
-            next_seg = 0;
+            next_seg = None;
             fetched_all = false;
-            outage.on_segment_ok();
-            retry_delay = timing.retry_base;
+            outage = OutageTracker::new(timing.retry_base);
             last_new_seg = Instant::now();
             queue.clear();
         }
@@ -122,10 +149,7 @@ pub(crate) fn run_stream_worker(
         // 3. Start (or restart after seek / dropped session) with retry logic identical to segments.
         if media_url.is_none() {
             match stream.start(&item, current_offset_ms) {
-                Ok(u) => {
-                    media_url = Some(u);
-                    retry_delay = timing.retry_base;
-                }
+                Ok(u) => media_url = Some(u),
                 Err(StreamError::Cancelled) => {
                     if control.seek_request.lock().unwrap().is_some() {
                         continue;
@@ -151,7 +175,7 @@ pub(crate) fn run_stream_worker(
                     break;
                 }
                 Err(err) => {
-                    if !backoff_or_fail(&control, &mut outage, &mut retry_delay, timing, err) {
+                    if !backoff_or_fail(&control, &mut outage, next_seg, timing, err) {
                         break;
                     }
                     continue;
@@ -174,13 +198,18 @@ pub(crate) fn run_stream_worker(
         // 5. Fetch media playlist ONLY initially or when its end is reached without ENDLIST.
         let need_playlist = match playlist.as_ref() {
             None => true,
-            Some(pl) => next_seg >= pl.segments.len() && !pl.end_list,
+            Some(pl) => next_seg.is_some_and(|n| n >= pl.segments.len()) && !pl.end_list,
         };
         if need_playlist {
             let url = media_url.as_deref().unwrap();
             match stream.fetch_media_playlist(url) {
                 Ok(pl) => {
-                    if pl.segments.len() > next_seg {
+                    let next = *next_seg.get_or_insert_with(|| {
+                        let (n, start_ms) = pl.segment_at(current_offset_ms);
+                        current_offset_ms = start_ms;
+                        n
+                    });
+                    if pl.segments.len() > next {
                         last_new_seg = Instant::now();
                     }
                     playlist = Some(pl);
@@ -199,7 +228,7 @@ pub(crate) fn run_stream_worker(
                     if !backoff_or_fail(
                         &control,
                         &mut outage,
-                        &mut retry_delay,
+                        next_seg,
                         timing,
                         StreamError::SessionGone,
                     ) {
@@ -240,7 +269,7 @@ pub(crate) fn run_stream_worker(
                     break;
                 }
                 Err(err) => {
-                    if !backoff_or_fail(&control, &mut outage, &mut retry_delay, timing, err) {
+                    if !backoff_or_fail(&control, &mut outage, next_seg, timing, err) {
                         break;
                     }
                     continue;
@@ -248,15 +277,22 @@ pub(crate) fn run_stream_worker(
             }
         }
 
-        let Some(pl) = playlist.as_ref() else { continue };
-        if next_seg < pl.segments.len() {
-            let seg_uri = pl.segments[next_seg].uri.clone();
-            match stream.fetch_segment_bytes(&seg_uri) {
+        let (Some(pl), Some(next)) = (playlist.as_ref(), next_seg) else { continue };
+        if next < pl.segments.len() {
+            let segment = &pl.segments[next];
+            match stream.fetch_segment_bytes(&segment.uri) {
                 Ok(bytes) => {
-                    outage.on_segment_ok();
-                    retry_delay = timing.retry_base;
-                    queue.push_segment(bytes);
-                    next_seg += 1;
+                    // Locked until it is queued, so that after a jump the queue never gets a segment
+                    // from before it: the position would start there.
+                    let seek_request = control.seek_request.lock().unwrap();
+                    if seek_request.is_some() {
+                        continue;
+                    }
+                    queue.push_segment(current_offset_ms, bytes);
+                    drop(seek_request);
+                    outage.on_segment_ok(next, timing.retry_base);
+                    current_offset_ms += segment.duration_ms;
+                    next_seg = Some(next + 1);
                 }
                 Err(StreamError::Cancelled) => {
                     if control.seek_request.lock().unwrap().is_some() {
@@ -271,7 +307,7 @@ pub(crate) fn run_stream_worker(
                     if !backoff_or_fail(
                         &control,
                         &mut outage,
-                        &mut retry_delay,
+                        next_seg,
                         timing,
                         StreamError::SessionGone,
                     ) {
@@ -307,14 +343,19 @@ pub(crate) fn run_stream_worker(
                     break;
                 }
                 Err(err) => {
-                    if !backoff_or_fail(&control, &mut outage, &mut retry_delay, timing, err) {
+                    if !backoff_or_fail(&control, &mut outage, next_seg, timing, err) {
                         break;
                     }
                 }
             }
         } else if pl.end_list {
-            fetched_all = true;
-            queue.set_eof();
+            // Locked as above: a jump empties the queue, which wakes this thread, but doesn't end the
+            // film.
+            let seek_request = control.seek_request.lock().unwrap();
+            if seek_request.is_none() {
+                fetched_all = true;
+                queue.set_eof();
+            }
         } else if last_new_seg.elapsed() >= timing.stagnation_limit {
             control.set_error(SessionError::Fatal(
                 PlaybackError::Connection,
@@ -339,7 +380,7 @@ fn restart_session(
     current_offset_ms: &mut u64,
     media_url: &mut Option<String>,
     playlist: &mut Option<MediaPlaylist>,
-    next_seg: &mut usize,
+    next_seg: &mut Option<usize>,
     last_new_seg: &mut Instant,
 ) {
     queue.clear();
@@ -348,24 +389,25 @@ fn restart_session(
     stream.set_session_id(format!("drivein-re-{}-{}", std::process::id(), *restart_seq));
     *media_url = None;
     *playlist = None;
-    *next_seg = 0;
+    *next_seg = None;
     *last_new_seg = Instant::now();
 }
 
 fn backoff_or_fail(
     control: &SharedControl,
     outage: &mut OutageTracker,
-    retry_delay: &mut Duration,
+    next_seg: Option<usize>,
     timing: WorkerTiming,
     err: StreamError,
 ) -> bool {
-    let rem = outage.on_error(control.user_paused.load(Ordering::Acquire), timing.outage_limit);
+    let user_paused = control.user_paused.load(Ordering::Acquire);
+    let rem = outage.on_error(&err, next_seg, user_paused, timing.outage_limit);
     if rem.is_zero() {
         control.set_error(SessionError::Fatal(PlaybackError::Connection, err.to_string()));
         return false;
     }
-    control.wait_retry((*retry_delay).min(rem));
-    *retry_delay = (*retry_delay * 2).min(timing.retry_cap);
+    control.wait_retry(outage.retry_delay.min(rem));
+    outage.retry_delay = (outage.retry_delay * 2).min(timing.retry_cap);
     !control.stop.load(Ordering::Acquire)
 }
 

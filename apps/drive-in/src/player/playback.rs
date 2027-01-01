@@ -142,11 +142,10 @@ pub(crate) struct VideoOutput {
 }
 
 /// Atomic stream-discontinuity handoff (seek or 404/410 session restart) kept under one lock
-/// so the playback worker can never race a stale position update against a new seek offset.
+/// so the playback worker can never race a stale position update against a new seek.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ResetState {
     pub(crate) epoch: u64,
-    pub(crate) offset_ms: u64,
     pub(crate) wants_preview: bool,
 }
 
@@ -177,7 +176,6 @@ impl SharedControl {
         {
             let mut r = self.reset.lock().unwrap();
             r.epoch += 1;
-            r.offset_ms = offset_ms;
             r.wants_preview = true;
             self.position_ms.store(offset_ms, Ordering::Release);
         }
@@ -189,7 +187,6 @@ impl SharedControl {
             let mut r = self.reset.lock().unwrap();
             let pos = self.position_ms.load(Ordering::Acquire);
             r.epoch += 1;
-            r.offset_ms = pos;
             r.wants_preview = false;
             pos
         };
@@ -348,7 +345,7 @@ impl PlaybackSession {
                 frames: VecDeque::with_capacity(MAX_VIDEO_FRAMES),
             }),
             seek_request: Mutex::new(None),
-            reset: Mutex::new(ResetState { epoch: 0, offset_ms, wants_preview: false }),
+            reset: Mutex::new(ResetState { epoch: 0, wants_preview: false }),
             #[cfg(test)]
             preview_pcm_peak: std::sync::atomic::AtomicUsize::new(0),
             timeline_state: Mutex::new(TimelineState::Buffering),
@@ -369,7 +366,7 @@ impl PlaybackSession {
         let c2 = Arc::clone(&control);
         let playback_thread = match thread::Builder::new()
             .name("player-playback".into())
-            .spawn(move || run_playback_worker(offset_ms, timing, q2, c2, open_decoder, open_sink))
+            .spawn(move || run_playback_worker(timing, q2, c2, open_decoder, open_sink))
         {
             Ok(h) => h,
             Err(e) => {
@@ -617,6 +614,8 @@ impl CompressedVideoQueue {
 
 /// Single demux/audio/compressed-video reader feeding `<= 64 KiB` slices without dropping video.
 struct DemuxCursor {
+    /// The time in the film at which the first segment taken from the queue starts.
+    start_ms: Option<u64>,
     demux: TsDemuxer,
     aac: AacDecoder,
     packets: Vec<ElementaryPacket>,
@@ -635,6 +634,7 @@ struct DemuxCursor {
 impl DemuxCursor {
     fn new() -> Self {
         Self {
+            start_ms: None,
             demux: TsDemuxer::new(),
             aac: AacDecoder::new(),
             packets: Vec::new(),
@@ -674,8 +674,9 @@ impl DemuxCursor {
                     }
                     return Ok(None);
                 }
-                PopResult::Segment(seg) => {
-                    self.current_seg = seg;
+                PopResult::Segment { start_ms, bytes } => {
+                    self.start_ms.get_or_insert(start_ms);
+                    self.current_seg = bytes;
                     self.current_off = 0;
                     control.has_local_data.store(true, Ordering::Release);
                 }
@@ -745,7 +746,6 @@ fn map_decoder_error(err: DecoderError) -> SessionError {
 }
 
 fn run_playback_worker<S, F, D>(
-    offset_ms: u64,
     timing: WorkerTiming,
     queue: Arc<StreamQueue>,
     control: Arc<SharedControl>,
@@ -773,8 +773,10 @@ fn run_playback_worker<S, F, D>(
         }
         // Snapshot `reset.epoch` right before popping the first segment so a 404/410 restart
         // during initial startup does not cause step 2 to discard segment 0 of the new stream.
-        if !cur.has_local_data() {
-            seen_reset_epoch = control.reset_epoch();
+        let reset_epoch = control.reset_epoch();
+        if !cur.has_local_data() && reset_epoch != seen_reset_epoch {
+            seen_reset_epoch = reset_epoch;
+            cur = DemuxCursor::new();
         }
         match cur.next_slice(&queue, &control) {
             Ok(Some(_)) => {}
@@ -814,7 +816,6 @@ fn run_playback_worker<S, F, D>(
     let mut decoder: Option<Box<dyn VideoDecoder>> = None;
     let mut seek_preview_needed = false;
     let mut seek_preview_bytes: usize = 0;
-    let mut base_offset_ms = offset_ms;
     let mut first_pts_us: Option<u64> = None;
     let mut last_audio_progress = Instant::now();
 
@@ -832,7 +833,6 @@ fn run_playback_worker<S, F, D>(
             }
             cur = DemuxCursor::new();
             first_pts_us = None;
-            base_offset_ms = reset.offset_ms;
             control.has_local_data.store(false, Ordering::Release);
             seek_preview_needed = reset.wants_preview;
             seek_preview_bytes = 0;
@@ -949,7 +949,7 @@ fn run_playback_worker<S, F, D>(
                         control.publish_clock_if_epoch(
                             seen_reset_epoch,
                             sample,
-                            base_offset_ms.saturating_add(rel_ms),
+                            cur.start_ms.unwrap_or(0).saturating_add(rel_ms),
                         );
                     }
                     control.has_local_data.store(cur.has_local_data(), Ordering::Release);
@@ -1129,6 +1129,7 @@ pub(crate) mod tests {
     use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
     use super::*;
+    use crate::player::queue::FETCH_LOW_WATER_BYTES;
     use crate::player::stream::PlexTarget;
 
     pub(crate) const TONE_48K_TS: &[u8] = include_bytes!("testdata/tone_48k.ts");
@@ -1364,8 +1365,10 @@ pub(crate) mod tests {
         pub(crate) hang_on_stop: bool,
         pub(crate) require_token: Option<String>,
         pub(crate) fail_after_seg: Option<(usize, usize)>,
-        pub(crate) fail_seg1_404_once: bool,
+        pub(crate) fail_second_segment_404: bool,
         pub(crate) restart_segments: Option<Vec<Vec<u8>>>,
+        /// A segment that is always refused, and the HTTP status.
+        pub(crate) segment_status: Option<(usize, u16)>,
     }
 
     impl Default for ServerOpts {
@@ -1378,8 +1381,9 @@ pub(crate) mod tests {
                 hang_on_stop: false,
                 require_token: None,
                 fail_after_seg: None,
-                fail_seg1_404_once: false,
+                fail_second_segment_404: false,
                 restart_segments: None,
+                segment_status: None,
             }
         }
     }
@@ -1391,6 +1395,10 @@ pub(crate) mod tests {
         pub(crate) pings: Arc<AtomicUsize>,
         pub(crate) stops: Arc<AtomicUsize>,
         pub(crate) playlist_hits: Arc<AtomicUsize>,
+        /// The numbers of the segments asked for, in order.
+        pub(crate) segments_asked: Arc<Mutex<Vec<usize>>>,
+        /// The times in the film, in seconds, at which conversions were started, in order.
+        pub(crate) starts: Arc<Mutex<Vec<u64>>>,
         pub(crate) handle: JoinHandle<()>,
     }
 
@@ -1407,7 +1415,10 @@ pub(crate) mod tests {
         let stops_bg = Arc::clone(&stops);
         let playlist_hits = Arc::new(AtomicUsize::new(0));
         let pl_bg = Arc::clone(&playlist_hits);
-        let seg_hits = Arc::new(AtomicUsize::new(0));
+        let segments_asked = Arc::new(Mutex::new(Vec::new()));
+        let asked_bg = Arc::clone(&segments_asked);
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let starts_bg = Arc::clone(&starts);
         let mid_drops = Arc::new(AtomicUsize::new(0));
         let restarted = Arc::new(AtomicBool::new(false));
 
@@ -1437,6 +1448,16 @@ pub(crate) mod tests {
                     let _ = sock.flush();
                     continue;
                 }
+                // A real server finds no profile for the platform "Linux".
+                if (path.contains("/decision?") || path.contains("/start.m3u8?"))
+                    && !req.contains("X-Plex-Client-Profile-Name: Generic\r\n")
+                {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    let _ = sock.flush();
+                    continue;
+                }
                 if path.contains("/ping") {
                     pings_bg.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1456,15 +1477,31 @@ pub(crate) mod tests {
                     continue;
                 }
                 if path.ends_with(".ts") {
-                    let hit = seg_hits.fetch_add(1, Ordering::Relaxed);
                     let idx: usize = path
                         .rsplit('/')
                         .next()
                         .and_then(|s| s.strip_suffix(".ts"))
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
-                    if opts.fail_seg1_404_once
-                        && idx == 1
+                    let hit = {
+                        let mut asked = asked_bg.lock().unwrap();
+                        asked.push(idx);
+                        asked.len() - 1
+                    };
+                    if let Some((refused, status)) = opts.segment_status
+                        && idx == refused
+                    {
+                        let _ = sock.write_all(
+                            format!(
+                                "HTTP/1.1 {status} No\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        );
+                        let _ = sock.flush();
+                        continue;
+                    }
+                    if opts.fail_second_segment_404
+                        && hit == 1
                         && !restarted.swap(true, Ordering::AcqRel)
                     {
                         let _ = sock.write_all(
@@ -1513,6 +1550,8 @@ pub(crate) mod tests {
                 let body: Vec<u8> = if path.starts_with("/video/:/transcode/universal/decision") {
                     br#"{"MediaContainer":{"generalDecisionCode":1000}}"#.to_vec()
                 } else if path.starts_with("/video/:/transcode/universal/start.m3u8") {
+                    let offset = path.split("&offset=").nth(1).and_then(|s| s.split('&').next());
+                    starts_bg.lock().unwrap().push(offset.unwrap().parse().unwrap());
                     b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1328000\nbase/index.m3u8\n".to_vec()
                 } else if path.ends_with("/index.m3u8") {
                     pl_bg.fetch_add(1, Ordering::Relaxed);
@@ -1547,6 +1586,8 @@ pub(crate) mod tests {
             pings,
             stops,
             playlist_hits,
+            segments_asked,
+            starts,
             handle,
         }
     }
@@ -1586,6 +1627,191 @@ pub(crate) mod tests {
 
     pub(crate) fn sample_item() -> PlayItem {
         PlayItem { rating_key: "1".into(), key: "/library/metadata/1".into(), duration_ms: 10_000 }
+    }
+
+    /// A transport stream packet without content.
+    fn null_packet() -> Vec<u8> {
+        [&[0x47, 0x1F, 0xFF, 0x10][..], &[0xFF; 184]].concat()
+    }
+
+    /// The tone four times, filled up to 1.3 MB: three of these in the queue stop the downloads. The
+    /// player gives up after 512 KiB without sound.
+    fn big_segment() -> Vec<u8> {
+        let padding = null_packet().repeat((325_000 - TONE_48K_TS.len()) / 188);
+        [TONE_48K_TS, &padding].concat().repeat(4)
+    }
+
+    /// A session without pictures that starts at `offset_ms`.
+    fn start_session(
+        srv: &TestServer,
+        offset_ms: u64,
+        timing: WorkerTiming,
+        open_sink: impl FnOnce(u32) -> RealTimeSink + Send + 'static,
+    ) -> PlaybackSession {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let plex = make_plex(srv.base_url.clone(), srv.roots.clone(), "tok", Arc::clone(&cancel));
+        PlaybackSession::start_with_sink(
+            plex,
+            sample_item(),
+            offset_ms,
+            cancel,
+            timing,
+            None,
+            false,
+            |_| Ok(None),
+            move |rate, _| Ok(open_sink(rate)),
+        )
+        .unwrap()
+    }
+
+    /// A sink that takes sound but never plays it, so that the position stays where the film starts.
+    fn frozen_sink(rate: u32) -> RealTimeSink {
+        RealTimeSink::with_speed(rate, Arc::default(), Arc::default(), 0)
+    }
+
+    /// Lets the film play until its position is no longer the one `asked` for, and returns it.
+    fn position_once_playing(session: &PlaybackSession, asked: u64) -> u64 {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let st = session.status();
+            assert!(st.error.is_none(), "{:?}", st.error);
+            if st.audio_ready {
+                session.set_corked(false, false);
+            }
+            assert!(!st.ended, "the film ended");
+            if st.position_ms != asked {
+                return st.position_ms;
+            }
+            assert!(Instant::now() < deadline, "the film never started");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    // In these tests the segments are half a second long, so the third one holds 1.2 s and starts at
+    // 1 s.
+
+    #[test]
+    fn a_film_resumed_in_the_middle_starts_with_the_right_segment_and_time() {
+        let srv = spawn_server(ServerOpts {
+            segments: vec![TONE_48K_TS.to_vec(); 6],
+            ..Default::default()
+        });
+        let session = start_session(&srv, 1_200, fast_timing(), frozen_sink);
+
+        assert_eq!(position_once_playing(&session, 1_200), 1_000);
+        assert_eq!(srv.segments_asked.lock().unwrap()[0], 2);
+
+        drop(session);
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_jump_continues_with_the_right_segment_and_time() {
+        let srv = spawn_server(ServerOpts {
+            segments: vec![TONE_48K_TS.to_vec(); 6],
+            ..Default::default()
+        });
+        let session = start_session(&srv, 2_700, fast_timing(), frozen_sink);
+        assert_eq!(position_once_playing(&session, 2_700), 2_500);
+        assert_eq!(*srv.segments_asked.lock().unwrap(), [5]);
+
+        session.seek(1_200, "sess-2".into());
+        assert_eq!(position_once_playing(&session, 1_200), 1_000);
+        assert_eq!(srv.segments_asked.lock().unwrap()[1], 2);
+        assert_eq!(*srv.starts.lock().unwrap(), [2, 1]);
+
+        drop(session);
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_jump_before_the_first_sound_continues_with_the_right_time() {
+        // The film starts with a segment without sound, and the next one never comes.
+        let mut segments = vec![TONE_48K_TS.to_vec(); 6];
+        segments[0] = null_packet().repeat(16);
+        let srv = spawn_server(ServerOpts {
+            segments,
+            segment_status: Some((1, 404)),
+            ..Default::default()
+        });
+        let session = start_session(&srv, 0, fast_timing(), frozen_sink);
+        let deadline = Instant::now() + PATIENCE;
+        while srv.segments_asked.lock().unwrap().len() < 4 {
+            assert!(Instant::now() < deadline, "the film never started");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        session.seek(1_200, "sess-2".into());
+        assert_eq!(position_once_playing(&session, 1_200), 1_000);
+
+        drop(session);
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_jump_while_the_whole_rest_of_the_film_is_queued_doesnt_end_it() {
+        let srv =
+            spawn_server(ServerOpts { segments: vec![big_segment(); 4], ..Default::default() });
+        let session = start_session(&srv, 0, fast_timing(), frozen_sink);
+        // Paused, the player holds the first segment. The queue is full with the other three, so the
+        // end of the film isn't marked yet.
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + PATIENCE;
+        while srv.segments_asked.lock().unwrap().len() < 4
+            || session.queue.wait_below(FETCH_LOW_WATER_BYTES, Duration::ZERO, &stop)
+        {
+            assert!(Instant::now() < deadline, "the film never loaded");
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        session.seek(1_200, "sess-2".into());
+        assert_eq!(position_once_playing(&session, 1_200), 1_000);
+
+        drop(session);
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_segment_that_is_always_missing_ends_the_film_within_the_outage_budget() {
+        // While paused also when a new session starts with that very segment.
+        for (offset_ms, user_paused) in [(0, false), (0, true), (1_000, true)] {
+            let srv = spawn_server(ServerOpts {
+                segments: vec![TONE_48K_TS.to_vec(); 3],
+                segment_status: Some((2, 404)),
+                ..Default::default()
+            });
+            let timing = WorkerTiming {
+                outage_limit: Duration::from_millis(800),
+                retry_base: Duration::from_millis(5),
+                retry_cap: Duration::from_millis(400),
+                ..fast_timing()
+            };
+            let session = start_session(&srv, offset_ms, timing, frozen_sink);
+            session.set_user_paused(user_paused);
+
+            let deadline = Instant::now() + PATIENCE;
+            while Instant::now() < deadline && session.status().error.is_none() {
+                thread::sleep(Duration::from_millis(15));
+            }
+            let error = session.status().error;
+            assert!(
+                matches!(error, Some(SessionError::Fatal(PlaybackError::Connection, _))),
+                "{error:?}"
+            );
+            // The waits double from 5 ms on, so 800 ms are over after 9 tries.
+            let asked = srv.segments_asked.lock().unwrap().clone();
+            let tries = asked.iter().filter(|&&n| n == 2).count();
+            assert!((2..=9).contains(&tries), "{asked:?}");
+
+            drop(session);
+            srv.done.store(true, Ordering::Release);
+            srv.handle.join().unwrap();
+        }
     }
 
     #[test]
@@ -1688,17 +1914,8 @@ pub(crate) mod tests {
 
     #[test]
     fn large_over_1mib_segments_during_pause_still_send_pings_and_stay_under_15mib() {
-        let mut big_seg = TONE_48K_TS.to_vec();
-        let pad_pkts = (1_300_000 - big_seg.len()) / 188;
-        for _ in 0..pad_pkts {
-            let mut pkt = [0xFFu8; 188];
-            pkt[0] = 0x47;
-            pkt[1] = 0x1F;
-            pkt[2] = 0xFF;
-            pkt[3] = 0x10;
-            big_seg.extend_from_slice(&pkt);
-        }
-        let srv = spawn_server(ServerOpts { segments: vec![big_seg; 6], ..Default::default() });
+        let srv =
+            spawn_server(ServerOpts { segments: vec![big_segment(); 6], ..Default::default() });
         let cancel = Arc::new(AtomicBool::new(false));
         let plex = make_plex(srv.base_url.clone(), srv.roots.clone(), "tok", Arc::clone(&cancel));
         let recorded = Arc::new(Mutex::new(Vec::new()));
