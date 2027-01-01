@@ -9,8 +9,6 @@ use nac_draw::Nv12Frame;
 pub enum DecoderError {
     Decode(String),
     Unsupported(String),
-    /// Video hardware is already held by another process (e.g. CarPlay or unit media player).
-    Busy(String),
     /// Hardware decoder library is missing or failed to initialize.
     Unavailable(String),
 }
@@ -20,7 +18,6 @@ impl fmt::Display for DecoderError {
         match self {
             Self::Decode(msg) => write!(f, "video decode failed: {msg}"),
             Self::Unsupported(msg) => write!(f, "video stream unsupported: {msg}"),
-            Self::Busy(msg) => write!(f, "video hardware busy: {msg}"),
             Self::Unavailable(msg) => write!(f, "video decoder unavailable: {msg}"),
         }
     }

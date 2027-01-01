@@ -12,8 +12,6 @@
 pub mod chip;
 pub mod ffi;
 
-use std::fs;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
@@ -51,41 +49,6 @@ const TARGET_H: u32 = 424;
 /// of 16 pixels, and one macroblock more.
 const MAX_PIC_W: u32 = align_up(TARGET_W, 16) + 16;
 const MAX_PIC_H: u32 = align_up(TARGET_H, 16) + 16;
-
-/// Returns `true` if `dev_path` exists and any process other than `self_pid` has an open fd to it.
-///
-/// If `dev_path` does not exist (such as on an emulated unit without `/dev/mxc_vpu`), returns
-/// `false` so software-VPU testing proceeds normally. If `proc_root` can't be read, nobody knows, and
-/// the device counts as busy.
-pub fn is_mxc_vpu_busy_in(dev_path: &Path, proc_root: &Path, self_pid: u32) -> bool {
-    if !dev_path.exists() {
-        return false;
-    }
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return true;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-        let fd_dir = entry.path().join("fd");
-        let Ok(fds) = fs::read_dir(fd_dir) else {
-            continue;
-        };
-        for fd in fds.flatten() {
-            if let Ok(target) = fs::read_link(fd.path())
-                && target == dev_path
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 /// Hardware H.264 decoder backed by `libvpu.so.4` (or a mock [`VpuOps`] in host tests).
 pub struct VpuDecoder<O: VpuOps> {
@@ -134,16 +97,12 @@ pub fn open(stop: &AtomicBool) -> Result<Box<dyn VideoDecoder>, DecoderError> {
 }
 
 impl<O: VpuOps> VpuDecoder<O> {
-    /// Creates a [`VpuDecoder`] over `ops`, checking device occupancy, blocking termination
-    /// signals on the decode thread, calling `vpu_Init`, allocating bitstream/PS/slice buffers,
-    /// and calling `vpu_DecOpen`.
+    /// Creates a [`VpuDecoder`] over `ops`, blocking termination signals on the decode thread,
+    /// calling `vpu_Init`, allocating bitstream/PS/slice buffers, and calling `vpu_DecOpen`.
     pub fn with_ops(ops: O, claim: Claim, hang_timeout: Duration) -> Result<Self, DecoderError> {
         // Touch sentinel so it is retained when the `vpu` feature is enabled.
         std::hint::black_box(VPU_DECODER_SENTINEL[0]);
 
-        if ops.is_device_busy() {
-            return Err(DecoderError::Busy("video hardware is in use by another process".into()));
-        }
         ops.block_term_signals();
 
         let mut dec = Self {
@@ -613,7 +572,6 @@ mod tests {
     #[derive(Default)]
     struct MockState {
         calls: Vec<String>,
-        device_busy: bool,
         init_rc: i32,
         dec_open_rc: i32,
         close_rc: i32,
@@ -696,12 +654,6 @@ mod tests {
     }
 
     impl VpuOps for MockVpu {
-        fn is_device_busy(&self) -> bool {
-            let mut s = self.0.lock().unwrap();
-            s.calls.push("is_device_busy".into());
-            s.device_busy
-        }
-
         fn block_term_signals(&self) {
             self.0.lock().unwrap().calls.push("block_term_signals".into());
         }
@@ -981,16 +933,6 @@ mod tests {
     }
 
     #[test]
-    fn busy_device_refuses_before_vpu_init() {
-        let mock = MockVpu::new();
-        mock.0.lock().unwrap().device_busy = true;
-        let err = mock.open().err().unwrap();
-        assert!(matches!(err, DecoderError::Busy(_)));
-        let s = mock.0.lock().unwrap();
-        assert!(!s.calls.contains(&"vpu_Init".into()), "must not call vpu_Init when device busy");
-    }
-
-    #[test]
     fn hang_timeout_runs_update_zero_and_sw_reset_without_get_output_info() {
         let mock = MockVpu::new();
         mock.0.lock().unwrap().hang_forever = true;
@@ -1150,48 +1092,5 @@ mod tests {
         let s = mock.0.lock().unwrap();
         let clr_count = s.calls.iter().filter(|c| *c == "vpu_DecClrDispFlag(0)").count();
         assert_eq!(clr_count, 2, "slot 0 must be cleared both at register and after skipped frame");
-    }
-
-    #[test]
-    fn missing_mxc_vpu_device_is_not_busy() {
-        assert!(!is_mxc_vpu_busy_in(
-            Path::new("/nonexistent/mxc_vpu_for_test"),
-            Path::new("/nonexistent/proc"),
-            1
-        ));
-    }
-
-    /// A link that an account without special rights can also make on Windows.
-    fn link(target: &Path, link: &Path) {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target, link).unwrap();
-        #[cfg(windows)]
-        assert!(
-            std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                // `mklink` takes a path's forward slashes for options.
-                .args([link, target].map(|path| path.components().collect::<std::path::PathBuf>()))
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
-
-    #[test]
-    fn another_process_with_the_device_open_makes_it_busy() {
-        let root = std::env::temp_dir().join(format!("nac-video-proc-{}", std::process::id()));
-        let (dev, proc) = (root.join("mxc_vpu"), root.join("proc"));
-        for dir in ["mxc_vpu", "other", "proc/self", "proc/10/fd", "proc/20/fd"] {
-            fs::create_dir_all(root.join(dir)).unwrap();
-        }
-        link(&dev, &proc.join("10/fd/3"));
-        link(&root.join("other"), &proc.join("20/fd/3"));
-        assert!(!is_mxc_vpu_busy_in(&dev, &proc, 10), "only this process has it open");
-        assert!(is_mxc_vpu_busy_in(&dev, &root.join("missing"), 10), "nobody knows");
-
-        link(&dev, &proc.join("20/fd/4"));
-        assert!(is_mxc_vpu_busy_in(&dev, &proc, 10));
-        fs::remove_dir_all(root).unwrap();
     }
 }

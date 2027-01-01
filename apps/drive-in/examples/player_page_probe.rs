@@ -2,8 +2,8 @@
 //! and `PatternDecoder` (`--features test-decoder`) inside `nac_app::gles_window`.
 //!
 //! Starts on a single library tile; tapping it opens the real playback controls page so live tests
-//! can exercise every touch interaction: start, hide, pause, resume, tap-seek, drag-seek, real
-//! CAN brake release (`parked-only`), brake re-engage (`resume` on black), and Back.
+//! can exercise every touch interaction: start, hide, pause, resume, tap-seek, drag-seek, and
+//! Back.
 
 #[cfg(all(unix, feature = "video-playback"))]
 fn main() -> std::process::ExitCode {
@@ -156,8 +156,8 @@ fn main() -> std::process::ExitCode {
     }
 
     impl WindowApp for PageProbeApp {
-        fn update(&mut self, car: &Car, window: Window, elapsed: Duration) -> WindowAction {
-            let ended = self.playback.update(car, window, elapsed);
+        fn update(&mut self, _car: &Car, window: Window, elapsed: Duration) -> WindowAction {
+            let ended = self.playback.update(window, elapsed);
             if self.playback.is_active() && self.last_metrics.elapsed() >= Duration::from_secs(5) {
                 self.last_metrics = std::time::Instant::now();
                 self.log_metrics("tick");

@@ -16,7 +16,6 @@ weren't there, whatever goes wrong in it.
 - The system partition gets one new file, the drop-in, and two exchanged numbers in the window
   manager's settings. Everything else is on the eMMC. No regular writes
   to the NAND, and few to the eMMC: logs and state that may be lost go to RAM.
-- Video plays only while the car stands with the parking brake on.
 
 ## Code
 - Rust. Programs for the unit are static (`armv7-unknown-linux-musleabihf`) wherever they can be.

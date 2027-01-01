@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nac_app::{Car, SoundNotice, Window, WindowApp};
+use nac_app::{SoundNotice, Window, WindowApp};
 use nac_http::{Clock, Config};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -16,7 +16,7 @@ use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use super::super::Page;
 use super::super::playback::PlaybackScreen;
-use super::{STEP, Unit};
+use super::Unit;
 use crate::player::playback::tests::{PATIENCE, RealTimeSink, TONE_48K_TS, fast_timing};
 use crate::player::playback::{RenewedRoute, TokenRefresher};
 use crate::player::state::PlaybackError;
@@ -30,13 +30,6 @@ impl Clock for CertValidClock {
         let min = UNIX_EPOCH + Duration::from_secs(nac_http::MIN_VALID_UNIX_SECS + 86_400);
         SystemTime::now().max(min)
     }
-}
-
-fn parked_car() -> Car {
-    Car::unknown()
-        .with(nac_app::signal::IGNITION, true)
-        .with(nac_app::signal::SPEED_KMH, 0.0)
-        .with(nac_app::signal::PARKING_BRAKE, true)
 }
 
 fn ts_pkt(pid: u16, pusi: bool, cc: u8, payload: &[u8]) -> [u8; 188] {
@@ -234,14 +227,14 @@ impl Drop for MiniPlex {
     }
 }
 
-fn step_parked(unit: &mut Unit, car: &Car) {
-    unit.app.update(car, unit.window, STEP);
+fn step(unit: &mut Unit) {
+    unit.step();
     if unit.app.take_sound_request() == Some(true) {
         unit.app.sound(SoundNotice::Playing);
     }
 }
 
-fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefresher>) -> (Unit, Car) {
+fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefresher>) -> Unit {
     let mut unit = Unit::at_home();
     let player = crate::player::Player::with_factories(
         srv.http_cfg.clone(),
@@ -266,19 +259,18 @@ fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefreshe
         http: srv.http_cfg.clone(),
         refresh: refresher,
     });
-    let car = parked_car();
     // Open the first series on Recommended (130, 150); episodes sit at (500, 200).
     unit.tap(130, 150);
     unit.settle();
-    step_parked(&mut unit, &car);
+    step(&mut unit);
     unit.sent();
-    (unit, car)
+    unit
 }
 
-fn wait_until(unit: &mut Unit, car: &Car, pred: impl Fn(&Unit) -> bool) -> bool {
+fn wait_until(unit: &mut Unit, pred: impl Fn(&Unit) -> bool) -> bool {
     let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
-        step_parked(unit, car);
+        step(unit);
         if pred(unit) {
             return true;
         }
@@ -290,14 +282,14 @@ fn wait_until(unit: &mut Unit, car: &Car, pred: impl Fn(&Unit) -> bool) -> bool 
 #[test]
 fn drive_in_open_and_back_refreshes_library() {
     let srv = MiniPlex::start(LONG_FILM, None);
-    let (mut unit, car) = unit_with_server(&srv, "tok", None);
+    let mut unit = unit_with_server(&srv, "tok", None);
 
     // Tap first film in the Library grid.
     unit.tap(500, 200);
     assert!(unit.app.playback.is_active(), "tapping a film must open playback");
 
     assert!(
-        wait_until(&mut unit, &car, |u| {
+        wait_until(&mut unit, |u| {
             matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
         }),
         "film should reach playing Controls, got {:?}",
@@ -308,7 +300,7 @@ fn drive_in_open_and_back_refreshes_library() {
     unit.sent();
     unit.tap(36, 36);
     assert!(!unit.app.playback.is_active(), "Back must close playback");
-    step_parked(&mut unit, &car);
+    step(&mut unit);
     let sent = unit.sent();
     assert!(
         sent.iter().any(|r| {
@@ -328,17 +320,17 @@ fn drive_in_open_and_back_refreshes_library() {
 #[test]
 fn drive_in_end_of_film_returns_to_library() {
     let srv = MiniPlex::start(1, None);
-    let (mut unit, car) = unit_with_server(&srv, "tok", None);
+    let mut unit = unit_with_server(&srv, "tok", None);
 
     unit.tap(500, 200);
     assert!(unit.app.playback.is_active());
 
     assert!(
-        wait_until(&mut unit, &car, |u| !u.app.playback.is_active()),
+        wait_until(&mut unit, |u| !u.app.playback.is_active()),
         "short 1-segment film must reach EOF and return to library, screen={:?}",
         unit.app.playback.screen()
     );
-    step_parked(&mut unit, &car);
+    step(&mut unit);
     let sent = unit.sent();
     assert!(
         sent.iter().any(|r| {
@@ -358,18 +350,18 @@ fn drive_in_end_of_film_returns_to_library() {
 #[test]
 fn drive_in_covered_window_pauses_picture_and_resumes_when_uncovered() {
     let srv = MiniPlex::start(LONG_FILM, None);
-    let (mut unit, car) = unit_with_server(&srv, "tok", None);
+    let mut unit = unit_with_server(&srv, "tok", None);
 
     unit.tap(500, 200);
     assert!(
-        wait_until(&mut unit, &car, |u| u.app.video_frame().is_some()),
+        wait_until(&mut unit, |u| u.app.video_frame().is_some()),
         "playing film must produce a video frame"
     );
 
     // Covering the window turns picture off while keeping playback active.
     unit.window = Window::Covered;
     assert!(
-        wait_until(&mut unit, &car, |u| u.app.video_frame().is_none()),
+        wait_until(&mut unit, |u| u.app.video_frame().is_none()),
         "covered window must stop returning video frames"
     );
     assert!(unit.app.playback.is_active(), "covered window must keep playback active");
@@ -377,7 +369,7 @@ fn drive_in_covered_window_pauses_picture_and_resumes_when_uncovered() {
     // Uncovering restores picture.
     unit.window = Window::Open;
     assert!(
-        wait_until(&mut unit, &car, |u| u.app.video_frame().is_some()),
+        wait_until(&mut unit, |u| u.app.video_frame().is_some()),
         "uncovering window must restore video frames (active={}, screen={:?})",
         unit.app.playback.is_active(),
         unit.app.playback.screen()
@@ -396,11 +388,11 @@ fn drive_in_401_renews_token_without_unlinking() {
         Some(RenewedRoute { base_url: base_url.clone(), token: "fresh-token".into() })
     });
 
-    let (mut unit, car) = unit_with_server(&srv, "stale-token", Some(refresher));
+    let mut unit = unit_with_server(&srv, "stale-token", Some(refresher));
     unit.tap(500, 200);
 
     assert!(
-        wait_until(&mut unit, &car, |u| {
+        wait_until(&mut unit, |u| {
             matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
         }),
         "401 with working refresher must renew token and play, got {:?}",
@@ -415,11 +407,11 @@ fn drive_in_401_renews_token_without_unlinking() {
 fn drive_in_401_without_renewal_shows_error_and_stays_linked() {
     let srv = MiniPlex::start(LONG_FILM, Some("other-token"));
     let refresher: TokenRefresher = Arc::new(|_cancel| None);
-    let (mut unit, car) = unit_with_server(&srv, "stale-token", Some(refresher));
+    let mut unit = unit_with_server(&srv, "stale-token", Some(refresher));
     unit.tap(500, 200);
 
     assert!(
-        wait_until(&mut unit, &car, |u| {
+        wait_until(&mut unit, |u| {
             matches!(
                 u.app.playback.screen(),
                 Some(PlaybackScreen::Error { error: PlaybackError::ServerRefused })

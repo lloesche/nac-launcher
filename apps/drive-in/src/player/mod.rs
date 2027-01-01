@@ -23,7 +23,7 @@ use nac_video::decoder::{DecoderError, VideoDecoder};
 use av_sync::SyncDecision;
 use playback::{AudioSink, PlaybackSession, StoppingSession, TokenRefresher, WorkerTiming};
 use state::{
-    PlaybackError, PlayerEffect, PlayerEvent, PlayerMachine, PlayerState, SafetyGate, SessionError,
+    PlaybackError, PlayerEffect, PlayerEvent, PlayerMachine, PlayerState, SessionError,
     SessionStatus, SoundStatus,
 };
 use stream::{PlayItem, PlexStream, PlexTarget};
@@ -140,7 +140,7 @@ pub struct Player {
     item: Option<PlayItem>,
     refresh_token: Option<TokenRefresher>,
     /// Single retained picture; what is actually shown is derived on every step from
-    /// `(state, gate.safe, picture_visible)`.
+    /// `(state, picture_visible)`.
     current_frame: Option<Nv12Frame>,
     displayed_pts_us: Option<u64>,
     picture_visible: bool,
@@ -212,12 +212,9 @@ impl Player {
     }
 
     /// Derived picture to present right now:
-    /// unsafe gate -> `None`; not visible -> `None`; `Idle` -> `None`; else `current_frame`.
+    /// not visible -> `None`; `Idle` -> `None`; else `current_frame`.
     pub fn current_video_frame(&self) -> Option<&Nv12Frame> {
-        if !self.machine.gate().safe
-            || !self.picture_visible
-            || matches!(self.machine.state(), PlayerState::Idle)
-        {
+        if !self.picture_visible || matches!(self.machine.state(), PlayerState::Idle) {
             return None;
         }
         self.current_frame.as_ref()
@@ -303,14 +300,8 @@ impl Player {
         self.sync_decode_video();
     }
 
-    pub fn on_safety(&mut self, gate: SafetyGate) {
-        let fx = self.machine.handle(PlayerEvent::Safety(gate));
-        self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
-        self.sync_decode_video();
-    }
-
     /// Single visibility input (`Window::Open` = `true`, `Covered` / `Closed` = `false`).
-    /// Decoding depends ONLY on visibility (and safety + Active), NOT on `runs()`.
+    /// Decoding depends ONLY on visibility (and Active), NOT on `runs()`.
     /// On uncovering while active and not user-paused (playing, loading, or paused by a call),
     /// drops any pre-cover picture so an old frame is never shown while waiting for a fresh one.
     pub fn on_picture_visible(&mut self, visible: bool) {
@@ -373,9 +364,7 @@ impl Player {
     }
 
     fn want_decode_video(&self) -> bool {
-        matches!(self.machine.state(), PlayerState::Active(_))
-            && self.picture_visible
-            && self.machine.gate().safe
+        matches!(self.machine.state(), PlayerState::Active(_)) && self.picture_visible
     }
 
     fn sync_decode_video(&self) {
@@ -386,7 +375,7 @@ impl Player {
     }
 
     fn pace_video_frame(&mut self) {
-        if !self.picture_visible || !self.machine.gate().safe {
+        if !self.picture_visible {
             return;
         }
         let Some(session) = self.current.as_ref() else {
@@ -694,7 +683,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         let deadline = Instant::now() + PATIENCE;
         let mut last_id = None;
@@ -759,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn radio_cover_then_lost_keeps_still_and_brake_blanks_real_picture() {
+    fn radio_cover_then_lost_keeps_still() {
         let av_ts = make_av_ts(12);
         let srv = spawn_server(ServerOpts { segments: vec![av_ts; 80], ..Default::default() });
         let recorded = Arc::new(Mutex::new(Vec::new()));
@@ -790,7 +778,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -823,10 +810,6 @@ mod tests {
             player.current_video_frame().is_some(),
             "still must return after radio cover + LOST"
         );
-
-        // Brake release blanks the REAL picture immediately (0 ms).
-        player.on_safety(SafetyGate { safe: false, reason: Some("parking brake released") });
-        assert!(player.current_video_frame().is_none(), "brake release must blank immediately");
 
         player.shutdown(Instant::now() + Duration::from_secs(2));
         srv.done.store(true, Ordering::Release);
@@ -952,7 +935,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1027,7 +1009,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1130,7 +1111,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1200,7 +1180,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1268,7 +1247,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1370,7 +1348,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1466,7 +1443,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1535,7 +1511,6 @@ mod tests {
             sf2,
             df2,
         );
-        p2.on_safety(SafetyGate { safe: true, reason: None });
         p2.on_picture_visible(true);
         p2.start(
             PlexTarget {
@@ -1598,7 +1573,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.start(
             PlexTarget {
                 base_url: srv.base_url.clone(),
@@ -1684,7 +1658,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.start(
             PlexTarget {
                 base_url: srv.base_url.clone(),
@@ -1763,7 +1736,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {
@@ -1835,7 +1807,6 @@ mod tests {
             sink_factory,
             Arc::new(|_| Ok(None)),
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         let new_url = new.base_url.clone();
         player.start(
@@ -1934,7 +1905,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
 
         let mut run_once = || -> u64 {
@@ -1974,53 +1944,47 @@ mod tests {
     }
 
     #[test]
-    fn decoder_busy_and_unavailable_end_in_typed_error_pages() {
+    fn unavailable_decoder_ends_on_the_error_page() {
         let srv = spawn_server(ServerOpts { segments: vec![make_av_ts(8)], ..Default::default() });
-        let cases: [(DecoderError, PlaybackError); 2] = [
-            (DecoderError::Busy("video hardware in use".into()), PlaybackError::VideoBusy),
-            (DecoderError::Unavailable("missing libvpu.so.4".into()), PlaybackError::Other),
-        ];
-        for (dec_err, expected) in cases {
-            let sink_factory: SinkFactory = Arc::new(|rate, _| {
-                Ok(Box::new(RealTimeSink::new(
-                    rate,
-                    Arc::new(Mutex::new(Vec::new())),
-                    Arc::new(AtomicBool::new(false)),
-                )))
-            });
-            let dec_factory: DecoderFactory = Arc::new(move |_| Err(dec_err.clone()));
-            let mut player = Player::with_factories(
-                Config::default().with_root_store(srv.roots.clone()),
-                fast_timing(),
-                sink_factory,
-                dec_factory,
-            );
-            player.on_safety(SafetyGate { safe: true, reason: None });
-            player.on_picture_visible(true);
-            player.start(
-                PlexTarget {
-                    base_url: srv.base_url.clone(),
-                    token: "tok".into(),
-                    client_id: "cid".into(),
-                },
-                sample_item(),
-                0,
-                None,
-            );
-            let dl = Instant::now() + PATIENCE;
-            while Instant::now() < dl {
-                player.step();
-                if let Some(true) = player.take_sound_request() {
-                    player.on_sound(SoundNotice::Playing);
-                }
-                if matches!(player.state(), PlayerState::Stopped { error: Some(_) }) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(10));
+        let sink_factory: SinkFactory = Arc::new(|rate, _| {
+            Ok(Box::new(RealTimeSink::new(
+                rate,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(AtomicBool::new(false)),
+            )))
+        });
+        let dec_factory: DecoderFactory =
+            Arc::new(|_| Err(DecoderError::Unavailable("missing libvpu.so.4".into())));
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            fast_timing(),
+            sink_factory,
+            dec_factory,
+        );
+        player.on_picture_visible(true);
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+        let dl = Instant::now() + PATIENCE;
+        while Instant::now() < dl {
+            player.step();
+            if let Some(true) = player.take_sound_request() {
+                player.on_sound(SoundNotice::Playing);
             }
-            assert_eq!(player.state(), &PlayerState::Stopped { error: Some(expected) });
-            player.shutdown(Instant::now() + Duration::from_secs(2));
+            if matches!(player.state(), PlayerState::Stopped { error: Some(_) }) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
         }
+        assert_eq!(player.state(), &PlayerState::Stopped { error: Some(PlaybackError::Other) });
+        player.shutdown(Instant::now() + Duration::from_secs(2));
         srv.done.store(true, Ordering::Release);
         srv.handle.join().unwrap();
     }
@@ -2097,7 +2061,6 @@ mod tests {
             sink_factory,
             dec_factory,
         );
-        player.on_safety(SafetyGate { safe: true, reason: None });
         player.on_picture_visible(true);
         player.start(
             PlexTarget {

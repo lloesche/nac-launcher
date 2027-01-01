@@ -1,8 +1,7 @@
 //! Live integration test for Drive-in's full player (picture + sound + `gles_window` +
 //! `PatternDecoder` behind `--features test-decoder`) on a fresh emulated head unit.
 //!
-//! Uses real CAN signals (`SafetyGate::read(car)` via `TestUnit::set_car`) and real
-//! `IWebPageWindow.setVisible` (`COVERED 1` / `COVERED 0`), verifying by `Screen::Touch`
+//! Uses real `IWebPageWindow.setVisible` (`COVERED 1` / `COVERED 0`), verifying by `Screen::Touch`
 //! screenshots, recorded PulseAudio monitor PCM, and `SYNC_LOG` assertions:
 //! 1. Pattern with 4 coloured edges + asserted `SYNC_LOG` (advancing PTS + `|delta_ms| <= 150 ms`)
 //!    + recorded audio.
@@ -10,9 +9,8 @@
 //! 3. Real cover / uncover (`setVisible false/true` -> `COVERED 1`/`0`): picture clears while
 //!    sound continues, returns on keyframe.
 //! 4. Call interruption (`call`): pauses audio and resumes with non-zero recorded PCM.
-//! 5. Real CAN brake release while actively playing: measures ms to black, `gain[0] == 0`.
-//! 6. Radio preemption (`Connect(1, 1)`): `SOUND LOST`, last still stays on screen.
-//! 7. Covered brake release -> uncover: screen is ALREADY black with zero flash of old film.
+//! 5. Radio preemption (`Connect(1, 1)`): `SOUND LOST`, last still stays on screen.
+//! 6. Resume (`resume`): sound and picture come back.
 //!
 //! ```text
 //! NACTWIN_TEST_MACHINE=... \
@@ -33,9 +31,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use common::install_launcher;
-use nac_testbed::{
-    DrivingState, DrivingTelemetry, Gear, Ignition, Options, Picture, Screen, TestUnit,
-};
+use nac_testbed::{Options, Picture, Screen, TestUnit};
 
 fn required_file(var: &str) -> Vec<u8> {
     let path = env::var_os(var)
@@ -66,20 +62,6 @@ fn set_portal_visible(unit: &TestUnit, visible: bool) {
         )
         .expect("setVisible");
     assert_eq!(out.exit_code, 0, "setVisible({v}) failed: {}", out.stdout);
-}
-
-fn set_parked_brake(unit: &TestUnit, handbrake: bool) {
-    unit.set_car(|car| {
-        car.set_ignition(Ignition::On);
-        car.set_driving(DrivingState {
-            speed: 0,
-            gear: Gear::Neutral,
-            handbrake,
-            odometer: 123_450,
-            telemetry: DrivingTelemetry::default(),
-        });
-    })
-    .expect("set_car handbrake");
 }
 
 fn is_launcher_bg(pic: &Picture) -> bool {
@@ -149,16 +131,6 @@ echo "recorded [{label}] from $MON: total=${{BYTES}}B nonzero=${{NONZERO}}B"
     });
     eprintln!("{}", out.stdout.trim());
     assert_eq!(out.exit_code, 0, "audio check [{label}] failed:\n{}", out.stdout);
-}
-
-fn assert_gain_zero(unit: &TestUnit, label: &str) {
-    unit.wait_until(Duration::from_secs(10), Duration::from_millis(200), |u| {
-        let gain =
-            u.exec("cat /sys/module/snd_imxesai_sdmamux/parameters/gain", Duration::from_secs(10))?;
-        let g0: i32 = gain.stdout.split_whitespace().next().unwrap_or("1").parse().unwrap_or(1);
-        Ok((g0 == 0).then_some(gain.stdout.trim().to_owned()))
-    })
-    .unwrap_or_else(|e| panic!("gain[0] did not reach 0 ({label}): {e:?}"));
 }
 
 fn assert_sync_logs(unit: &TestUnit) {
@@ -283,9 +255,6 @@ sync"#,
     })
     .expect("window.sock ready");
 
-    // Real CAN state: ignition on, standing still, parking brake engaged.
-    set_parked_brake(unit, true);
-
     let mut shown = false;
     for _ in 0..8 {
         open_connect_apps(unit);
@@ -361,25 +330,8 @@ fn player_picture_and_sound_on_unit() {
     std::thread::sleep(Duration::from_secs(2));
     verify_recorded_audio(&unit, "after-call");
 
-    // 5. Real CAN brake release while film is ACTIVELY playing -> measure ms to black + gain[0]==0.
-    eprintln!("=== 5. Real CAN brake release while actively playing -> measure ms to black ===");
-    let t0 = Instant::now();
-    set_parked_brake(&unit, false);
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(15), is_blanked)
-        .expect("screen did not blank after real CAN brake release");
-    let blank_ms = t0.elapsed().as_millis();
-    eprintln!("real CAN brake release while playing -> black screen in {blank_ms} ms");
-    assert_gain_zero(&unit, "after-active-brake-release");
-
-    // 6. Re-engage brake + Resume -> Radio preemption -> SOUND LOST, last still stays visible.
-    eprintln!("=== 6. Re-engage brake + resume -> radio preemption -> still stays visible ===");
-    set_parked_brake(&unit, true);
-    std::thread::sleep(Duration::from_secs(2));
-    unit.exec("touch /tmp/player-pic/ctrl/resume", Duration::from_secs(10)).unwrap();
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(30), has_pattern_edges)
-        .expect("pattern did not return after resume");
-    unit.exec("rm -f /tmp/player-pic/ctrl/resume", Duration::from_secs(10)).unwrap();
-
+    // 5. Radio preemption -> SOUND LOST, last still stays visible.
+    eprintln!("=== 5. Radio preemption -> still stays visible ===");
     unit.exec(
         "dbus-send --system --print-reply --dest=com.contiautomotive.Multimedia.AudioManager \
          /com/contiautomotive/Multimedia/AudioManager \
@@ -392,38 +344,22 @@ fn player_picture_and_sound_on_unit() {
         Picture::from_png(unit.screenshot(Screen::Touch).expect("screenshot after radio")).unwrap();
     assert!(has_pattern_edges(&still_pic), "last still must stay on screen after SOUND LOST");
 
-    // 7. Film playing -> real cover (COVERED 1) -> real brake release while covered -> uncover ->
-    //    screen must ALREADY be black with zero flash of old film picture.
-    eprintln!("=== 7. Playing -> real cover -> real brake release while covered -> uncover ===");
+    // 6. Resume -> sound and picture are back.
+    eprintln!("=== 6. Resume after the radio ===");
     unit.exec("touch /tmp/player-pic/ctrl/resume", Duration::from_secs(10)).unwrap();
-    // Wait until AudioManager routes SRC_INTERNET_STEREO (gain[0] > 0) — the Step 6 still already
-    // satisfies `has_pattern_edges`, so we must verify sound is actually live before covering!
+    // Wait until AudioManager routes SRC_INTERNET_STEREO (gain[0] > 0) — the still of step 5 already
+    // satisfies `has_pattern_edges`, so the sound has to be checked first.
     unit.wait_until(Duration::from_secs(20), Duration::from_millis(250), |u| {
         let gain =
             u.exec("cat /sys/module/snd_imxesai_sdmamux/parameters/gain", Duration::from_secs(10))?;
         let g0: i32 = gain.stdout.split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
         Ok((g0 > 0).then_some(()))
     })
-    .expect("sound did not resume (gain[0] stayed 0) before step 7");
+    .expect("sound did not resume (gain[0] stayed 0)");
     unit.wait_for_picture(Screen::Touch, Duration::from_secs(30), has_pattern_edges)
-        .expect("pattern did not return before covered-brake test");
+        .expect("pattern did not return after resume");
     unit.exec("rm -f /tmp/player-pic/ctrl/resume", Duration::from_secs(10)).unwrap();
-    verify_recorded_audio(&unit, "before-covered-brake");
-
-    set_portal_visible(&unit, false);
-    std::thread::sleep(Duration::from_secs(1));
-    set_parked_brake(&unit, false);
-    assert_gain_zero(&unit, "covered-brake-release");
-    // Surface must finish blanking WHILE STILL COVERED (not waiting for COVERED 0).
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(15), is_blanked)
-        .expect("surface did not blank while covered after brake release");
-    set_portal_visible(&unit, true);
-    let uncover_pic =
-        Picture::from_png(unit.screenshot(Screen::Touch).expect("screenshot on uncover")).unwrap();
-    assert!(
-        is_blanked(&uncover_pic),
-        "uncovering after covered brake release must already be black (no flash of old picture)"
-    );
+    verify_recorded_audio(&unit, "after-radio-resume");
 }
 
 #[test]

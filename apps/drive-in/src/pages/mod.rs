@@ -75,7 +75,7 @@ impl PlaybackHost {
         false
     }
     fn cancel_touch(&mut self) {}
-    fn update(&mut self, _car: &Car, _window: Window, _elapsed: Duration) -> bool {
+    fn update(&mut self, _window: Window, _elapsed: Duration) -> bool {
         false
     }
     fn draw(&self, _canvas: &mut Canvas) -> bool {
@@ -582,8 +582,8 @@ impl<B: Backend> WindowApp for DriveIn<B> {
         }
     }
 
-    fn update(&mut self, car: &Car, window: Window, elapsed: Duration) -> WindowAction {
-        if self.playback.update(car, window, elapsed) {
+    fn update(&mut self, _car: &Car, window: Window, elapsed: Duration) -> WindowAction {
+        if self.playback.update(window, elapsed) {
             self.after_playback_ended();
         }
         // Also while the window is closed: the code may be entered then, and the car switched off

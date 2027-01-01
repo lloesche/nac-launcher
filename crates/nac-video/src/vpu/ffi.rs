@@ -268,7 +268,6 @@ pub fn exit_for_test(code: c_int) -> ! {
 
 /// Safe abstraction over `libvpu.so.4` so [`super::VpuDecoder`] can be unit-tested on any host.
 pub trait VpuOps: Send {
-    fn is_device_busy(&self) -> bool;
     fn block_term_signals(&self);
 
     fn vpu_init(&self) -> i32;
@@ -417,14 +416,6 @@ impl Drop for LibVpu {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 impl VpuOps for LibVpu {
-    fn is_device_busy(&self) -> bool {
-        super::is_mxc_vpu_busy_in(
-            std::path::Path::new("/dev/mxc_vpu"),
-            std::path::Path::new("/proc"),
-            std::process::id(),
-        )
-    }
-
     fn block_term_signals(&self) {
         // SAFETY: `sigset_t` is initialized via `sigemptyset`/`sigaddset` before `pthread_sigmask`.
         unsafe {

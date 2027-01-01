@@ -981,8 +981,8 @@ impl TopBackend for WaylandEglBackend {
             return Err(TopScreenError::PermissionLost);
         }
         // Bypass `FrameBusy` only for the one frame that withdraws video: while covered by another
-        // page, the compositor stops sending frame callbacks, yet a brake release must blank the
-        // surface immediately so uncovering cannot flash an old film picture.
+        // page, the compositor stops sending frame callbacks, yet the surface must go blank
+        // immediately so uncovering cannot flash an old film picture.
         if should_drop_for_frame_busy(
             self.cb_state.frame_pending,
             self.last_presented_had_video,

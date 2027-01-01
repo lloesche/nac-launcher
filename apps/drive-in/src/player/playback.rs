@@ -739,10 +739,7 @@ impl DemuxCursor {
 }
 
 fn map_decoder_error(err: DecoderError) -> SessionError {
-    match err {
-        DecoderError::Busy(m) => SessionError::Fatal(PlaybackError::VideoBusy, m),
-        other => SessionError::Fatal(PlaybackError::Other, other.to_string()),
-    }
+    SessionError::Fatal(PlaybackError::Other, err.to_string())
 }
 
 fn run_playback_worker<S, F, D>(
@@ -840,7 +837,7 @@ fn run_playback_worker<S, F, D>(
         }
 
         // 3. When the picture turns off (Covered/Closed), close the decoder immediately so
-        //    `/dev/mxc_vpu` is free for CarPlay or unit media.
+        //    CarPlay and unit media have the video chip to themselves.
         let decode_video = control.video.lock().unwrap().decode_video;
         if !decode_video {
             decoder = None;

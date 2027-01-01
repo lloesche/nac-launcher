@@ -5,7 +5,7 @@
 //!
 //! Includes a 20 s user pause and a 20 s call interruption, verifying actual non-zero recorded PCM
 //! energy from PulseAudio's sink monitor afterwards (not `gain` alone), plus radio preemption and
-//! 0 ms brake-release stop. Runs completely from `/tmp` (zero eMMC writes).
+//! a stop by the user. Runs completely from `/tmp` (zero eMMC writes).
 //!
 //! ```text
 //! NACTWIN_TEST_MACHINE=... \
@@ -207,21 +207,21 @@ grep -q "AUTO_SOUND_ON_AFTER_LOST=0" /tmp/player-sound/p1.log || { echo "FAIL 1g
 wait_radio_back || { echo "FAIL 1h: radio not back after preemption"; query_conns; exit 1; }
 echo "PASS 1"
 
-echo "=== 2. Brake release / unsafe during playback -> 0 ms stop -> SOUND OFF -> radio back ==="
+echo "=== 2. User stop during playback -> SOUND OFF -> radio back ==="
 rm -rf /tmp/player-sound/ctrl2/*
 HOME=/tmp PULSE_SERVER=/var/run/pulse/native "$LD" --inhibit-rpath "" --library-path "$LIBPATH" "$PROBE" "$TS" /tmp/player-sound/ctrl2 >/tmp/player-sound/p2.log 2>&1 &
 P2=$!
 wait_log_match /tmp/player-sound/p2.log "SOUND_PLAYING" || { echo "FAIL 2a: did not reach SOUND_PLAYING"; cat /tmp/player-sound/p2.log; exit 1; }
 wait_src54_connected || { echo "FAIL 2b: src 54 not CS_CONNECTED"; query_conns; exit 1; }
-touch /tmp/player-sound/ctrl2/unsafe
+touch /tmp/player-sound/ctrl2/stop
 wait $P2
 cat /tmp/player-sound/p2.log
-grep -q "STOPPED_UNSAFE" /tmp/player-sound/p2.log || { echo "FAIL 2c: missing STOPPED_UNSAFE"; exit 1; }
+grep -q "STOPPED_USER" /tmp/player-sound/p2.log || { echo "FAIL 2c: missing STOPPED_USER"; exit 1; }
 grep -q "SENT_SOUND_OFF" /tmp/player-sound/p2.log || { echo "FAIL 2d: missing SENT_SOUND_OFF"; exit 1; }
 grep -q "PLEX_STOP_SEEN=true" /tmp/player-sound/p2.log || { echo "FAIL 2e: missing /stop"; exit 1; }
-wait_radio_back || { echo "FAIL 2f: radio not back after brake release"; query_conns; exit 1; }
+wait_radio_back || { echo "FAIL 2f: radio not back after user stop"; query_conns; exit 1; }
 GAIN_OFF=$(awk '{print $1}' /sys/module/snd_imxesai_sdmamux/parameters/gain)
-echo "gain after unsafe stop: $(cat /sys/module/snd_imxesai_sdmamux/parameters/gain)"
+echo "gain after user stop: $(cat /sys/module/snd_imxesai_sdmamux/parameters/gain)"
 [ "${GAIN_OFF:-1}" -eq 0 ] || { echo "FAIL 2g: gain[0] did not return to 0 ($GAIN_OFF)"; exit 1; }
 kill $LPID 2>/dev/null || true
 wait $LPID 2>/dev/null || true

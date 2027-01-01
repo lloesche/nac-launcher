@@ -206,7 +206,7 @@ fn player_screens() {
     };
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pages");
 
-    let cases: [(&str, PlaybackScreen, bool); 8] = [
+    let cases: [(&str, PlaybackScreen, bool); 7] = [
         (
             "player-controls",
             PlaybackScreen::Controls {
@@ -249,7 +249,6 @@ fn player_screens() {
             true,
         ),
         ("player-error", PlaybackScreen::Error { error: PlaybackError::Connection }, false),
-        ("player-parked-only", PlaybackScreen::ParkedOnly, false),
     ];
 
     for (name, screen, with_backdrop) in cases {

@@ -38,10 +38,9 @@ pub struct PlaybackInfo {
     pub duration_ms: u64,
 }
 
-/// Per-tick snapshot of the underlying player and car safety gate.
+/// Per-tick snapshot of the underlying player.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackSnapshot {
-    pub safe: bool,
     pub state: PlayerState,
     pub position_ms: u64,
     pub has_picture: bool,
@@ -50,7 +49,6 @@ pub struct PlaybackSnapshot {
 /// Exact visual screen to draw for the playback controls page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackScreen {
-    ParkedOnly,
     Playing,
     Controls { paused: bool, loading: bool, frame: usize, pos_ms: u64, duration_ms: u64 },
     Loading { frame: usize },
@@ -94,7 +92,7 @@ pub struct PlaybackUi {
 }
 
 impl PlaybackUi {
-    pub fn new(info: PlaybackInfo, initial_pos_ms: u64, safe: bool) -> Self {
+    pub fn new(info: PlaybackInfo, initial_pos_ms: u64) -> Self {
         Self {
             info,
             controls_visible: true,
@@ -105,7 +103,6 @@ impl PlaybackUi {
             down_target: None,
             scrub_ms: None,
             last_snapshot: PlaybackSnapshot {
-                safe,
                 state: PlayerState::Idle,
                 position_ms: initial_pos_ms,
                 has_picture: false,
@@ -122,14 +119,9 @@ impl PlaybackUi {
         let prev_was_running =
             matches!(self.last_snapshot.state, PlayerState::Active(a) if a.runs());
 
-        if !snapshot.safe {
-            self.cancel_touch();
-        }
-
         self.anim_elapsed = self.anim_elapsed.saturating_add(elapsed);
 
-        let now_running =
-            snapshot.safe && matches!(snapshot.state, PlayerState::Active(a) if a.runs());
+        let now_running = matches!(snapshot.state, PlayerState::Active(a) if a.runs());
         if now_running && !prev_was_running {
             self.hide_in = AUTO_HIDE_DELAY;
         }
@@ -147,7 +139,7 @@ impl PlaybackUi {
         self.last_snapshot = snapshot;
 
         // A drag is never cut off by loading/buffering; only cancel if playback left Active or
-        // entered a phone call / unsafe state.
+        // entered a phone call.
         if self.scrub_ms.is_some() && !matches!(self.screen(), PlaybackScreen::Controls { .. }) {
             self.cancel_touch();
         }
@@ -264,9 +256,6 @@ impl PlaybackUi {
     /// Computes the exact screen to render from the current state and snapshot.
     pub fn screen(&self) -> PlaybackScreen {
         let s = &self.last_snapshot;
-        if !s.safe {
-            return PlaybackScreen::ParkedOnly;
-        }
         let duration_ms = self.info.duration_ms;
         let display_pos_ms = self.scrub_ms.unwrap_or(s.position_ms);
         let frame = ((self.anim_elapsed.as_millis() / SPINNER_STEP.as_millis()) % 8) as usize;
@@ -327,8 +316,7 @@ impl PlaybackUi {
 fn target_at(screen: PlaybackScreen, pt: Point, can_seek: bool) -> Option<TouchTarget> {
     match screen {
         PlaybackScreen::Playing => Some(TouchTarget::Picture),
-        PlaybackScreen::ParkedOnly
-        | PlaybackScreen::Loading { .. }
+        PlaybackScreen::Loading { .. }
         | PlaybackScreen::Buffering { .. }
         | PlaybackScreen::PhoneCall { .. } => BACK_BUTTON.contains(pt).then_some(TouchTarget::Back),
         PlaybackScreen::Resume { .. } => {
@@ -393,13 +381,12 @@ pub fn x_to_ms(x: f32, duration_ms: u64) -> u64 {
 
 /// Self-contained playback host shared by `DriveIn` and the live touchscreen probe.
 ///
-/// Owns the [`crate::player::Player`], active [`PlaybackUi`], and latest [`SafetyGate`].
+/// Owns the [`crate::player::Player`] and active [`PlaybackUi`].
 #[cfg(feature = "video-playback")]
 #[derive(Default)]
 pub struct PlaybackHost {
     player: Option<crate::player::Player>,
     ui: Option<PlaybackUi>,
-    last_gate: crate::player::state::SafetyGate,
     /// Item awaiting a server route when opened while disconnected (`connection-error` screen).
     pending_open: Option<(crate::player::stream::PlayItem, PlaybackInfo, u64)>,
 }
@@ -425,10 +412,9 @@ impl PlaybackHost {
     ) {
         self.pending_open = None;
         let player = self.player.get_or_insert_with(|| crate::player::Player::new(http_cfg));
-        player.on_safety(self.last_gate);
         player.on_picture_visible(true);
         player.start(target, item, offset_ms, refresh_token);
-        self.ui = Some(PlaybackUi::new(info, offset_ms, self.last_gate.safe));
+        self.ui = Some(PlaybackUi::new(info, offset_ms));
     }
 
     pub fn refresh_target(
@@ -456,18 +442,10 @@ impl PlaybackHost {
     }
 
     /// Advances playback and returns `true` when playback ended and returned to the library.
-    pub fn update(
-        &mut self,
-        car: &nac_app::Car,
-        window: nac_app::Window,
-        elapsed: Duration,
-    ) -> bool {
-        let gate = crate::player::state::SafetyGate::read(car);
-        self.last_gate = gate;
+    pub fn update(&mut self, window: nac_app::Window, elapsed: Duration) -> bool {
         let Some(player) = &mut self.player else {
             return false;
         };
-        player.on_safety(gate);
         player.on_picture_visible(window == nac_app::Window::Open && self.ui.is_some());
         player.step();
         let Some(ui) = &mut self.ui else {
@@ -477,7 +455,6 @@ impl PlaybackHost {
             ui.cancel_touch();
         }
         let snap = PlaybackSnapshot {
-            safe: gate.safe,
             state: player.state().clone(),
             position_ms: player.position_ms(),
             has_picture: player.current_video_frame().is_some(),
@@ -533,11 +510,10 @@ impl PlaybackHost {
             self.open(pt.http, pt.target, play_item, info, item.view_offset_ms, pt.refresh);
         } else {
             // No server route yet: open directly on `connection-error` so the user can retry.
-            let mut ui = PlaybackUi::new(info.clone(), item.view_offset_ms, true);
+            let mut ui = PlaybackUi::new(info.clone(), item.view_offset_ms);
             ui.step(
                 Duration::ZERO,
                 PlaybackSnapshot {
-                    safe: true,
                     state: PlayerState::Stopped { error: Some(PlaybackError::Connection) },
                     position_ms: item.view_offset_ms,
                     has_picture: false,
@@ -632,7 +608,6 @@ mod tests {
 
     fn running_snap(pos_ms: u64) -> PlaybackSnapshot {
         PlaybackSnapshot {
-            safe: true,
             state: PlayerState::Active(ActiveState {
                 audio_ready: true,
                 buffered: true,
@@ -651,7 +626,7 @@ mod tests {
 
     #[test]
     fn start_shows_controls_and_auto_hides_after_four_seconds() {
-        let mut ui = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
         ui.step(Duration::from_millis(33), running_snap(10_000));
         assert!(matches!(
             ui.screen(),
@@ -668,11 +643,10 @@ mod tests {
 
     #[test]
     fn sound_asked_shows_loading_never_pause_button() {
-        let mut ui = PlaybackUi::new(info(600_000), 0, true);
+        let mut ui = PlaybackUi::new(info(600_000), 0);
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: true,
                     buffered: true,
@@ -695,7 +669,7 @@ mod tests {
     #[test]
     fn finger_down_locks_target_and_pauses_auto_hide() {
         // Case A: finger down on film -> radio takes over -> finger up must NOT hit Resume.
-        let mut ui = PlaybackUi::new(info(600_000), 30_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 30_000);
         ui.step(Duration::from_millis(33), running_snap(30_000));
         ui.step(Duration::from_secs(5), running_snap(35_000));
         assert_eq!(ui.screen(), PlaybackScreen::Playing);
@@ -703,7 +677,6 @@ mod tests {
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Stopped { error: None },
                 position_ms: 35_000,
                 has_picture: true,
@@ -713,7 +686,7 @@ mod tests {
         assert_eq!(ui.touch(Touch::Up { x: 400, y: 210 }), None);
 
         // Case B: finger down on Back -> 4 s pass -> controls stay visible -> Up still fires Back.
-        let mut ui2 = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui2 = PlaybackUi::new(info(600_000), 10_000);
         ui2.step(Duration::from_millis(33), running_snap(10_000));
         assert_eq!(ui2.touch(Touch::Down { x: 36, y: 35 }), None);
         ui2.step(Duration::from_secs(6), running_snap(16_000));
@@ -723,7 +696,7 @@ mod tests {
 
     #[test]
     fn tap_playing_reveals_controls_and_tap_background_hides() {
-        let mut ui = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
         ui.step(Duration::from_millis(33), running_snap(10_000));
         ui.step(Duration::from_secs(5), running_snap(15_000));
         assert_eq!(ui.screen(), PlaybackScreen::Playing);
@@ -737,7 +710,7 @@ mod tests {
 
     #[test]
     fn unit_back_corner_is_always_ignored() {
-        let mut ui = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
         ui.step(Duration::from_millis(33), running_snap(10_000));
         ui.step(Duration::from_secs(5), running_snap(15_000));
         assert_eq!(tap(&mut ui, 40, 400), None);
@@ -746,12 +719,11 @@ mod tests {
 
     #[test]
     fn pause_never_auto_hides_and_resumes_on_play_tap() {
-        let mut ui = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
         ui.step(Duration::from_millis(33), running_snap(10_000));
         assert_eq!(tap(&mut ui, 400, 365), Some(PlaybackCommand::Pause));
 
         let paused_snap = PlaybackSnapshot {
-            safe: true,
             state: PlayerState::Active(ActiveState {
                 audio_ready: true,
                 buffered: true,
@@ -768,14 +740,13 @@ mod tests {
 
     #[test]
     fn seek_keeps_timeline_with_spinner_and_drag_is_never_cut_off_by_loading() {
-        let mut ui = PlaybackUi::new(info(600_000), 60_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 60_000);
         ui.step(Duration::from_millis(33), running_snap(60_000));
 
         // Start dragging seek bar; buffering arrives mid-drag -> drag MUST NOT be cancelled.
         assert_eq!(ui.touch(Touch::Down { x: 200, y: 296 }), None);
         assert_eq!(ui.touch(Touch::Move { x: 399, y: 296 }), None);
         let buffering_snap = PlaybackSnapshot {
-            safe: true,
             state: PlayerState::Active(ActiveState {
                 audio_ready: true,
                 buffered: false,
@@ -814,7 +785,7 @@ mod tests {
 
     #[test]
     fn buffering_without_visible_controls_shows_full_buffering_screen() {
-        let mut ui = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
         ui.step(Duration::from_millis(33), running_snap(10_000));
         ui.step(Duration::from_secs(5), running_snap(15_000));
         assert_eq!(ui.screen(), PlaybackScreen::Playing);
@@ -822,7 +793,6 @@ mod tests {
         ui.step(
             Duration::from_millis(150),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: true,
                     buffered: false,
@@ -838,31 +808,17 @@ mod tests {
 
     #[test]
     fn unknown_duration_disables_seeking() {
-        let mut ui = PlaybackUi::new(info(0), 10_000, true);
+        let mut ui = PlaybackUi::new(info(0), 10_000);
         ui.step(Duration::from_millis(33), running_snap(10_000));
         assert_eq!(tap(&mut ui, 400, 296), None);
     }
 
     #[test]
-    fn brake_release_shows_parked_only_and_reengage_shows_resume_on_black() {
-        let mut ui = PlaybackUi::new(info(600_000), 45_000, true);
-        ui.step(Duration::from_millis(33), running_snap(45_000));
+    fn sound_lost_before_the_first_picture_shows_resume_on_black() {
+        let mut ui = PlaybackUi::new(info(600_000), 45_000);
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: false,
-                state: PlayerState::Stopped { error: None },
-                position_ms: 45_000,
-                has_picture: false,
-            },
-        );
-        assert_eq!(ui.screen(), PlaybackScreen::ParkedOnly);
-        assert_eq!(tap(&mut ui, 36, 35), Some(PlaybackCommand::Back));
-
-        ui.step(
-            Duration::from_millis(33),
-            PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Stopped { error: None },
                 position_ms: 45_000,
                 has_picture: false,
@@ -877,12 +833,11 @@ mod tests {
 
     #[test]
     fn radio_lost_keeps_still_on_resume_without_draggable_thumb() {
-        let mut ui = PlaybackUi::new(info(600_000), 90_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 90_000);
         ui.step(Duration::from_millis(33), running_snap(90_000));
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Stopped { error: None },
                 position_ms: 90_000,
                 has_picture: true,
@@ -898,12 +853,11 @@ mod tests {
 
     #[test]
     fn phone_call_has_only_back_and_user_paused_stays_on_paused_screen() {
-        let mut ui = PlaybackUi::new(info(600_000), 30_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 30_000);
         ui.step(Duration::from_millis(33), running_snap(30_000));
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: true,
                     buffered: true,
@@ -921,7 +875,6 @@ mod tests {
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: true,
                     buffered: true,
@@ -937,11 +890,10 @@ mod tests {
 
     #[test]
     fn error_screen_uses_typed_error_retry_and_back() {
-        let mut ui = PlaybackUi::new(info(600_000), 10_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
         ui.step(
             Duration::from_millis(150),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Stopped { error: Some(PlaybackError::Connection) },
                 position_ms: 10_000,
                 has_picture: false,
@@ -953,54 +905,14 @@ mod tests {
     }
 
     #[test]
-    fn start_while_unsafe_then_brake_engaged_lands_on_resume_on_black() {
-        use crate::player::state::{PlayerEvent, PlayerMachine, SafetyGate};
-
-        let mut machine = PlayerMachine::new();
-        machine.handle(PlayerEvent::Safety(SafetyGate {
-            safe: false,
-            reason: Some("parking brake released"),
-        }));
-        machine.handle(PlayerEvent::Start { item_key: "/film/1".into(), offset_ms: 15_000 });
-
-        let mut ui = PlaybackUi::new(info(600_000), 15_000, false);
-        ui.step(
-            Duration::from_millis(33),
-            PlaybackSnapshot {
-                safe: false,
-                state: machine.state().clone(),
-                position_ms: machine.position_ms(),
-                has_picture: false,
-            },
-        );
-        assert_eq!(ui.screen(), PlaybackScreen::ParkedOnly);
-
-        machine.handle(PlayerEvent::Safety(SafetyGate { safe: true, reason: None }));
-        ui.step(
-            Duration::from_millis(33),
-            PlaybackSnapshot {
-                safe: true,
-                state: machine.state().clone(),
-                position_ms: machine.position_ms(),
-                has_picture: false,
-            },
-        );
-        assert_eq!(
-            ui.screen(),
-            PlaybackScreen::Resume { pos_ms: 15_000, duration_ms: 600_000, on_black: true }
-        );
-    }
-
-    #[test]
     fn phone_call_mid_scrub_cancels_scrub_without_emitting_seek() {
-        let mut ui = PlaybackUi::new(info(600_000), 30_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 30_000);
         ui.step(Duration::from_millis(33), running_snap(30_000));
         assert_eq!(ui.touch(Touch::Down { x: 300, y: 296 }), None);
         assert_eq!(ui.touch(Touch::Move { x: 450, y: 296 }), None);
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: true,
                     buffered: true,
@@ -1017,7 +929,7 @@ mod tests {
 
     #[test]
     fn back_hit_at_down_counts_even_if_screen_becomes_playing_before_up() {
-        let mut ui = PlaybackUi::new(info(600_000), 30_000, true);
+        let mut ui = PlaybackUi::new(info(600_000), 30_000);
         ui.step(Duration::from_millis(33), running_snap(30_000));
         // Auto-hide controls so Playing has no Back arrow.
         ui.step(AUTO_HIDE_DELAY, running_snap(34_000));
@@ -1026,7 +938,6 @@ mod tests {
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: true,
                     buffered: true,
@@ -1047,12 +958,11 @@ mod tests {
 
     #[test]
     fn start_loading_without_picture_shows_full_loading_not_controls() {
-        let mut ui = PlaybackUi::new(info(600_000), 0, true);
+        let mut ui = PlaybackUi::new(info(600_000), 0);
         // Sound granted, still buffering before first video frame arrives.
         ui.step(
             Duration::from_millis(33),
             PlaybackSnapshot {
-                safe: true,
                 state: PlayerState::Active(ActiveState {
                     audio_ready: false,
                     buffered: false,

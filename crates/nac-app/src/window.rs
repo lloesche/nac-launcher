@@ -327,10 +327,10 @@ mod runner {
             // fall back to the 10 s interval.
             car.set_fast_poll(self.state() == Window::Open);
 
-            // If the app withdraws video while covered (e.g. parking brake released), clear any
-            // pending or cached video frame AND commit one empty frame immediately so uncovering
-            // cannot flash an old film picture. Keep `last_video_id` until `Presented` succeeds so
-            // a skipped frame retries on the next tick.
+            // If the app withdraws video while covered, clear any pending or cached video frame AND
+            // commit one empty frame immediately so uncovering cannot flash an old film picture.
+            // Keep `last_video_id` until `Presented` succeeds so a skipped frame retries on the
+            // next tick.
             let need_covered_blank = self.state() == Window::Covered
                 && self.last_video_id.is_some()
                 && self.app.video_frame().is_none();
@@ -1081,7 +1081,7 @@ mod tests {
         assert!(!step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd).send_released);
         assert_eq!(step.surface.presents, 1);
 
-        // Window becomes covered and app withdraws video (e.g. parking brake released).
+        // Window becomes covered and app withdraws video.
         assert!(!step.handle_handover(&[ServerMsg::Covered(true)]));
         step.app.video = None;
         assert!(

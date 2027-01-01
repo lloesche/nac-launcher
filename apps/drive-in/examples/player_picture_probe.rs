@@ -1,8 +1,7 @@
 //! Live head-unit picture + sound probe running Drive-in's unified `Player` + `PatternDecoder`
 //! (`--features test-decoder`) inside `nac_app::gles_window`.
 //!
-//! Uses real `SafetyGate::read(car)` (CAN ignition, speed, and parking brake) and real
-//! `nac_app::Window` visibility (`Window::Open` / `Window::Covered` / `Window::Closed`).
+//! Uses real `nac_app::Window` visibility (`Window::Open` / `Window::Covered` / `Window::Closed`).
 //!
 //! Control files watched in `NAC_PIC_CTRL`:
 //!   - `seek`: triggers an in-session seek to 30 s (once per file creation; remove to re-arm).
@@ -23,7 +22,7 @@ fn main() -> std::process::ExitCode {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use drive_in::player::Player;
-    use drive_in::player::state::{PlayerState, SafetyGate};
+    use drive_in::player::state::PlayerState;
     use drive_in::player::stream::{PlayItem, PlexTarget};
     use nac_app::{Car, SoundNotice, Touch, Window, WindowAction, WindowApp};
     use nac_draw::{Canvas, Nv12Frame};
@@ -127,27 +126,19 @@ fn main() -> std::process::ExitCode {
         seek_armed: bool,
         resume_armed: bool,
         last_window: Option<Window>,
-        last_safe: Option<bool>,
         last_sync_log: Instant,
         srv_done: Arc<AtomicBool>,
     }
 
     impl WindowApp for ProbeApp {
-        fn update(&mut self, car: &Car, window: Window, _elapsed: Duration) -> WindowAction {
-            let gate = SafetyGate::read(car);
-            if self.last_safe != Some(gate.safe) {
-                self.last_safe = Some(gate.safe);
-                eprintln!("PROBE_SAFE={} reason={:?}", gate.safe, gate.reason);
-            }
-            self.player.on_safety(gate);
-
+        fn update(&mut self, _car: &Car, window: Window, _elapsed: Duration) -> WindowAction {
             if self.last_window != Some(window) {
                 self.last_window = Some(window);
                 eprintln!("PROBE_WINDOW={window:?}");
             }
             self.player.on_picture_visible(window == Window::Open);
 
-            if !self.started && window == Window::Open && gate.safe {
+            if !self.started && window == Window::Open {
                 self.started = true;
                 self.player.start(
                     PlexTarget {
@@ -247,7 +238,6 @@ fn main() -> std::process::ExitCode {
         seek_armed: true,
         resume_armed: true,
         last_window: None,
-        last_safe: None,
         last_sync_log: Instant::now() - Duration::from_secs(10),
         srv_done,
     };

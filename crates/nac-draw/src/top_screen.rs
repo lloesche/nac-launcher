@@ -1463,7 +1463,7 @@ mod tests {
         assert!(ts.draw(Some(vid), |_| {}));
         assert!(wait_until(PATIENCE, || *presented.lock().unwrap() == vec![Some(1)]));
 
-        // Withdraw video (e.g. brake released while covered): `clear_video()` followed by
+        // Withdraw video (e.g. the window is covered): `clear_video()` followed by
         // `draw(None, same_empty_canvas)` MUST still call `present(video = None)` to blank!
         ts.clear_video();
         assert!(ts.draw(None, |_| {}));

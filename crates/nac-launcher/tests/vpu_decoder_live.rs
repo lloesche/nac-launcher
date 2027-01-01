@@ -5,9 +5,9 @@
 //! - Verifies decoded picture colors in all 4 edge bands (Red top, Green bottom, Blue left,
 //!   Yellow right) so wrong stride, crop, or swapped U/V colors cannot pass.
 //! - Logs fps, skipped frames, A/V sync distance, and RSS memory (`VmRSS` / `VmHWM`).
-//! - Exercises Pause, Jump (seek bar tap), Play, CAN parking brake release -> `parked-only` ->
-//!   `Resume` on black -> tap Resume, leaving Connect Apps and coming back, `SIGTERM` mid-film,
-//!   `NAC_VPU_FAULT=busy`, and `NAC_VPU_FAULT=hang` (landing cleanly on the error page).
+//! - Exercises Pause, Jump (seek bar tap), Play, leaving Connect Apps and coming back,
+//!   `SIGTERM` mid-film, `NAC_VPU_FAULT=busy`, and `NAC_VPU_FAULT=hang` (landing cleanly on the
+//!   error page).
 
 mod common;
 
@@ -17,9 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::install_launcher;
-use nac_testbed::{
-    DrivingState, DrivingTelemetry, Gear, Gpu, Ignition, Options, Picture, Screen, TestUnit,
-};
+use nac_testbed::{Gpu, Options, Picture, Screen, TestUnit};
 
 const WIN_Y: u16 = 55;
 
@@ -38,20 +36,6 @@ fn open_connect_apps(unit: &TestUnit) {
          com.ovip.hmi.PortalBrowserHMIService.sltShowPortalBrowserScreen int32:0 >/dev/null 2>&1 || true",
         Duration::from_secs(20),
     );
-}
-
-fn set_parked_brake(unit: &TestUnit, handbrake: bool) {
-    unit.set_car(|car| {
-        car.set_ignition(Ignition::On);
-        car.set_driving(DrivingState {
-            speed: 0,
-            gear: Gear::Neutral,
-            handbrake,
-            odometer: 123_450,
-            telemetry: DrivingTelemetry::default(),
-        });
-    })
-    .expect("set_car handbrake");
 }
 
 fn is_launcher_bg(pic: &Picture) -> bool {
@@ -88,11 +72,6 @@ fn has_film_color_bands(pic: &Picture) -> bool {
 
 fn has_play_pause_circle(pic: &Picture) -> bool {
     let Some([r, g, b, _]) = pic.pixel(420, u32::from(WIN_Y) + 365) else { return false };
-    g > 90 && b > 110 && b > r.saturating_add(35)
-}
-
-fn has_resume_button(pic: &Picture) -> bool {
-    let Some([r, g, b, _]) = pic.pixel(325, u32::from(WIN_Y) + 200) else { return false };
     g > 90 && b > 110 && b > r.saturating_add(35)
 }
 
@@ -326,8 +305,6 @@ sync"#,
         .expect("set WatchdogSec=60");
     assert_eq!(wd.exit_code, 0);
 
-    set_parked_brake(&unit, true);
-
     let mut shown = false;
     for _ in 0..8 {
         open_connect_apps(&unit);
@@ -343,7 +320,6 @@ sync"#,
     unit.tap(140, 150).expect("tap app tile");
     unit.wait_for_picture(Screen::Touch, Duration::from_secs(45), has_library_tile)
         .expect("library tile did not appear");
-    std::thread::sleep(Duration::from_secs(4));
     unit.tap(180, WIN_Y + 160).expect("tap film tile");
 
     let pic = unit
@@ -433,26 +409,8 @@ sync"#,
     });
     verify_recorded_audio(&unit, "vpu-after-seek");
 
-    // 3. Brake release -> parked-only -> brake on -> Resume on black -> tap Resume.
-    eprintln!("=== 3. CAN brake release -> Resume on black -> tap Resume ===");
-    set_parked_brake(&unit, false);
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(15), |p| !has_film_color_bands(p))
-        .expect("video did not blank on brake release");
-    assert_gain(&unit, false, "vpu-brake-off");
-
-    set_parked_brake(&unit, true);
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(15), has_resume_button)
-        .expect("Resume button did not appear");
-    assert_gain(&unit, false, "vpu-no-autoplay");
-    unit.tap(400, WIN_Y + 212).expect("tap Resume");
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(30), |p| {
-        has_film_color_bands(p) && !has_play_pause_circle(p)
-    })
-    .expect("film did not resume after brake");
-    assert_gain(&unit, true, "vpu-after-resume");
-
-    // 4. Leave Connect Apps (cover window) -> decoder drops, audio continues -> come back -> picture returns.
-    eprintln!("=== 4. Leave Connect Apps and come back ===");
+    // 3. Leave Connect Apps (cover window) -> decoder drops, audio continues -> come back -> picture returns.
+    eprintln!("=== 3. Leave Connect Apps and come back ===");
     let _ = unit.exec(
         "dbus-send --system --type=method_call --dest=conn.brw.Browser1000000 \
          /Browser/IWebPageWindow1 conn.brw.IWebPageWindow.setVisible boolean:false",
@@ -477,8 +435,8 @@ sync"#,
             panic!("picture did not return when re-entering Connect Apps: {e:?}\n{log}");
         });
 
-    // 5. SIGTERM in the middle of playing -> clean exit within 3 s, sound off.
-    eprintln!("=== 5. SIGTERM mid-playback ===");
+    // 4. SIGTERM in the middle of playing -> clean exit within 3 s, sound off.
+    eprintln!("=== 4. SIGTERM mid-playback ===");
     let stop_out = unit
         .exec(
             "systemctl stop nac-app-player-page.service && \
@@ -498,8 +456,8 @@ sync"#,
         .unwrap();
     eprintln!("Metrics & commands:\n{}", metrics.stdout.trim());
 
-    // 6. NAC_VPU_FAULT=busy -> plays cleanly through lock contention.
-    eprintln!("=== 6. NAC_VPU_FAULT=busy ===");
+    // 5. NAC_VPU_FAULT=busy -> plays cleanly through lock contention.
+    eprintln!("=== 5. NAC_VPU_FAULT=busy ===");
     set_fault_env_and_stop(&unit, Some("busy"));
     open_probe_tile(&unit, "busy test");
     std::thread::sleep(Duration::from_secs(3));
@@ -508,8 +466,8 @@ sync"#,
         .expect("film did not play under NAC_VPU_FAULT=busy");
     assert_gain(&unit, true, "vpu-fault-busy");
 
-    // 7. NAC_VPU_FAULT=hang -> 1 s hang timeout -> SWReset -> error page (no crash/loop).
-    eprintln!("=== 7. NAC_VPU_FAULT=hang -> error page ===");
+    // 6. NAC_VPU_FAULT=hang -> 1 s hang timeout -> SWReset -> error page (no crash/loop).
+    eprintln!("=== 6. NAC_VPU_FAULT=hang -> error page ===");
     set_fault_env_and_stop(&unit, Some("hang"));
     open_probe_tile(&unit, "hang test");
     std::thread::sleep(Duration::from_secs(3));

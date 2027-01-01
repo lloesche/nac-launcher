@@ -1,13 +1,11 @@
 //! Live touchscreen integration test for Drive-in's playback controls page on an emulated unit.
 //!
-//! Exercises the complete user flow strictly by touching the screen and toggling real CAN signals:
+//! Exercises the complete user flow strictly by touching the screen:
 //! 1. Tap film tile -> film starts with 4 coloured pattern edges + controls overlay + recorded audio.
 //! 2. Tap picture -> controls hide (`playing-basic`).
 //! 3. Tap picture -> controls appear -> tap Pause -> paused.
 //! 4. Tap Play -> resumes -> jump to two positions on the seek bar by tapping it.
-//! 5. Real CAN parking brake release -> `parked-only` (video blanked, `gain[0] == 0`).
-//! 6. Re-engage brake -> `resume` on black (never auto-playing!) -> tap Resume -> playback returns.
-//! 7. Tap Back -> stops playback (`gain[0] == 0`) and returns to the library screen.
+//! 5. Tap Back -> stops playback (`gain[0] == 0`) and returns to the library screen.
 //!
 //! ```text
 //! NACTWIN_TEST_MACHINE=... \
@@ -27,9 +25,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use common::install_launcher;
-use nac_testbed::{
-    DrivingState, DrivingTelemetry, Gear, Ignition, Options, Picture, Screen, TestUnit,
-};
+use nac_testbed::{Options, Picture, Screen, TestUnit};
 
 /// Window Y offset below the native 55 px status bar.
 const WIN_Y: u16 = 55;
@@ -49,20 +45,6 @@ fn open_connect_apps(unit: &TestUnit) {
          com.ovip.hmi.PortalBrowserHMIService.sltShowPortalBrowserScreen int32:0 >/dev/null 2>&1 || true",
         Duration::from_secs(20),
     );
-}
-
-fn set_parked_brake(unit: &TestUnit, handbrake: bool) {
-    unit.set_car(|car| {
-        car.set_ignition(Ignition::On);
-        car.set_driving(DrivingState {
-            speed: 0,
-            gear: Gear::Neutral,
-            handbrake,
-            odometer: 123_450,
-            telemetry: DrivingTelemetry::default(),
-        });
-    })
-    .expect("set_car handbrake");
 }
 
 fn is_launcher_bg(pic: &Picture) -> bool {
@@ -99,17 +81,6 @@ fn has_play_pause_circle(pic: &Picture) -> bool {
     // Sample edge of circle (offset 20 px right of center, clear of pause bars/play triangle).
     let Some([r, g, b, _]) = pic.pixel(420, u32::from(WIN_Y) + 365) else { return false };
     g > 90 && b > 110 && b > r.saturating_add(35)
-}
-
-/// Checks for the cyan Resume button at window `[307, 183, 186, 58]` (edge pixel `(325, 200)`),
-/// tolerating head-unit display dimming.
-fn has_resume_button(pic: &Picture) -> bool {
-    let Some([r, g, b, _]) = pic.pixel(325, u32::from(WIN_Y) + 200) else { return false };
-    g > 90 && b > 110 && b > r.saturating_add(35)
-}
-
-fn is_no_video(pic: &Picture) -> bool {
-    !has_pattern_edges(pic)
 }
 
 fn assert_gain(unit: &TestUnit, want_nonzero: bool, label: &str) {
@@ -227,8 +198,6 @@ sync"#,
     })
     .expect("window.sock ready");
 
-    set_parked_brake(&unit, true);
-
     let mut shown = false;
     for _ in 0..8 {
         open_connect_apps(&unit);
@@ -244,8 +213,6 @@ sync"#,
     unit.tap(140, 150).expect("tap player-page app tile");
     unit.wait_for_picture(Screen::Touch, Duration::from_secs(45), has_library_tile)
         .expect("library tile did not appear");
-    // Give SensorFramework a moment to deliver the initial CAN safety signals after boot.
-    std::thread::sleep(Duration::from_secs(4));
     unit.tap(180, WIN_Y + 160).expect("tap film tile");
     unit.wait_for_picture(Screen::Touch, Duration::from_secs(45), has_pattern_edges).unwrap_or_else(
         |e| {
@@ -306,26 +273,8 @@ sync"#,
         "expected >= 2 Seek commands (two seek-bar taps)"
     );
 
-    // 5. Real CAN brake release -> parked-only (video gone, gain[0]==0).
-    eprintln!("=== 4. Brake release -> parked-only -> brake on -> Resume on black ===");
-    set_parked_brake(&unit, false);
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(15), is_no_video)
-        .expect("video did not blank on brake release");
-    assert_gain(&unit, false, "after-brake-release");
-
-    // 6. Re-engage brake -> Resume button on black (never auto-playing!) -> tap Resume.
-    set_parked_brake(&unit, true);
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(15), has_resume_button)
-        .expect("Resume button did not appear after brake re-engaged");
-    assert_gain(&unit, false, "must-not-auto-play-on-brake-reengage");
-    unit.tap(400, WIN_Y + 212).expect("tap Resume button");
-    unit.wait_for_picture(Screen::Touch, Duration::from_secs(30), has_pattern_edges)
-        .expect("film did not resume after tapping Resume");
-    assert_gain(&unit, true, "after-resume");
-    verify_recorded_audio(&unit, "after-brake-resume");
-
-    // 7. Tap Back -> stops playback (gain[0]==0) and returns to library screen.
-    eprintln!("=== 5. Tap Back -> stops playback and returns to library ===");
+    // 5. Tap Back -> stops playback (gain[0]==0) and returns to library screen.
+    eprintln!("=== 3. Tap Back -> stops playback and returns to library ===");
     unit.wait_for_picture(Screen::Touch, Duration::from_secs(20), |p| {
         has_pattern_edges(p) && !has_play_pause_circle(p)
     })

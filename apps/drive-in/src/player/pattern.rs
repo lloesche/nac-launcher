@@ -1,8 +1,8 @@
 //! Test-only NV12 pattern decoder (`#[cfg(feature = "test-decoder")]`).
 //!
 //! Draws the frame's PTS (in big readable digits + moving bar) and 4 distinct coloured edges into
-//! an `800x424` NV12 frame so sync, seeking, uncover-on-keyframe, and brake blanking can be
-//! verified on the emulated head unit without the i.MX6 VPU. Never built into release bundles.
+//! an `800x424` NV12 frame so sync, seeking, and uncover-on-keyframe can be verified on the
+//! emulated head unit without the i.MX6 VPU. Never built into release bundles.
 
 use std::sync::Arc;
 

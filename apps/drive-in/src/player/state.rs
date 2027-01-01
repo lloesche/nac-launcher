@@ -1,41 +1,11 @@
-//! Pure player state machine and fail-closed safety gate.
+//! Pure player state machine.
 //!
 //! Active playback is one state [`PlayerState::Active`] with four independent facts
 //! (`user_paused`, `audio_ready`, `buffered`, `sound`). Video decoding follows visibility alone
 //! (not `runs()`), so pause, call, loading, and seek never force a 2-4 s keyframe stall.
-//! Picture display is derived purely from `(state, gate.safe, picture_visible)` in [`super::Player`].
+//! Picture display is derived purely from `(state, picture_visible)` in [`super::Player`].
 
-use nac_app::{Car, SoundNotice, signal};
-
-/// Fail-closed snapshot of the car's safety signals (`IGNITION`, `SPEED_KMH`, `PARKING_BRAKE`).
-///
-/// The app keeps no grace timer of its own: `nac_app::Car` decides when a signal is `None`,
-/// and any `None` or unsafe value yields `safe = false` immediately (0 ms).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SafetyGate {
-    pub safe: bool,
-    pub reason: Option<&'static str>,
-}
-
-impl SafetyGate {
-    pub fn read(car: &Car) -> Self {
-        match car.get(signal::IGNITION) {
-            Some(true) => {}
-            Some(false) => return Self { safe: false, reason: Some("ignition is off") },
-            None => return Self { safe: false, reason: Some("ignition state unknown") },
-        }
-        match car.get(signal::SPEED_KMH) {
-            Some(v) if v <= 0.5 => {}
-            Some(_) => return Self { safe: false, reason: Some("vehicle is moving") },
-            None => return Self { safe: false, reason: Some("vehicle speed unknown") },
-        }
-        match car.get(signal::PARKING_BRAKE) {
-            Some(true) => Self { safe: true, reason: None },
-            Some(false) => Self { safe: false, reason: Some("parking brake released") },
-            None => Self { safe: false, reason: Some("parking brake state unknown") },
-        }
-    }
-}
+use nac_app::SoundNotice;
 
 /// User-facing failure category for [`PlayerState::Stopped`].
 ///
@@ -46,7 +16,6 @@ pub enum PlaybackError {
     Connection,
     ServerRefused,
     Audio,
-    VideoBusy,
     Other,
 }
 
@@ -56,7 +25,6 @@ impl PlaybackError {
             Self::Connection => "Connection lost.",
             Self::ServerRefused => "The server couldn't play this film on this device.",
             Self::Audio => "Couldn't switch sound to this film.",
-            Self::VideoBusy => "Video is in use by another source.",
             Self::Other => "Couldn't play this film.",
         }
     }
@@ -157,8 +125,7 @@ pub enum ActiveLabel {
 
 /// Top-level player state.
 ///
-/// Whether `"Resume"` can be tapped and whether a still picture is shown follow from
-/// [`SafetyGate::safe`] and visibility, not from separate fields on this enum.
+/// Whether a still picture is shown follows from visibility, not from a separate field on this enum.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerState {
     Idle,
@@ -183,7 +150,6 @@ pub enum PlayerEvent {
     /// Snapshot polled from the current session on each step.
     Session(SessionStatus),
     Sound(SoundNotice),
-    Safety(SafetyGate),
     /// Graceful process shutdown (`SIGTERM` / another app took touchscreen / Stop button).
     AppStopping,
 }
@@ -191,7 +157,7 @@ pub enum PlayerEvent {
 /// Side effects emitted by [`PlayerMachine::handle`] in exact execution order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayerEffect {
-    /// Drops the retained picture (on unsafe gate, different film, user stop, EOF, 401, SIGTERM).
+    /// Drops the retained picture (on a different film, user stop, EOF, 401, SIGTERM).
     DropPicture,
     SoundOn,
     SoundOff,
@@ -205,31 +171,21 @@ pub enum PlayerEffect {
     StopSession,
 }
 
-/// Pure state machine coordinating sound ownership, safety gate, and workers.
+/// Pure state machine coordinating sound ownership and workers.
 #[derive(Debug)]
 pub struct PlayerMachine {
     state: PlayerState,
-    gate: SafetyGate,
     current_item_key: Option<String>,
     position_ms: u64,
 }
 
 impl PlayerMachine {
     pub fn new() -> Self {
-        Self {
-            state: PlayerState::Idle,
-            gate: SafetyGate::default(),
-            current_item_key: None,
-            position_ms: 0,
-        }
+        Self { state: PlayerState::Idle, current_item_key: None, position_ms: 0 }
     }
 
     pub fn state(&self) -> &PlayerState {
         &self.state
-    }
-
-    pub fn gate(&self) -> SafetyGate {
-        self.gate
     }
 
     pub fn position_ms(&self) -> u64 {
@@ -241,18 +197,8 @@ impl PlayerMachine {
         let mut out = Vec::new();
         match event {
             PlayerEvent::Start { item_key, offset_ms } => {
-                let different_film = self.current_item_key.as_deref() != Some(item_key.as_str());
-                if different_film {
+                if self.current_item_key.as_deref() != Some(item_key.as_str()) {
                     out.push(PlayerEffect::DropPicture);
-                }
-                if !self.gate.safe {
-                    if !different_film {
-                        out.push(PlayerEffect::DropPicture);
-                    }
-                    self.current_item_key = Some(item_key);
-                    self.position_ms = offset_ms;
-                    self.state = PlayerState::Stopped { error: None };
-                    return out;
                 }
                 if let PlayerState::Active(prev) = self.state {
                     self.tear_down_active(prev, &mut out);
@@ -270,7 +216,7 @@ impl PlayerMachine {
                 }
             }
             PlayerEvent::Resume => {
-                if matches!(self.state, PlayerState::Stopped { .. }) && self.gate.safe {
+                if matches!(self.state, PlayerState::Stopped { .. }) {
                     self.state = PlayerState::Active(ActiveState::new());
                     out.push(PlayerEffect::SpawnSession { offset_ms: self.position_ms });
                 }
@@ -357,16 +303,6 @@ impl PlayerMachine {
                     }
                 }
             },
-            PlayerEvent::Safety(gate) => {
-                self.gate = gate;
-                if !gate.safe {
-                    out.push(PlayerEffect::DropPicture);
-                    if let PlayerState::Active(prev) = self.state {
-                        self.tear_down_active(prev, &mut out);
-                        self.state = PlayerState::Stopped { error: None };
-                    }
-                }
-            }
             PlayerEvent::AppStopping => {
                 out.push(PlayerEffect::DropPicture);
                 if let PlayerState::Active(prev) = self.state {
@@ -421,14 +357,6 @@ impl Default for PlayerMachine {
 mod tests {
     use super::*;
 
-    fn safe_gate() -> SafetyGate {
-        SafetyGate { safe: true, reason: None }
-    }
-
-    fn unsafe_gate() -> SafetyGate {
-        SafetyGate { safe: false, reason: Some("parking brake released") }
-    }
-
     fn ready_status(buffered: bool) -> SessionStatus {
         SessionStatus {
             audio_ready: true,
@@ -441,29 +369,11 @@ mod tests {
 
     fn playing_machine() -> PlayerMachine {
         let mut m = PlayerMachine::new();
-        m.handle(PlayerEvent::Safety(safe_gate()));
         m.handle(PlayerEvent::Start { item_key: "/film/1".into(), offset_ms: 10_000 });
         m.handle(PlayerEvent::Session(ready_status(true)));
         m.handle(PlayerEvent::Sound(SoundNotice::Playing));
         assert!(matches!(m.state(), PlayerState::Active(a) if a.runs()));
         m
-    }
-
-    #[test]
-    fn safety_gate_read_uses_car_signals_fail_closed() {
-        let make_ok = || {
-            Car::unknown()
-                .with(signal::IGNITION, true)
-                .with(signal::SPEED_KMH, 0.0)
-                .with(signal::PARKING_BRAKE, true)
-        };
-        assert!(SafetyGate::read(&make_ok()).safe);
-        assert!(!SafetyGate::read(&Car::unknown()).safe);
-        assert!(!SafetyGate::read(&make_ok().with(signal::IGNITION, false)).safe);
-        assert!(!SafetyGate::read(&make_ok().with(signal::SPEED_KMH, 1.0)).safe);
-        assert!(!SafetyGate::read(&make_ok().with(signal::PARKING_BRAKE, false)).safe);
-        let no_brake = Car::unknown().with(signal::IGNITION, true).with(signal::SPEED_KMH, 0.0);
-        assert!(!SafetyGate::read(&no_brake).safe);
     }
 
     #[test]
@@ -486,7 +396,6 @@ mod tests {
     #[test]
     fn sound_playing_and_lost_ignored_before_asking() {
         let mut m = PlayerMachine::new();
-        m.handle(PlayerEvent::Safety(safe_gate()));
         m.handle(PlayerEvent::Start { item_key: "/film/1".into(), offset_ms: 0 });
         assert!(m.handle(PlayerEvent::Sound(SoundNotice::Playing)).is_empty());
         assert!(m.handle(PlayerEvent::Sound(SoundNotice::Lost)).is_empty());
@@ -513,14 +422,11 @@ mod tests {
     }
 
     #[test]
-    fn radio_keeps_picture_while_brake_and_different_film_drop_it() {
+    fn radio_keeps_picture_while_different_film_drops_it() {
         let mut m = playing_machine();
         let fx_lost = m.handle(PlayerEvent::Sound(SoundNotice::Lost));
         assert!(!fx_lost.contains(&PlayerEffect::DropPicture));
         assert_eq!(*m.state(), PlayerState::Stopped { error: None });
-
-        let fx_brake = m.handle(PlayerEvent::Safety(unsafe_gate()));
-        assert!(fx_brake.contains(&PlayerEffect::DropPicture));
 
         let mut m2 = playing_machine();
         let fx_new = m2.handle(PlayerEvent::Start { item_key: "/film/2".into(), offset_ms: 0 });

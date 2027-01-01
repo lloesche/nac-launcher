@@ -9,7 +9,6 @@
 //! Control files watched in `<ctrl_dir>`:
 //!   - `pause`: while present, calls `player.pause()`; when removed, `player.resume()`.
 //!   - `call`: while present, feeds `SoundNotice::Paused`; when removed, `SoundNotice::Playing`.
-//!   - `unsafe`: feeds `SafetyGate { safe: false }` (0 ms stop).
 //!   - `stop`: calls `player.stop()` and exits cleanly.
 
 #[cfg(unix)]
@@ -27,7 +26,7 @@ fn main() -> std::process::ExitCode {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use drive_in::player::Player;
-    use drive_in::player::state::{PlayerState, SafetyGate};
+    use drive_in::player::state::PlayerState;
     use drive_in::player::stream::{PlayItem, PlexTarget};
     use nac_app::SoundNotice;
     use nac_app::runtime::handover::{ClientMsg, ServerMsg, WINDOW_SOCK_PATH};
@@ -161,7 +160,6 @@ fn main() -> std::process::ExitCode {
     let mut cfg = Config::default().with_root_store(roots);
     cfg.clock = Arc::new(CertValidClock);
     let mut player = Player::new(cfg);
-    player.on_safety(SafetyGate { safe: true, reason: None });
     player.on_picture_visible(true);
     player.start(
         PlexTarget {
@@ -204,13 +202,6 @@ fn main() -> std::process::ExitCode {
         };
 
     while Instant::now() < deadline {
-        if ctrl_dir.join("unsafe").exists() {
-            player.on_safety(SafetyGate { safe: false, reason: Some("parking brake released") });
-            flush_sound_req(&mut player, &mut sock, saw_sound_lost, &mut auto_sound_on_after_lost);
-            println!("STOPPED_UNSAFE");
-            let _ = io::stdout().flush();
-            break;
-        }
         if ctrl_dir.join("stop").exists() {
             player.stop();
             flush_sound_req(&mut player, &mut sock, saw_sound_lost, &mut auto_sound_on_after_lost);

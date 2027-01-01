@@ -1,6 +1,6 @@
 //! Drawing for Drive-in's playback controls page (800×424 overlay screens).
 //!
-//! Draws only the UI overlay (or solid navy background on `Loading`, `Error`, `ParkedOnly`, and
+//! Draws only the UI overlay (or solid navy background on `Loading`, `Error`, and
 //! `Resume { on_black: true }`); the video frame itself is composited underneath by the GLES2
 //! touchscreen renderer.
 
@@ -26,16 +26,6 @@ pub fn draw(canvas: &mut Canvas, info: &PlaybackInfo, screen: &PlaybackScreen) {
     match screen {
         PlaybackScreen::Playing => {
             // Unobstructed picture: draw nothing on the UI overlay.
-        }
-        PlaybackScreen::ParkedOnly => {
-            look::fill(canvas, Rect::new(0.0, 0.0, WIDTH, HEIGHT), look::BACKGROUND);
-            Icon::Back.draw(canvas, BACK_BUTTON.centre(), look::PRIMARY);
-            draw_parking_icon(canvas, (MIDDLE, 174.0));
-            canvas.text(
-                "Apply the parking brake to watch",
-                (MIDDLE, 260.0),
-                &look::centred(32.0, look::PRIMARY),
-            );
         }
         PlaybackScreen::Loading { frame } => {
             look::fill(canvas, Rect::new(0.0, 0.0, WIDTH, HEIGHT), look::BACKGROUND);
@@ -221,13 +211,6 @@ fn draw_spinner(canvas: &mut Canvas, (cx, cy): (f32, f32), radius: f32, step: us
         let r = if dist == 0 { 5.0 * scale } else { 4.2 * scale };
         canvas.fill(Shape::circle((x, y), r), color);
     }
-}
-
-fn draw_parking_icon(canvas: &mut Canvas, (cx, cy): (f32, f32)) {
-    canvas.stroke(Shape::circle((cx, cy), 22.0), 3.0, look::ACCENT);
-    canvas.stroke(Shape::arc((cx, cy), 30.0, -35.0, 70.0), 3.0, look::ACCENT);
-    canvas.stroke(Shape::arc((cx, cy), 30.0, 145.0, 70.0), 3.0, look::ACCENT);
-    canvas.text("P", (cx, cy + 10.0), &look::centred(28.0, look::ACCENT));
 }
 
 /// Solid filled diagonal telephone handset centred at `(cx, cy)`.
