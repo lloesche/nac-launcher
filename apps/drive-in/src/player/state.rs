@@ -4,6 +4,9 @@
 //! (`user_paused`, `audio_ready`, `buffered`, `sound`). Video decoding follows visibility alone
 //! (not `runs()`), so pause, call, loading, and seek never force a 2-4 s keyframe stall.
 //! Picture display is derived purely from `(state, picture_visible)` in [`super::Player`].
+//!
+//! Without its sound, a film goes on only on the top screen. On the touchscreen it stops until the
+//! user resumes it.
 
 use nac_app::SoundNotice;
 
@@ -61,7 +64,10 @@ pub enum SoundStatus {
     NotAsked,
     Asked,
     Playing,
+    /// A phone call has it for now.
     Paused,
+    /// Another source took it. Only the user's wish to play asks for it again.
+    Lost,
 }
 
 /// Independent facts governing an active playback session.
@@ -83,12 +89,13 @@ impl ActiveState {
         }
     }
 
-    /// True iff audio and picture should actively run right now.
+    /// True iff audio and picture should actively run right now. A film without its sound runs, too:
+    /// its sound stream is its clock, and is silent then.
     pub const fn runs(&self) -> bool {
         !self.user_paused
             && self.audio_ready
             && self.buffered
-            && matches!(self.sound, SoundStatus::Playing)
+            && matches!(self.sound, SoundStatus::Playing | SoundStatus::Lost)
     }
 
     /// User-visible status derived from the four independent facts.
@@ -150,6 +157,10 @@ pub enum PlayerEvent {
     /// Snapshot polled from the current session on each step.
     Session(SessionStatus),
     Sound(SoundNotice),
+    /// Whether the picture is on the top screen.
+    OnTopScreen(bool),
+    /// A dashboard took the top screen from the film.
+    ScreenLost,
     /// Graceful process shutdown (`SIGTERM` / another app took touchscreen / Stop button).
     AppStopping,
 }
@@ -177,11 +188,17 @@ pub struct PlayerMachine {
     state: PlayerState,
     current_item_key: Option<String>,
     position_ms: u64,
+    on_top_screen: bool,
 }
 
 impl PlayerMachine {
     pub fn new() -> Self {
-        Self { state: PlayerState::Idle, current_item_key: None, position_ms: 0 }
+        Self {
+            state: PlayerState::Idle,
+            current_item_key: None,
+            position_ms: 0,
+            on_top_screen: false,
+        }
     }
 
     pub fn state(&self) -> &PlayerState {
@@ -225,7 +242,15 @@ impl PlayerMachine {
                 self.update_active(|a| a.user_paused = true, &mut out);
             }
             PlayerEvent::UserResume => {
-                self.update_active(|a| a.user_paused = false, &mut out);
+                self.update_active(
+                    |a| {
+                        a.user_paused = false;
+                        if a.sound == SoundStatus::Lost {
+                            a.sound = SoundStatus::NotAsked;
+                        }
+                    },
+                    &mut out,
+                );
             }
             PlayerEvent::UserStop => {
                 out.push(PlayerEffect::DropPicture);
@@ -294,15 +319,22 @@ impl PlayerMachine {
                     );
                 }
                 SoundNotice::Lost => {
-                    if let PlayerState::Active(prev) = self.state
-                        && prev.sound != SoundStatus::NotAsked
-                    {
-                        self.tear_down_active(prev, &mut out);
-                        // Keep the last picture (do NOT emit DropPicture).
-                        self.state = PlayerState::Stopped { error: None };
-                    }
+                    self.update_active(
+                        |a| {
+                            if a.sound != SoundStatus::NotAsked {
+                                a.sound = SoundStatus::Lost;
+                            }
+                        },
+                        &mut out,
+                    );
+                    self.stop_if_silent_on_touchscreen(&mut out);
                 }
             },
+            PlayerEvent::OnTopScreen(on_top) => {
+                self.on_top_screen = on_top;
+                self.stop_if_silent_on_touchscreen(&mut out);
+            }
+            PlayerEvent::ScreenLost => self.stop_resumable(&mut out),
             PlayerEvent::AppStopping => {
                 out.push(PlayerEffect::DropPicture);
                 if let PlayerState::Active(prev) = self.state {
@@ -333,6 +365,22 @@ impl PlayerMachine {
         let is_running = active.runs();
         if was_running != is_running {
             out.push(PlayerEffect::CorkAudio(!is_running));
+        }
+    }
+
+    fn stop_if_silent_on_touchscreen(&mut self, out: &mut Vec<PlayerEffect>) {
+        if !self.on_top_screen
+            && matches!(self.state, PlayerState::Active(a) if a.sound == SoundStatus::Lost)
+        {
+            self.stop_resumable(out);
+        }
+    }
+
+    /// Ends the session until the user resumes. The last picture stays (no `DropPicture`).
+    fn stop_resumable(&mut self, out: &mut Vec<PlayerEffect>) {
+        if let PlayerState::Active(prev) = self.state {
+            self.tear_down_active(prev, out);
+            self.state = PlayerState::Stopped { error: None };
         }
     }
 
@@ -390,7 +438,68 @@ mod tests {
                 sound: if sound_playing { SoundStatus::Playing } else { SoundStatus::Paused },
             };
             assert_eq!(a.runs(), !user_paused && audio_ready && buffered && sound_playing);
+            let silent = ActiveState { sound: SoundStatus::Lost, ..a };
+            assert_eq!(silent.runs(), !user_paused && audio_ready && buffered);
         }
+    }
+
+    #[test]
+    fn without_its_sound_a_film_goes_on_only_on_the_top_screen() {
+        let stops = |fx: &[PlayerEffect]| {
+            fx.contains(&PlayerEffect::StopSession) && !fx.contains(&PlayerEffect::DropPicture)
+        };
+
+        // On the touchscreen it stops, and keeps its picture.
+        let mut m = playing_machine();
+        assert!(stops(&m.handle(PlayerEvent::Sound(SoundNotice::Lost))));
+        assert_eq!(*m.state(), PlayerState::Stopped { error: None });
+
+        // On the top screen nothing stops, nothing is corked, and nothing is asked for.
+        let mut m = playing_machine();
+        assert_eq!(m.handle(PlayerEvent::OnTopScreen(true)), []);
+        assert_eq!(m.handle(PlayerEvent::Sound(SoundNotice::Lost)), []);
+        assert!(matches!(m.state(), PlayerState::Active(a) if a.runs()));
+        assert_eq!(m.handle(PlayerEvent::Session(ready_status(true))), []);
+        // Back on the touchscreen, the user decides about the sound.
+        assert!(stops(&m.handle(PlayerEvent::OnTopScreen(false))));
+        assert_eq!(*m.state(), PlayerState::Stopped { error: None });
+
+        // With its sound, it just moves.
+        let mut m = playing_machine();
+        m.handle(PlayerEvent::OnTopScreen(true));
+        assert_eq!(m.handle(PlayerEvent::OnTopScreen(false)), []);
+        assert!(matches!(m.state(), PlayerState::Active(a) if a.runs()));
+    }
+
+    #[test]
+    fn pause_and_play_asks_for_a_lost_sound_again() {
+        let mut m = playing_machine();
+        m.handle(PlayerEvent::OnTopScreen(true));
+        m.handle(PlayerEvent::Sound(SoundNotice::Lost));
+        assert_eq!(m.handle(PlayerEvent::UserPause), [PlayerEffect::CorkAudio(true)]);
+        assert_eq!(m.handle(PlayerEvent::UserResume), [PlayerEffect::SoundOn]);
+        assert_eq!(
+            m.handle(PlayerEvent::Sound(SoundNotice::Playing)),
+            [PlayerEffect::CorkAudio(false)]
+        );
+
+        // Refused: it goes on without.
+        m.handle(PlayerEvent::UserPause);
+        m.handle(PlayerEvent::Sound(SoundNotice::Lost));
+        m.handle(PlayerEvent::UserResume);
+        let refused = m.handle(PlayerEvent::Sound(SoundNotice::Lost));
+        assert_eq!(refused, [PlayerEffect::CorkAudio(false)]);
+    }
+
+    #[test]
+    fn losing_the_screen_stops_the_film_but_keeps_its_picture() {
+        let mut m = playing_machine();
+        m.handle(PlayerEvent::OnTopScreen(true));
+        assert_eq!(
+            m.handle(PlayerEvent::ScreenLost),
+            [PlayerEffect::CorkAudio(true), PlayerEffect::SoundOff, PlayerEffect::StopSession]
+        );
+        assert_eq!(*m.state(), PlayerState::Stopped { error: None });
     }
 
     #[test]

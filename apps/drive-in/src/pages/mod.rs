@@ -71,8 +71,8 @@ impl PlaybackHost {
     fn open_item<B: Backend>(&mut self, _backend: &B, _item: &crate::plex::Item) -> bool {
         false
     }
-    fn handle_touch<B: Backend>(&mut self, _backend: &B, _touch: Touch) -> bool {
-        false
+    fn handle_touch<B: Backend>(&mut self, _backend: &B, _touch: Touch) -> Option<WindowAction> {
+        None
     }
     fn cancel_touch(&mut self) {}
     fn update(&mut self, _window: Window, _elapsed: Duration) -> bool {
@@ -84,6 +84,13 @@ impl PlaybackHost {
     fn video_frame(&self) -> Option<nac_draw::Nv12Frame> {
         None
     }
+    fn wants_top_screen(&self) -> bool {
+        false
+    }
+    fn top_frame(&self) -> Option<nac_draw::Nv12Frame> {
+        None
+    }
+    fn top_screen(&mut self, _notice: nac_app::TopNotice) {}
     fn sound(&mut self, _notice: nac_app::SoundNotice) {}
     fn take_sound_request(&mut self) -> Option<bool> {
         None
@@ -543,6 +550,22 @@ impl<B: Backend> WindowApp for DriveIn<B> {
         self.playback.video_frame()
     }
 
+    fn wants_top_screen(&self) -> bool {
+        self.playback.wants_top_screen()
+    }
+
+    fn top_frame(&self) -> Option<nac_draw::Nv12Frame> {
+        self.playback.top_frame()
+    }
+
+    fn top_screen(&mut self, notice: nac_app::TopNotice) {
+        self.playback.top_screen(notice);
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.playback.is_active()
+    }
+
     fn sound(&mut self, notice: nac_app::SoundNotice) {
         self.playback.sound(notice);
     }
@@ -557,8 +580,10 @@ impl<B: Backend> WindowApp for DriveIn<B> {
 
     fn touch(&mut self, touch: Touch) {
         if self.playback.is_active() {
-            if self.playback.handle_touch(&self.backend, touch) {
-                self.after_playback_ended();
+            match self.playback.handle_touch(&self.backend, touch) {
+                Some(WindowAction::Keep) => self.after_playback_ended(),
+                Some(WindowAction::Close) => self.closing = true,
+                None => {}
             }
             return;
         }

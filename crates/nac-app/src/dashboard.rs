@@ -75,14 +75,24 @@ pub fn dashboard(app: impl Dashboard) -> ExitCode {
 #[cfg(unix)]
 pub(crate) use beat::Beat;
 #[cfg(any(test, unix))]
-pub(crate) use beat::{IgnitionEdge, STEP_INTERVAL, health_status};
+pub(crate) use beat::{
+    IgnitionEdge, SCREEN_STUCK_LIMIT, STEP_INTERVAL, cluster_view, health_status,
+};
 
 #[cfg(any(test, unix))]
 mod beat {
     use std::time::{Duration, Instant};
 
+    use nac_draw::top_screen::TopView;
+
     use crate::Health;
     use crate::car::Car;
+    use crate::signal::CLUSTER_DISPLAY_MODE;
+
+    /// Duration after which a silent top-screen worker thread counts as stuck and stops watchdog
+    /// pings. Changing the view takes two calls to the window manager, and its library gives up on
+    /// each only after six seconds.
+    pub(crate) const SCREEN_STUCK_LIMIT: Duration = Duration::from_secs(15);
 
     /// Steady app step period: 30 steps per second (~33.33 ms).
     pub(crate) const STEP_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
@@ -107,6 +117,12 @@ mod beat {
                 (false, false)
             }
         }
+    }
+
+    /// The view that the instrument cluster has for the app, from CAN `0x2D7`: full or half, and
+    /// hidden for a pop-up, an unknown mode, or while the ignition is off.
+    pub(crate) fn cluster_view(car: &Car) -> TopView {
+        car.get(CLUSTER_DISPLAY_MODE).map_or(TopView::Hidden, TopView::from_can_mode)
     }
 
     /// Formats the systemd `STATUS=` text with library priority: `Car` > `extra` > `app`.
@@ -163,16 +179,13 @@ mod runner {
     use nac_draw::top_screen::TopView;
 
     use super::Dashboard;
-    pub(crate) use super::beat::{Beat, IgnitionEdge, STEP_INTERVAL, health_status};
+    pub(crate) use super::beat::{
+        Beat, IgnitionEdge, SCREEN_STUCK_LIMIT, STEP_INTERVAL, cluster_view, health_status,
+    };
     use crate::accel::{AccelCalibrator, AccelEvent, STANDSTILL_MAX_KMH};
     use crate::car::Car;
-    use crate::signal::{CLUSTER_DISPLAY_MODE, FORWARD_G, SIDEWAYS_G, SPEED_KMH};
+    use crate::signal::{FORWARD_G, SIDEWAYS_G, SPEED_KMH};
     use crate::systemd::Systemd;
-
-    /// Duration after which a silent top-screen worker thread counts as stuck and stops watchdog
-    /// pings. Changing the view takes two calls to the window manager, and its library gives up on
-    /// each only after six seconds.
-    const SCREEN_STUCK_LIMIT: Duration = Duration::from_secs(15);
 
     /// Duration after which missing 50 Hz accelerometer samples make `FORWARD_G` / `SIDEWAYS_G`
     /// unknown again (so a stalled I2C bus never leaves stale g-forces frozen on screen).
@@ -263,10 +276,7 @@ mod runner {
                 car.apply_local(SIDEWAYS_G, None, now);
             }
 
-            // Wanted view from CAN 0x2D7 (full, half; pop-up, unknown, or ignition off -> hidden).
-            let wanted =
-                car.get(CLUSTER_DISPLAY_MODE).map_or(TopView::Hidden, TopView::from_can_mode);
-            self.display.set_view(wanted);
+            self.display.set_view(cluster_view(car));
 
             car.set_step_time(now);
             self.app.update(car, elapsed);
@@ -301,6 +311,7 @@ mod unit_live {
     use super::runner::{Beat, DashboardDisplay, DashboardStep, STEP_INTERVAL};
     use crate::accel::{AccelEvent, AccelReader};
     use crate::car::Car;
+    use crate::navigation::{MapView, Navigation};
     use crate::process;
     use crate::sensor::SensorSession;
     use crate::shutdown::Shutdown;
@@ -338,6 +349,7 @@ mod unit_live {
         let mut session: SensorSession<UnixStream> =
             SensorSession::new(now, &[IGNITION_ID, CLUSTER_DISPLAY_MODE_ID]);
         let mut runner = DashboardStep::new(app, TopScreen::start());
+        let mut navigation = Navigation::new();
         let mut beat = Beat::new(now, STEP_INTERVAL);
         let mut accel: Option<AccelReader> = None;
         let mut accel_buf: Vec<AccelEvent> = Vec::with_capacity(16);
@@ -359,6 +371,8 @@ mod unit_live {
                     reader.drain(&mut accel_buf);
                 }
                 runner.tick(now, elapsed, &mut car, &accel_buf, &mut systemd);
+                let screen = Some(runner.display.view_changes());
+                navigation.step(now, screen, MapView::of(&car), &mut open);
                 session.subscribe(&car.requested_sensor_ids());
                 if accel.is_none() && car.needs_accelerometer() {
                     accel = Some(AccelReader::start());
@@ -371,6 +385,10 @@ mod unit_live {
         // Notify systemd and return the top screen to navigation before closing the I2C receiver.
         systemd.stopping();
         drop(runner);
+        // The cluster may have changed its view meanwhile.
+        let now = Instant::now();
+        let _ = session.step(now, &mut car, &mut open);
+        navigation.finish(now, MapView::of(&car));
         drop(accel);
         std::process::ExitCode::SUCCESS
     }

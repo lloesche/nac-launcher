@@ -155,6 +155,9 @@ pub(crate) struct SharedControl {
     pub(crate) stop_deadline: Mutex<Option<Instant>>,
     pub(crate) corked: AtomicBool,
     pub(crate) user_paused: AtomicBool,
+    /// The film's sound is gone: what is written to the sink is silence, so that the film keeps its
+    /// clock and can't be heard over the source that took the sound.
+    pub(crate) silent: AtomicBool,
     pub(crate) audio_ready: AtomicBool,
     pub(crate) has_local_data: AtomicBool,
     pub(crate) ended: AtomicBool,
@@ -334,6 +337,7 @@ impl PlaybackSession {
             stop_deadline: Mutex::new(None),
             corked: AtomicBool::new(true),
             user_paused: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             audio_ready: AtomicBool::new(false),
             has_local_data: AtomicBool::new(false),
             ended: AtomicBool::new(false),
@@ -427,6 +431,11 @@ impl PlaybackSession {
 
     pub fn set_user_paused(&self, user_paused: bool) {
         self.control.user_paused.store(user_paused, Ordering::Release);
+    }
+
+    /// Whether the film goes on without its sound.
+    pub fn set_silent(&self, silent: bool) {
+        self.control.silent.store(silent, Ordering::Release);
     }
 
     /// Toggles video decoding atomically with clearing the 3-frame output queue (both on disable
@@ -836,7 +845,7 @@ fn run_playback_worker<S, F, D>(
             last_audio_progress = Instant::now();
         }
 
-        // 3. When the picture turns off (Covered/Closed), close the decoder immediately so
+        // 3. When the picture is on no screen any more, close the decoder immediately so
         //    CarPlay and unit media have the video chip to themselves.
         let decode_video = control.video.lock().unwrap().decode_video;
         if !decode_video {
@@ -929,11 +938,14 @@ fn run_playback_worker<S, F, D>(
             let need_bytes = front.samples.len() * 2;
             match sink.writable_bytes() {
                 Ok(avail) if avail >= need_bytes => {
-                    let frame = cur.pending_pcm.pop_front().unwrap();
+                    let mut frame = cur.pending_pcm.pop_front().unwrap();
                     cur.pending_pcm_samples =
                         cur.pending_pcm_samples.saturating_sub(frame.samples.len());
                     if first_pts_us.is_none() {
                         first_pts_us = frame.pts_us;
+                    }
+                    if control.silent.load(Ordering::Acquire) {
+                        frame.samples.fill(0);
                     }
                     if let Err(err) = sink.write_pcm(&frame.samples, frame.pts_us) {
                         control

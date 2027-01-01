@@ -2,8 +2,8 @@
 //! and `PatternDecoder` (`--features test-decoder`) inside `nac_app::gles_window`.
 //!
 //! Starts on a single library tile; tapping it opens the real playback controls page so live tests
-//! can exercise every touch interaction: start, hide, pause, resume, tap-seek, drag-seek, and
-//! Back.
+//! can exercise every touch interaction: start, hide, pause, resume, tap-seek, drag-seek, to the top
+//! screen and back, and Back.
 
 #[cfg(all(unix, feature = "video-playback"))]
 fn main() -> std::process::ExitCode {
@@ -16,9 +16,11 @@ fn main() -> std::process::ExitCode {
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    use drive_in::pages::playback::{PlaybackHost, PlaybackInfo};
+    use drive_in::pages::playback::{PlaybackCommand, PlaybackHost, PlaybackInfo};
     use drive_in::player::stream::{PlayItem, PlexTarget};
-    use nac_app::{Car, Color, Shape, SoundNotice, Touch, Window, WindowAction, WindowApp};
+    use nac_app::{
+        Car, Color, Shape, SoundNotice, TopNotice, Touch, Window, WindowAction, WindowApp,
+    };
     use nac_draw::{Canvas, Nv12Frame};
     use nac_http::{Clock, Config};
     use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
@@ -137,6 +139,7 @@ fn main() -> std::process::ExitCode {
         srv_done: Arc<AtomicBool>,
         last_metrics: std::time::Instant,
         presented: u64,
+        closing: bool,
     }
 
     impl PageProbeApp {
@@ -166,7 +169,7 @@ fn main() -> std::process::ExitCode {
                 self.log_metrics("end");
                 eprintln!("PAGE_ENDED");
             }
-            WindowAction::Keep
+            if std::mem::take(&mut self.closing) { WindowAction::Close } else { WindowAction::Keep }
         }
 
         fn draw(&self, canvas: &mut Canvas) {
@@ -183,6 +186,23 @@ fn main() -> std::process::ExitCode {
             self.playback.video_frame()
         }
 
+        fn wants_top_screen(&self) -> bool {
+            self.playback.wants_top_screen()
+        }
+
+        fn top_frame(&self) -> Option<Nv12Frame> {
+            self.playback.top_frame()
+        }
+
+        fn top_screen(&mut self, notice: TopNotice) {
+            eprintln!("PAGE_TOP={notice:?}");
+            self.playback.top_screen(notice);
+        }
+
+        fn is_idle(&self) -> bool {
+            !self.playback.is_active()
+        }
+
         fn on_submit_timing(&mut self, _timing: nac_app::SubmitTiming) {
             self.presented = self.presented.saturating_add(1);
         }
@@ -190,12 +210,10 @@ fn main() -> std::process::ExitCode {
         fn touch(&mut self, touch: Touch) {
             if self.playback.is_active() {
                 if let Some(cmd) = self.playback.touch(touch) {
-                    if matches!(
-                        cmd,
-                        drive_in::pages::playback::PlaybackCommand::Resume
-                            | drive_in::pages::playback::PlaybackCommand::Retry
-                    ) {
-                        self.playback.resume();
+                    match cmd {
+                        PlaybackCommand::Resume | PlaybackCommand::Retry => self.playback.resume(),
+                        PlaybackCommand::CloseWindow => self.closing = true,
+                        _ => {}
                     }
                     eprintln!("PAGE_CMD={cmd:?}");
                 }
@@ -255,6 +273,7 @@ fn main() -> std::process::ExitCode {
         srv_done,
         last_metrics: std::time::Instant::now(),
         presented: 0,
+        closing: false,
     };
 
     #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]

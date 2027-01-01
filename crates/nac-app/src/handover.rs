@@ -29,6 +29,10 @@ pub const WINDOW_HEIGHT: i32 = 425;
 /// systemd to stop it.
 pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The same for `TOP OFF` after `TOP LOST`: an app that is still opening the top screen can't be
+/// interrupted, which takes about 5 seconds.
+pub const TOP_RELEASE_TIMEOUT: Duration = Duration::from_secs(8);
+
 /// Maximum time the launcher waits for a newly started `kind = "window"` app to connect and send
 /// `HELLO` before dropping the pending handover request.
 pub const START_WINDOW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -54,6 +58,39 @@ pub enum SoundNotice {
     Lost,
 }
 
+/// A windowed app's word on the top screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopRequest {
+    /// It asks for the screen.
+    On,
+    /// It is connected again and has had the screen all along. Not a new wish: a dashboard that the
+    /// user chose while no launcher knew of the picture wins.
+    Held,
+    /// It gave the screen back, or no longer waits for it. The end of its connection counts as this.
+    Off,
+}
+
+impl TopRequest {
+    /// What the app says on its next connection, now that the launcher said `TOP YOURS`. One that
+    /// crossed `TOP OFF` changes nothing.
+    #[cfg(any(test, unix))]
+    fn granted(self) -> Self {
+        if self == Self::On { Self::Held } else { self }
+    }
+}
+
+/// The launcher's word on the top screen, which a windowed app asks for with `TOP ON`.
+///
+/// The app answers `Lost` with `TOP OFF` once its picture is gone, or is stopped after
+/// [`TOP_RELEASE_TIMEOUT`]. It also sends `TOP OFF` when it gives up waiting for `Yours`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopNotice {
+    /// No dashboard is left: open it. Sent again to an app that asks again.
+    Yours,
+    /// Give it back, or stop waiting for it.
+    Lost,
+}
+
 /// Message sent from `nac-launcher` to a windowed app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerMsg {
@@ -63,6 +100,7 @@ pub enum ServerMsg {
     SoundPlaying,
     SoundPaused,
     SoundLost,
+    Top(TopNotice),
 }
 
 impl ServerMsg {
@@ -83,6 +121,8 @@ impl ServerMsg {
             Self::SoundPlaying => b"SOUND PLAYING\n",
             Self::SoundPaused => b"SOUND PAUSED\n",
             Self::SoundLost => b"SOUND LOST\n",
+            Self::Top(TopNotice::Yours) => b"TOP YOURS\n",
+            Self::Top(TopNotice::Lost) => b"TOP LOST\n",
         }
     }
 
@@ -95,6 +135,8 @@ impl ServerMsg {
             "SOUND PLAYING" => Some(Self::SoundPlaying),
             "SOUND PAUSED" => Some(Self::SoundPaused),
             "SOUND LOST" => Some(Self::SoundLost),
+            "TOP YOURS" => Some(Self::Top(TopNotice::Yours)),
+            "TOP LOST" => Some(Self::Top(TopNotice::Lost)),
             _ => None,
         }
     }
@@ -112,6 +154,7 @@ pub enum ClientMsg {
     Released,
     SoundOn,
     SoundOff,
+    Top(TopRequest),
 }
 
 impl ClientMsg {
@@ -122,6 +165,9 @@ impl ClientMsg {
             Self::Released => b"RELEASED\n".to_vec(),
             Self::SoundOn => b"SOUND ON\n".to_vec(),
             Self::SoundOff => b"SOUND OFF\n".to_vec(),
+            Self::Top(TopRequest::On) => b"TOP ON\n".to_vec(),
+            Self::Top(TopRequest::Held) => b"TOP ON HELD\n".to_vec(),
+            Self::Top(TopRequest::Off) => b"TOP OFF\n".to_vec(),
         }
     }
 
@@ -131,6 +177,9 @@ impl ClientMsg {
             "RELEASED" => return Some(Self::Released),
             "SOUND ON" => return Some(Self::SoundOn),
             "SOUND OFF" => return Some(Self::SoundOff),
+            "TOP ON" => return Some(Self::Top(TopRequest::On)),
+            "TOP ON HELD" => return Some(Self::Top(TopRequest::Held)),
+            "TOP OFF" => return Some(Self::Top(TopRequest::Off)),
             _ => {}
         }
         let rest = trimmed.strip_prefix("HELLO ")?.trim();
@@ -145,6 +194,17 @@ impl ClientMsg {
             _ => None,
         }
     }
+}
+
+/// What an app says first on a new connection. The end of the last one ended its wish for the top
+/// screen, too, so an app that still waits for it, or has it, says so again.
+#[cfg(any(test, unix))]
+fn greeting(id: &str, had_window: bool, top: TopRequest) -> Vec<u8> {
+    let mut lines = ClientMsg::Hello { id: id.to_owned(), had_window }.encode();
+    if top != TopRequest::Off {
+        lines.extend(ClientMsg::Top(top).encode());
+    }
+    lines
 }
 
 /// Wayland surface transition requested by [`HandoverHost`] for `nac-launcher`.
@@ -383,7 +443,10 @@ pub mod unix {
 
     use crate::runtime::{RECONNECT_BACKOFFS, log};
 
-    use super::{ClientMsg, HandoverHost, HostAction, MAX_LINE_BYTES, ServerMsg, SurfaceCmd};
+    use super::{
+        ClientMsg, HandoverHost, HostAction, MAX_LINE_BYTES, ServerMsg, SurfaceCmd, TopNotice,
+        TopRequest,
+    };
 
     /// Upper bound on concurrent handover socket peers to prevent FD exhaustion.
     pub const MAX_PEERS: usize = 32;
@@ -507,6 +570,7 @@ pub mod unix {
         peers: BTreeMap<u64, PeerConn>,
         host: HandoverHost,
         sound_events: Vec<SoundEvent>,
+        top_requests: Vec<(String, TopRequest)>,
     }
 
     impl HandoverServer {
@@ -520,6 +584,7 @@ pub mod unix {
                 peers: BTreeMap::new(),
                 host: HandoverHost::new(),
                 sound_events: Vec::new(),
+                top_requests: Vec::new(),
             };
             server.try_bind(Instant::now());
             server
@@ -535,6 +600,20 @@ pub mod unix {
             let msg = ServerMsg::from_sound(notice);
             if let Some(peer) = self.peers.get_mut(&cid) {
                 let _ = peer.conn.queue(msg.encode());
+            }
+        }
+
+        /// Drains the apps' top screen requests since the last call, in the order they were made.
+        pub fn take_top_requests(&mut self) -> Vec<(String, TopRequest)> {
+            std::mem::take(&mut self.top_requests)
+        }
+
+        /// Sends `TOP YOURS` or `TOP LOST` to app `id`, if still connected.
+        pub fn send_top(&mut self, id: &str, notice: TopNotice) {
+            if let Some(cid) = self.find_cid(id)
+                && let Some(peer) = self.peers.get_mut(&cid)
+            {
+                let _ = peer.conn.queue(ServerMsg::Top(notice).encode());
             }
         }
 
@@ -673,6 +752,7 @@ pub mod unix {
                             if let Some(old_cid) = self.find_cid(&id) {
                                 self.peers.remove(&old_cid);
                                 self.sound_events.push(SoundEvent::Disconnected(old_cid));
+                                self.top_requests.push((id.clone(), TopRequest::Off));
                                 let acts = self.host.on_disconnect(&id);
                                 to_stop.extend(self.apply_io_actions(&acts, on_surface));
                             }
@@ -693,6 +773,11 @@ pub mod unix {
                         }
                         ClientMsg::SoundOff => {
                             self.sound_events.push(SoundEvent::Off(cid));
+                        }
+                        ClientMsg::Top(request) => {
+                            if let Some(id) = self.peers.get(&cid).and_then(|p| p.id.clone()) {
+                                self.top_requests.push((id, request));
+                            }
                         }
                     }
                 }
@@ -722,6 +807,7 @@ pub mod unix {
                 if let Some(id) = peer.id
                     && self.find_cid(&id).is_none()
                 {
+                    self.top_requests.push((id.clone(), TopRequest::Off));
                     let acts = self.host.on_disconnect(&id);
                     to_stop.extend(self.apply_io_actions(&acts, on_surface));
                 }
@@ -769,6 +855,8 @@ pub mod unix {
         held: bool,
         sound_active: bool,
         pending_sound_lost: bool,
+        /// Repeated on a new connection.
+        top: TopRequest,
         recover_on_hello: bool,
         retry_idx: usize,
         next_retry: Option<Instant>,
@@ -783,6 +871,7 @@ pub mod unix {
                 held: false,
                 sound_active: false,
                 pending_sound_lost: false,
+                top: TopRequest::Off,
                 recover_on_hello: false,
                 retry_idx: 0,
                 next_retry: None,
@@ -823,9 +912,11 @@ pub mod unix {
                         ServerMsg::Show => self.held = true,
                         ServerMsg::Release => self.held = false,
                         ServerMsg::SoundLost => self.sound_active = false,
+                        ServerMsg::Top(TopNotice::Yours) => self.top = self.top.granted(),
                         ServerMsg::Covered(_)
                         | ServerMsg::SoundPlaying
-                        | ServerMsg::SoundPaused => {}
+                        | ServerMsg::SoundPaused
+                        | ServerMsg::Top(TopNotice::Lost) => {}
                     }
                     msgs.push(msg);
                 }
@@ -883,15 +974,22 @@ pub mod unix {
             }
         }
 
+        /// Asks the launcher for the top screen, now or as soon as it is connected, and again after
+        /// every reconnect until it is told [`TopRequest::Off`].
+        pub fn send_top(&mut self, request: TopRequest, now: Instant) {
+            self.top = request;
+            if let Some(ref mut c) = self.conn
+                && !c.queue(&ClientMsg::Top(request).encode())
+            {
+                self.disconnect(now);
+            }
+        }
+
         fn try_connect(&mut self, now: Instant) {
             match nac_dbus::connect_unix_stream(Path::new(&self.path)) {
                 Ok(stream) => {
                     let mut conn = LineConn::new(stream);
-                    let hello = ClientMsg::Hello {
-                        id: self.app_id.clone(),
-                        had_window: self.recover_on_hello,
-                    }
-                    .encode();
+                    let hello = super::greeting(&self.app_id, self.recover_on_hello, self.top);
                     if !conn.queue(&hello) {
                         self.disconnect(now);
                         return;
@@ -1145,5 +1243,113 @@ mod tests {
         assert_eq!(ServerMsg::parse("SOUND PAUSED"), Some(ServerMsg::SoundPaused));
         assert_eq!(ServerMsg::SoundLost.encode(), b"SOUND LOST\n");
         assert_eq!(ServerMsg::parse("SOUND LOST"), Some(ServerMsg::SoundLost));
+    }
+
+    #[test]
+    fn top_screen_messages_round_trip() {
+        for (request, line) in [
+            (TopRequest::On, "TOP ON"),
+            (TopRequest::Held, "TOP ON HELD"),
+            (TopRequest::Off, "TOP OFF"),
+        ] {
+            let msg = ClientMsg::Top(request);
+            assert_eq!(msg.encode(), format!("{line}\n").into_bytes());
+            assert_eq!(ClientMsg::parse(line), Some(msg));
+        }
+        for (notice, line) in [(TopNotice::Yours, "TOP YOURS"), (TopNotice::Lost, "TOP LOST")] {
+            let msg = ServerMsg::Top(notice);
+            assert_eq!(msg.encode(), format!("{line}\n").into_bytes());
+            assert_eq!(ServerMsg::parse(line), Some(msg));
+        }
+    }
+
+    #[test]
+    fn a_new_connection_repeats_the_wish_for_the_top_screen_after_hello() {
+        assert_eq!(greeting("plex", true, TopRequest::On), b"HELLO plex HELD\nTOP ON\n");
+        // An app that only waits asks anew, as above. After `TOP YOURS` it has the screen, unless
+        // that crossed `TOP OFF`.
+        let held = TopRequest::On.granted();
+        assert_eq!(greeting("plex", false, held), b"HELLO plex\nTOP ON HELD\n");
+        assert_eq!(TopRequest::Off.granted(), TopRequest::Off);
+        assert_eq!(greeting("plex", false, TopRequest::Off), b"HELLO plex\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_wish_for_the_top_screen_survives_a_launcher_restart_until_it_is_taken_back() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let sock =
+            std::env::temp_dir().join(format!("nac_top_wish_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let t0 = Instant::now();
+        let mut client = super::unix::HandoverClient::new(&sock, "plex");
+
+        // No launcher yet: the wish waits for it.
+        let _ = client.step(t0);
+        client.send_top(TopRequest::On, t0);
+        let launcher = UnixListener::bind(&sock).unwrap();
+        // Hears the greeting of a new connection, answers, and hangs up, as in a crash.
+        let heard = |client: &mut super::unix::HandoverClient, at: u64, answer: &[u8]| {
+            let now = t0 + Duration::from_secs(at);
+            let _ = client.step(now);
+            let (mut conn, _) = launcher.accept().unwrap();
+            let mut bytes = [0u8; 64];
+            let n = conn.read(&mut bytes).unwrap();
+            conn.write_all(answer).unwrap();
+            drop(conn);
+            let _ = client.step(now);
+            String::from_utf8_lossy(&bytes[..n]).into_owned()
+        };
+        assert_eq!(heard(&mut client, 20, b""), "HELLO plex\nTOP ON\n");
+        assert_eq!(heard(&mut client, 40, b"TOP YOURS\n"), "HELLO plex\nTOP ON\n");
+        assert_eq!(heard(&mut client, 60, b""), "HELLO plex\nTOP ON HELD\n");
+        client.send_top(TopRequest::Off, t0 + Duration::from_secs(61));
+        assert_eq!(heard(&mut client, 80, b"TOP YOURS\n"), "HELLO plex\n");
+        assert_eq!(heard(&mut client, 100, b""), "HELLO plex\n");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn top_screen_requests_carry_the_app_id_and_end_with_the_connection() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        use super::unix::HandoverServer;
+
+        let sock =
+            std::env::temp_dir().join(format!("nac_top_requests_test_{}.sock", std::process::id()));
+        let mut server = HandoverServer::bind(&sock);
+        let t0 = Instant::now();
+        let requests = |server: &mut HandoverServer| {
+            let _ = server.step(t0, &mut |_| {});
+            server.take_top_requests()
+        };
+        let [on, held, off] = [TopRequest::On, TopRequest::Held, TopRequest::Off]
+            .map(|request| ("plex".to_owned(), request));
+
+        // Nobody knows whose request this is before HELLO.
+        let mut first = UnixStream::connect(&sock).unwrap();
+        first.write_all(b"TOP ON\n").unwrap();
+        assert!(requests(&mut server).is_empty());
+        first.write_all(b"HELLO plex\nTOP ON\nTOP OFF\nTOP ON\n").unwrap();
+        assert_eq!(requests(&mut server), [on.clone(), off.clone(), on]);
+
+        // A second connection of the same app ends the first one's request before its own.
+        let mut second = UnixStream::connect(&sock).unwrap();
+        second.write_all(b"HELLO plex\nTOP ON HELD\n").unwrap();
+        assert_eq!(requests(&mut server), [off.clone(), held]);
+
+        server.send_top("plex", TopNotice::Yours);
+        server.send_top("gone", TopNotice::Lost);
+        let mut answer = [0u8; 10];
+        second.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"TOP YOURS\n");
+
+        drop(second);
+        assert_eq!(requests(&mut server), [off]);
+        let _ = std::fs::remove_file(&sock);
     }
 }

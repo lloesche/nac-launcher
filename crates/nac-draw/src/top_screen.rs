@@ -10,7 +10,7 @@
 //! main loop stops answering systemd's watchdog.
 
 use std::io::Write as _;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,12 +33,15 @@ pub enum ScreenTouch {
 #[cfg(all(target_os = "linux", feature = "top-screen"))]
 pub(crate) const TOP_SURFACE_SIZE: (u32, u32) = (800, 480);
 
-/// Maximum number of backend reopenings allowed in one process lifetime.
+/// Maximum number of backend reopenings allowed for one worker.
 ///
 /// Each EGL/window-manager reopen leaks ~15 MB inside the unit's window-manager library; after
 /// `MAX_REOPENS` reopenings the worker logs and exits so its heartbeat stops and systemd restarts
 /// the process with fresh memory.
 const MAX_REOPENS: u32 = 10;
+
+/// How long dropping a screen waits for its worker to give it back, unless a deadline was set.
+const DROP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Timing parameters for the top-screen worker thread (overridden in fast unit tests).
 #[derive(Clone, Copy)]
@@ -171,6 +174,12 @@ pub(crate) trait TopBackend: 'static {
     /// CPU-side handover timings (`upload_us`, `submit_us`).
     fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError>;
 
+    /// Draws black over the last picture, if the screen goes on showing it after
+    /// [`TopView::Hidden`] until somebody else draws there. Called once before hiding.
+    fn blank(&mut self) -> Result<(), TopScreenError> {
+        Ok(())
+    }
+
     /// Non-blocking poll/drain of backend input events (e.g. Wayland `wl_touch`). Returning `Err`
     /// triggers a session drop and reopen.
     fn poll_events(&mut self, _touches: &mut Vec<ScreenTouch>) -> Result<(), TopScreenError> {
@@ -192,6 +201,12 @@ struct Shared {
     video_clear_gen: u64,
     /// Updated by the worker thread when `wanted != Hidden && applied == Some(wanted) && allowed`.
     can_draw: bool,
+    /// The worker has a backend session: the channel and the graphics context are ready.
+    session_open: bool,
+    /// How often the backend was opened.
+    openings: u32,
+    /// How often the backend took a new view, or was closed after an error.
+    view_changes: u32,
     /// `true` once the worker has confirmed `TopView::Hidden` is applied (or no session is open).
     hidden_done: bool,
     /// Pending touch events drained by the main loop (used by [`TouchScreen`]).
@@ -224,6 +239,7 @@ struct ScreenWorker {
     shared: Arc<(Mutex<Shared>, Condvar)>,
     record_buf: Canvas,
     worker: Option<JoinHandle<()>>,
+    drop_deadline: Option<Instant>,
 }
 
 impl ScreenWorker {
@@ -246,6 +262,9 @@ impl ScreenWorker {
                 spare: Canvas::new(0, 0),
                 video_clear_gen: 0,
                 can_draw: false,
+                session_open: false,
+                openings: 0,
+                view_changes: 0,
                 hidden_done: true,
                 touches: Vec::new(),
                 last_timing: None,
@@ -263,7 +282,12 @@ impl ScreenWorker {
             .spawn(move || worker_loop(worker_shared, open_backend, timings))
             .ok();
 
-        Self { shared, record_buf: Canvas::new(0, 0), worker }
+        let screen = Self { shared, record_buf: Canvas::new(0, 0), worker, drop_deadline: None };
+        if screen.worker.is_none() {
+            // No thread could be started: nobody else would ever say that it has stopped.
+            screen.lock_shared().stopped = true;
+        }
+        screen
     }
 
     fn lock_shared(&self) -> MutexGuard<'_, Shared> {
@@ -340,6 +364,15 @@ impl ScreenWorker {
     fn health(&self) -> Option<String> {
         self.lock_shared().degraded.clone()
     }
+
+    /// Asks the worker to hide the picture, give the screen back and end. Never blocks.
+    fn begin_stop(&self) {
+        let mut s = self.lock_shared();
+        s.shutdown = true;
+        s.wanted = TopView::Hidden;
+        s.can_draw = false;
+        self.shared.1.notify_all();
+    }
 }
 
 impl Drop for ScreenWorker {
@@ -347,30 +380,48 @@ impl Drop for ScreenWorker {
         let Some(handle) = self.worker.take() else {
             return;
         };
+        let begun_before = self.lock_shared().shutdown;
+        self.begin_stop();
+        let deadline = self.drop_deadline.unwrap_or_else(|| Instant::now() + DROP_TIMEOUT);
+        let patience = deadline.saturating_duration_since(Instant::now());
         let stopped = {
-            let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            s.shutdown = true;
-            s.wanted = TopView::Hidden;
-            s.can_draw = false;
-            self.shared.1.notify_all();
             let (s, _) = self
                 .shared
                 .1
-                .wait_timeout_while(s, Duration::from_secs(2), |s| !s.stopped)
+                .wait_timeout_while(self.lock_shared(), patience, |s| !s.stopped)
                 .unwrap_or_else(|e| e.into_inner());
             s.stopped
         };
-        if stopped {
-            let _ = handle.join();
+        // After `stopped`, the thread still runs the graphics library's own cleanup, which could
+        // hang. A loop that called `begin_stop` must not wait, so the thread is left alone. At the
+        // end of a program, which sets a deadline or just drops the screen, it is joined: its
+        // cleanup must not run into that of the process.
+        let program_ends = self.drop_deadline.is_some() || !begun_before;
+        if stopped && program_ends {
+            join_until(handle, deadline);
         }
+    }
+}
+
+/// Waits for the thread's end, its cleanup included, until `deadline` at most.
+fn join_until(handle: JoinHandle<()>, deadline: Instant) {
+    let (ended, end) = mpsc::channel();
+    let joiner = thread::Builder::new().name("screen-join".into()).spawn(move || {
+        let _ = handle.join();
+        let _ = ended.send(());
+    });
+    if joiner.is_ok() {
+        let _ = end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
 /// Non-blocking handle to the top-screen worker thread.
 ///
 /// The worker thread owns the window manager connection, EGL context, and GLES2 renderer.
-/// None of the methods on `TopScreen` block on window manager or GPU calls (except `Drop`,
-/// which waits up to 2 seconds for the worker to give the screen back).
+/// None of the methods on `TopScreen` block on window manager or GPU calls. Only `Drop` waits for
+/// the worker to give the screen back: for 2 seconds at most, or until the deadline of
+/// [`TopScreen::set_drop_deadline`]. A loop that must not wait calls [`TopScreen::begin_stop`] and
+/// drops the screen once it [`is_stopped`](TopScreen::is_stopped).
 pub struct TopScreen {
     worker: ScreenWorker,
 }
@@ -406,6 +457,58 @@ impl TopScreen {
     /// swap (zero allocations once warmed up). Never blocks on rendering or the window manager.
     pub fn draw(&mut self, f: impl FnOnce(&mut Canvas)) -> bool {
         self.worker.draw_frame(None, f)
+    }
+
+    /// Hands a video frame to the worker thread, which shows it alone, on black, as large as the
+    /// view allows and centred (the frame's own `dest` doesn't count). Never blocks. Returns
+    /// `true` if handed over.
+    ///
+    /// Showing the same frame again costs next to nothing, so a caller simply repeats it at every
+    /// step: a paused picture then comes back by itself after a pop-up or a change of the view.
+    pub fn draw_video(&mut self, mut frame: Nv12Frame) -> bool {
+        let Some((width, height)) = self.canvas_size() else {
+            return false;
+        };
+        let (_, _, crop_w, crop_h) = frame.crop;
+        frame.dest = Nv12Frame::fit_dest(crop_w, crop_h, width, height);
+        self.worker.draw_frame(Some(frame), |_| {})
+    }
+
+    /// Returns `true` once a picture handed over now is shown, or would be if the view weren't
+    /// [`TopView::Hidden`]. Opening the screen takes the unit several seconds.
+    pub fn is_ready(&self) -> bool {
+        let s = self.worker.lock_shared();
+        s.session_open && (s.can_draw || s.wanted == TopView::Hidden)
+    }
+
+    /// How often the screen was opened so far, again after an error included. Each time costs
+    /// about 14 MB that the unit's libraries never give back.
+    pub fn openings(&self) -> u32 {
+        self.worker.lock_shared().openings
+    }
+
+    /// Counts up whenever the window manager lets us draw in a new view or has hidden us, and
+    /// whenever the screen was closed after an error: each time, somebody else's right to draw there
+    /// may have changed. 0 until the first of these. A view that is refused doesn't count.
+    pub fn view_changes(&self) -> u32 {
+        self.worker.lock_shared().view_changes
+    }
+
+    /// Takes the picture away and begins to give the screen back, without waiting for it. Final:
+    /// for a new picture, start a new `TopScreen` once this one [`is_stopped`](Self::is_stopped).
+    pub fn begin_stop(&mut self) {
+        self.worker.begin_stop();
+    }
+
+    /// Returns `true` once the worker thread has given the screen back, or gave up by itself.
+    /// Dropping the `TopScreen` doesn't wait any more then.
+    pub fn is_stopped(&self) -> bool {
+        self.worker.is_stopped()
+    }
+
+    /// Dropping the screen waits for the worker until `deadline` at most, instead of 2 seconds.
+    pub fn set_drop_deadline(&mut self, deadline: Instant) {
+        self.worker.drop_deadline = Some(deadline);
     }
 
     /// Returns `true` if the worker thread has made no progress for longer than `limit`.
@@ -509,6 +612,11 @@ impl TouchScreen {
         self.worker.is_stopped()
     }
 
+    /// Dropping the screen waits for the worker until `deadline` at most, instead of 2 seconds.
+    pub fn set_drop_deadline(&mut self, deadline: Instant) {
+        self.worker.drop_deadline = Some(deadline);
+    }
+
     /// Returns a human-readable degraded status, or `None` when healthy.
     pub fn health(&self) -> Option<String> {
         self.worker.health()
@@ -531,11 +639,15 @@ impl Drop for WorkerStoppedGuard {
 struct Session<B: TopBackend> {
     backend: B,
     applied: Option<TopView>,
+    /// The applied view doesn't count as a change yet: nobody has allowed us to draw in it.
+    change_uncounted: bool,
     last_epoch: Option<u64>,
     disallowed_since: Option<Instant>,
     apply_retry_after: Instant,
     apply_backoff: Duration,
     present_errors: u32,
+    /// A picture was presented since the screen was last hidden.
+    picture_up: bool,
 }
 
 #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
@@ -544,12 +656,23 @@ impl<B: TopBackend> Session<B> {
         Self {
             backend,
             applied: None,
+            change_uncounted: false,
             last_epoch: None,
             disallowed_since: None,
             apply_retry_after: Instant::now(),
             apply_backoff: apply_backoff_min,
             present_errors: 0,
+            picture_up: false,
         }
+    }
+
+    fn apply_view(&mut self, view: TopView) -> Result<(), TopScreenError> {
+        if view == TopView::Hidden && std::mem::take(&mut self.picture_up) {
+            // Without permission somebody else draws there already. Hiding matters more than the
+            // black frame, so it isn't tried again either.
+            let _ = self.backend.blank();
+        }
+        self.backend.apply_view(view)
     }
 
     fn reset_apply_backoff(&mut self, apply_backoff_min: Duration) {
@@ -583,6 +706,7 @@ where
     let mut open_retry_after = Instant::now();
     let mut open_backoff = timings.reopen_backoff_min;
     let mut reopens: u32 = 0;
+    let mut view_changes: u32 = 0;
 
     let recycle = |buf: Option<Canvas>| {
         if let Some(b) = buf {
@@ -622,7 +746,7 @@ where
         if shutdown {
             if let Some(mut sess) = session.take() {
                 if sess.applied != Some(TopView::Hidden) {
-                    let _ = sess.backend.apply_view(TopView::Hidden);
+                    let _ = sess.apply_view(TopView::Hidden);
                 }
                 drop(sess);
             }
@@ -645,6 +769,9 @@ where
                     if wanted == TopView::Hidden {
                         degraded = None;
                     }
+                    lock.lock().unwrap_or_else(|e| e.into_inner()).openings += 1;
+                    // Opening takes seconds. The wish may be another one by now, or the end.
+                    continue;
                 }
                 Err(TopScreenError::CannotReinit) => {
                     let _ = writeln!(
@@ -682,9 +809,10 @@ where
                 && sess.applied != Some(wanted)
                 && Instant::now() >= sess.apply_retry_after
             {
-                match sess.backend.apply_view(wanted) {
+                match sess.apply_view(wanted) {
                     Ok(()) => {
                         sess.applied = Some(wanted);
+                        sess.change_uncounted = true;
                         sess.disallowed_since = None;
                         sess.reset_apply_backoff(timings.apply_backoff_min);
                         forget_pictures(
@@ -728,6 +856,13 @@ where
                     );
                 }
 
+                // A refused view is applied again and again, which changes nothing for others.
+                if (allowed || wanted == TopView::Hidden)
+                    && std::mem::take(&mut sess.change_uncounted)
+                {
+                    view_changes = view_changes.saturating_add(1);
+                }
+
                 if wanted != TopView::Hidden && !allowed {
                     let since = *sess.disallowed_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= timings.permission_timeout {
@@ -761,6 +896,7 @@ where
                         match sess.backend.present(&frame) {
                             Ok(timing) => {
                                 sess.present_errors = 0;
+                                sess.picture_up = true;
                                 open_backoff = timings.reopen_backoff_min;
                                 degraded = None;
                                 last_timing = Some(timing);
@@ -802,6 +938,8 @@ where
         {
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             s.can_draw = can_draw && !need_reopen;
+            s.view_changes = view_changes;
+            s.session_open = session.is_some() && !need_reopen;
             s.hidden_done = hidden_done && s.wanted == TopView::Hidden;
             s.degraded = degraded.clone();
             if !touch_buf.is_empty() {
@@ -821,6 +959,7 @@ where
                 &mut shown_video_id,
             );
             drop(session.take());
+            view_changes = view_changes.saturating_add(1);
             if reopens >= MAX_REOPENS {
                 // Not `eprintln!`, which panics while the journal restarts.
                 let _ = writeln!(
@@ -883,6 +1022,7 @@ pub fn compare_nv12_on_unit(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -895,6 +1035,9 @@ mod tests {
     use crate::{Color, Nv12Frame, Shape, SubmitTiming};
 
     const WHITE: Color = Color::rgb(0xff_ff_ff);
+
+    /// `(x, y, width, height)`.
+    type Rect = (u32, u32, u32, u32);
 
     struct MockControl {
         allowed: AtomicBool,
@@ -909,6 +1052,14 @@ mod tests {
         present_calls: AtomicUsize,
         open_calls: AtomicUsize,
         applied_views: Mutex<Vec<TopView>>,
+        open_delay_ms: AtomicU64,
+        /// How long the thread's own cleanup takes after the worker has ended.
+        thread_cleanup_ms: AtomicU64,
+        /// The screen shows a picture of ours, as it goes on doing after it was hidden.
+        picture_up: AtomicBool,
+        blanks: AtomicUsize,
+        /// Id and destination of each video frame presented.
+        videos: Mutex<Vec<(u64, Rect)>>,
     }
 
     impl MockControl {
@@ -926,6 +1077,11 @@ mod tests {
                 present_calls: AtomicUsize::new(0),
                 open_calls: AtomicUsize::new(0),
                 applied_views: Mutex::new(Vec::new()),
+                open_delay_ms: AtomicU64::new(0),
+                thread_cleanup_ms: AtomicU64::new(0),
+                picture_up: AtomicBool::new(false),
+                blanks: AtomicUsize::new(0),
+                videos: Mutex::new(Vec::new()),
             })
         }
 
@@ -974,7 +1130,7 @@ mod tests {
             Ok(())
         }
 
-        fn present(&mut self, _frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
+        fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
             if self
                 .ctl
                 .permission_lost_count
@@ -991,9 +1147,34 @@ mod tests {
             {
                 return Err(TopScreenError::Egl { call: "eglSwapBuffers", error: 0x300e });
             }
+            if let Some(video) = frame.video {
+                self.ctl.videos.lock().unwrap().push((video.id, video.dest));
+            }
             self.ctl.present_calls.fetch_add(1, Ordering::AcqRel);
+            self.ctl.picture_up.store(true, Ordering::Release);
             Ok(SubmitTiming::default())
         }
+
+        fn blank(&mut self) -> Result<(), TopScreenError> {
+            let hidden = self.ctl.applied_views.lock().unwrap().last() == Some(&TopView::Hidden);
+            assert!(!hidden, "black must be drawn before hiding");
+            self.ctl.blanks.fetch_add(1, Ordering::AcqRel);
+            self.ctl.picture_up.store(false, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    /// Runs when its thread ends, as the graphics library's own cleanup does.
+    struct ThreadCleanup(Cell<u64>);
+
+    impl Drop for ThreadCleanup {
+        fn drop(&mut self) {
+            thread::sleep(Duration::from_millis(self.0.get()));
+        }
+    }
+
+    thread_local! {
+        static THREAD_CLEANUP: ThreadCleanup = const { ThreadCleanup(Cell::new(0)) };
     }
 
     /// How long a test waits for the worker: far longer than it needs, as a busy PC can be slow.
@@ -1248,6 +1429,266 @@ mod tests {
             "Drop hung for {:?} on stuck worker",
             t0.elapsed()
         );
+    }
+
+    fn start_mock(ctl: &Arc<MockControl>) -> TopScreen {
+        let ctl = Arc::clone(ctl);
+        TopScreen::start_with(
+            move || {
+                ctl.open_calls.fetch_add(1, Ordering::AcqRel);
+                THREAD_CLEANUP.with(|c| c.0.set(ctl.thread_cleanup_ms.load(Ordering::Acquire)));
+                thread::sleep(Duration::from_millis(ctl.open_delay_ms.load(Ordering::Acquire)));
+                Ok(MockBackend { ctl: Arc::clone(&ctl) })
+            },
+            WorkerTimings::DEFAULT,
+        )
+    }
+
+    /// An 800x424 film picture placed for the touchscreen.
+    fn film(id: u64) -> Nv12Frame {
+        Nv12Frame {
+            id,
+            y: Arc::from(vec![16u8; 800 * 432]),
+            uv: Arc::from(vec![128u8; 800 * 216]),
+            stride: 800,
+            coded_height: 432,
+            crop: (0, 0, 800, 424),
+            dest: (0, 0, 800, 424),
+            color_space: crate::Nv12ColorSpace::Bt601,
+        }
+    }
+
+    #[test]
+    fn view_changes_count_each_view_taken_and_each_closing_after_an_error() {
+        let ctl = MockControl::new();
+        ctl.apply_delay_ms.store(50, Ordering::Release);
+        ctl.apply_fail_count.store(1, Ordering::Release);
+        let mut screen = start_mock(&ctl);
+        screen.set_view(TopView::Full);
+        assert_eq!(screen.view_changes(), 0, "refused or not taken yet");
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+        let first = screen.view_changes();
+        assert_eq!(first as usize, ctl.applied_views.lock().unwrap().len());
+
+        screen.set_view(TopView::Hidden);
+        assert!(wait_until(PATIENCE, || screen.view_changes() == first + 1));
+        screen.set_view(TopView::Half);
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+        assert_eq!(screen.view_changes(), first + 2);
+
+        // Three failures in a row close the screen, which is a change of its own.
+        ctl.present_fail_count.store(3, Ordering::Release);
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+        assert!(screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE)));
+        assert!(wait_until(PATIENCE, || ctl.open_calls.load(Ordering::Acquire) == 2));
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+        assert_eq!(screen.view_changes(), first + 4);
+    }
+
+    #[test]
+    fn view_changes_count_a_refused_view_only_once_it_is_allowed() {
+        let ctl = MockControl::new();
+        ctl.allowed.store(false, Ordering::Release);
+        let ctl2 = Arc::clone(&ctl);
+        let screen = TopScreen::start_with(
+            move || Ok(MockBackend { ctl: Arc::clone(&ctl2) }),
+            WorkerTimings {
+                permission_timeout: Duration::from_millis(100),
+                ..WorkerTimings::DEFAULT
+            },
+        );
+        let full_times =
+            || ctl.applied_views.lock().unwrap().iter().filter(|&&v| v == TopView::Full).count();
+        assert!(wait_until(PATIENCE, || screen.view_changes() == 1), "hidden needs no permission");
+
+        screen.set_view(TopView::Full);
+        assert!(wait_until(PATIENCE, || {
+            assert_eq!(screen.view_changes(), 1);
+            full_times() >= 4
+        }));
+
+        ctl.set_allowed(true);
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+        assert_eq!(screen.view_changes(), 2);
+        thread::sleep(Duration::from_millis(250));
+        assert_eq!(screen.view_changes(), 2);
+
+        // From one visible view to the other, with the permission all along.
+        screen.set_view(TopView::Half);
+        assert!(wait_until(PATIENCE, || screen.view_changes() == 3));
+    }
+
+    #[test]
+    fn video_fits_both_views_and_a_paused_picture_comes_back_by_itself() {
+        let ctl = MockControl::new();
+        let mut screen = start_mock(&ctl);
+        let videos = || ctl.videos.lock().unwrap().clone();
+        let full = (1, (6, 0, 755, 400));
+        let half = (1, (0, 98, 384, 204));
+
+        // The same paused frame all the time, as an app hands it over at every step.
+        let mut show_until = |view: TopView, expected: &[_]| {
+            screen.set_view(view);
+            let start = Instant::now();
+            while videos() != expected && start.elapsed() < PATIENCE {
+                let _ = screen.draw_video(film(1));
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Repeating it doesn't draw it again.
+            for _ in 0..10 {
+                let _ = screen.draw_video(film(1));
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(videos(), expected, "{view:?}");
+        };
+        show_until(TopView::Full, &[full]);
+        show_until(TopView::Half, &[full, half]);
+        show_until(TopView::Hidden, &[full, half]);
+        show_until(TopView::Full, &[full, half, full]);
+        assert_eq!(ctl.open_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn hiding_leaves_one_black_frame_behind_instead_of_the_last_picture() {
+        let ctl = MockControl::new();
+        let mut screen = start_mock(&ctl);
+        let hidden_times =
+            || ctl.applied_views.lock().unwrap().iter().filter(|&&v| v == TopView::Hidden).count();
+        // The worker hides the screen once when it has opened it. Nothing is up yet.
+        assert!(wait_until(PATIENCE, || hidden_times() == 1));
+        assert_eq!(ctl.blanks.load(Ordering::Acquire), 0);
+
+        // Twice by the view, as for a pop-up, then by the end.
+        for round in 1..=3 {
+            screen.set_view(TopView::Full);
+            assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+            // A dashboard's picture, and a film's.
+            if round == 1 {
+                assert!(screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE)));
+            } else {
+                assert!(screen.draw_video(film(round)));
+            }
+            assert!(wait_until(PATIENCE, || ctl.picture_up.load(Ordering::Acquire)));
+            if round < 3 {
+                screen.set_view(TopView::Hidden);
+            } else {
+                screen.begin_stop();
+            }
+            assert!(wait_until(PATIENCE, || hidden_times() == 1 + round as usize));
+            assert!(!ctl.picture_up.load(Ordering::Acquire), "round {round}");
+            assert_eq!(ctl.blanks.load(Ordering::Acquire), round as usize);
+        }
+    }
+
+    #[test]
+    fn is_ready_only_once_the_slow_opening_is_over_and_a_picture_would_be_shown() {
+        let ctl = MockControl::new();
+        ctl.open_delay_ms.store(1_000, Ordering::Release);
+        ctl.allowed.store(false, Ordering::Release);
+        let screen = start_mock(&ctl);
+        assert!(!screen.is_ready(), "still opening");
+        assert!(wait_until(PATIENCE, || screen.is_ready()));
+        assert_eq!(screen.canvas_size(), None, "hidden");
+        assert_eq!(screen.openings(), 1);
+
+        // In a visible view, the window manager has to allow it, too.
+        screen.set_view(TopView::Full);
+        assert!(!screen.is_ready());
+        assert!(wait_until(PATIENCE, || {
+            ctl.applied_views.lock().unwrap().last() == Some(&TopView::Full)
+        }));
+        thread::sleep(Duration::from_millis(120));
+        assert!(!screen.is_ready());
+        ctl.set_allowed(true);
+        assert!(wait_until(PATIENCE, || screen.is_ready()));
+        assert!(screen.canvas_size().is_some());
+    }
+
+    #[test]
+    fn a_stop_during_the_slow_opening_never_shows_the_old_view() {
+        let ctl = MockControl::new();
+        let ctl2 = Arc::clone(&ctl);
+        // The first attempt fails, so that the second one begins with the wish for a visible view.
+        let mut screen = TopScreen::start_with(
+            move || {
+                if ctl2.open_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+                    return Err(TopScreenError::AlreadyOpen);
+                }
+                thread::sleep(Duration::from_millis(500));
+                Ok(MockBackend { ctl: Arc::clone(&ctl2) })
+            },
+            WorkerTimings::DEFAULT,
+        );
+        screen.set_view(TopView::Full);
+        assert!(wait_until(PATIENCE, || ctl.open_calls.load(Ordering::Acquire) == 2));
+        screen.begin_stop();
+        assert!(wait_until(PATIENCE, || screen.is_stopped()));
+        assert_eq!(*ctl.applied_views.lock().unwrap(), [TopView::Hidden]);
+    }
+
+    #[test]
+    fn a_stopped_screen_is_dropped_without_waiting_for_its_threads_cleanup() {
+        let ctl = MockControl::new();
+        ctl.thread_cleanup_ms.store(1_000, Ordering::Release);
+        let mut screen = start_mock(&ctl);
+        assert!(wait_until(PATIENCE, || screen.is_ready()));
+        screen.begin_stop();
+        assert!(wait_until(PATIENCE, || screen.is_stopped()));
+        let t0 = Instant::now();
+        drop(screen);
+        assert!(t0.elapsed() < Duration::from_millis(500), "waited for the thread's cleanup");
+    }
+
+    #[test]
+    fn at_the_programs_end_the_threads_cleanup_is_waited_for_until_the_deadline() {
+        let drop_time = |cleanup_ms: u64, patience: Duration| {
+            let ctl = MockControl::new();
+            ctl.thread_cleanup_ms.store(cleanup_ms, Ordering::Release);
+            let mut screen = start_mock(&ctl);
+            assert!(wait_until(PATIENCE, || screen.is_ready()));
+            screen.begin_stop();
+            screen.set_drop_deadline(Instant::now() + patience);
+            let t0 = Instant::now();
+            drop(screen);
+            t0.elapsed()
+        };
+        assert!(drop_time(500, PATIENCE) >= Duration::from_millis(500), "left alone");
+        assert!(drop_time(10_000, Duration::from_millis(300)) < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn begin_stop_hides_the_picture_and_never_waits_for_a_slow_window_manager() {
+        let ctl = MockControl::new();
+        let mut screen = start_mock(&ctl);
+        screen.set_view(TopView::Full);
+        assert!(wait_until(PATIENCE, || screen.canvas_size().is_some()));
+        assert!(!screen.is_stopped());
+
+        ctl.apply_delay_ms.store(1_500, Ordering::Release);
+        let t0 = Instant::now();
+        screen.begin_stop();
+        assert!(!screen.draw_video(film(1)), "no picture after the stop has begun");
+        assert!(!screen.is_stopped(), "still hiding the picture");
+        assert!(t0.elapsed() < Duration::from_millis(1_000), "begin_stop waited");
+
+        assert!(wait_until(PATIENCE, || screen.is_stopped()));
+        assert_eq!(ctl.applied_views.lock().unwrap().last(), Some(&TopView::Hidden));
+    }
+
+    #[test]
+    fn drop_waits_for_a_hung_worker_only_until_the_deadline() {
+        let ctl = MockControl::new();
+        ctl.apply_delay_ms.store(30_000, Ordering::Release);
+        let mut screen = start_mock(&ctl);
+        screen.set_view(TopView::Full);
+        assert!(wait_until(PATIENCE, || screen.is_stuck(Duration::from_millis(80))));
+
+        let t0 = Instant::now();
+        screen.set_drop_deadline(t0 + Duration::from_millis(100));
+        drop(screen);
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(100), "gave up too early: {waited:?}");
+        assert!(waited < Duration::from_millis(1500), "waited past the deadline: {waited:?}");
     }
 
     #[test]

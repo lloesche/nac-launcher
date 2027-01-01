@@ -535,7 +535,7 @@ pub mod unix {
     use std::time::{Duration, Instant};
 
     use nac_app::runtime::handover::SoundNotice;
-    use nac_app::runtime::{RECONNECT_BACKOFFS, current_uid, log};
+    use nac_app::runtime::{MapView, RECONNECT_BACKOFFS, current_uid, log};
     use nac_dbus::{Body, Connection, Error, Event, Method, Mode, SYSTEM_BUS_PATH, Serial};
 
     use super::{SoundWiring, parse_service_properties, parse_unit_properties};
@@ -611,6 +611,7 @@ pub mod unix {
         AddMatch,
         Reload,
         NodeState,
+        TellNavigation,
         StartResetFailed(StartTarget),
         StartUnit(StartTarget),
         StopUnit,
@@ -832,6 +833,20 @@ pub mod unix {
                 member: "GetNodeState",
             };
             let _ = self.call_op(m, &Body::new(), now + CALL_TIMEOUT, PendingOp::NodeState);
+        }
+
+        /// Tells the unit's navigation the cluster's view, so that it asks for the top screen again.
+        pub fn tell_navigation(&mut self, view: MapView, now: Instant) {
+            let Some(conn) = self.conn.as_mut().filter(|c| c.is_ready()) else {
+                return;
+            };
+            // A navigation that doesn't run has no map to bring back, and isn't started for it.
+            let call = view.call().and_then(|(method, body)| {
+                conn.call_no_auto_start(method, &body, now + CALL_TIMEOUT)
+            });
+            if let Ok(serial) = call {
+                self.pending.insert(serial, PendingOp::TellNavigation);
+            }
         }
 
         /// Starts an app as one operation: drops any in-flight or buffered poll for `id`,
@@ -1059,6 +1074,11 @@ pub mod unix {
                         if let Ok(state) = val {
                             self.events.push_back(LauncherEvent::NodeState(state));
                         }
+                    }
+                }
+                PendingOp::TellNavigation => {
+                    if let Err(err) = result {
+                        log(format_args!("nac-launcher: the navigation's map isn't back: {err}"));
                     }
                 }
                 PendingOp::StartResetFailed(target) => {

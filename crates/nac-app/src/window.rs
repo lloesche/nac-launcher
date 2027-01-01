@@ -11,7 +11,7 @@ use nac_draw::{Canvas, Nv12Frame, SubmitTiming};
 
 use crate::Health;
 use crate::car::Car;
-pub use crate::handover::SoundNotice;
+pub use crate::handover::{SoundNotice, TopNotice};
 pub use crate::wayland::Touch;
 
 /// Current touchscreen window state handed to [`WindowApp::update`] on every step.
@@ -75,8 +75,41 @@ pub trait WindowApp {
         None
     }
 
+    /// Whether the app wants the top screen, asked at every step. Under [`gles_window`] only; the
+    /// CPU renderer ([`window`]) ignores it.
+    ///
+    /// `true` asks the launcher, which stops the dashboard first; the answer comes to
+    /// [`WindowApp::top_screen`]. Keep it `true` to keep the screen, also while nothing is shown
+    /// there: each new opening costs memory that the unit's libraries never give back.
+    fn wants_top_screen(&self) -> bool {
+        false
+    }
+
+    /// The video frame for the top screen, asked at every step while the app has it. It is shown
+    /// alone, scaled and centred on black. `None` shows nothing, so the navigation's map is back.
+    ///
+    /// Keep returning the same frame while paused. The library hides it while the instrument
+    /// cluster shows something else, and brings it back.
+    fn top_frame(&self) -> Option<Nv12Frame> {
+        None
+    }
+
+    /// The answer to [`WindowApp::wants_top_screen`], and the loss of the screen later on.
+    ///
+    /// `Yours` comes once a picture can be shown there, which takes several seconds: show it on the
+    /// touchscreen until then. `Lost` also comes if the launcher doesn't answer within 10 seconds,
+    /// or the screen doesn't open within 10 more. It ends the wish: the library asks again only
+    /// after the app has stopped wanting the screen.
+    fn top_screen(&mut self, _notice: TopNotice) {}
+
+    /// Whether the program may be started afresh while its window is closed, without the user losing
+    /// anything, such as a paused film. Asked once the top screen has used up too much memory.
+    fn is_idle(&self) -> bool {
+        true
+    }
+
     /// Called once on graceful shutdown (`SIGTERM` or `/run/prohibit_service_start`), right after
-    /// the touchscreen surface is closed and `SOUND OFF` is queued, within systemd's 3 s stop
+    /// both screens have begun to close and `SOUND OFF` is queued, within systemd's 3 s stop
     /// budget.
     fn on_stop(&mut self) {}
 
@@ -130,8 +163,9 @@ mod runner {
     use super::{Window, WindowAction, WindowApp};
     use crate::car::Car;
     use crate::dashboard::{IgnitionEdge, health_status};
-    use crate::handover::{ServerMsg, WINDOW_HEIGHT, WINDOW_WIDTH};
+    use crate::handover::{ServerMsg, TopNotice, WINDOW_HEIGHT, WINDOW_WIDTH};
     use crate::systemd::Systemd;
+    use crate::top::Top;
     use crate::wayland::{SingleTouch, TouchEvent};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +183,8 @@ mod runner {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(super) struct TickOutcome {
         pub(super) send_released: bool,
+        /// `Some(true)` sends `TOP ON`, `Some(false)` sends `TOP OFF`.
+        pub(super) top_request: Option<bool>,
         pub(super) exit_fatal: bool,
     }
 
@@ -181,11 +217,16 @@ mod runner {
             picture: &Picture,
             now: Instant,
         ) -> PresentOutcome;
+        /// Dropping the surface may wait for its worker until `deadline` at most.
+        fn set_drop_deadline(&mut self, _deadline: Instant) {}
     }
 
     /// Pure step coordinator for a [`WindowApp`].
     pub(super) struct WindowStep<A, S> {
         pub(super) app: A,
+        /// Before `surface`, as fields are dropped in order: the touchscreen's worker shuts the
+        /// graphics library down, and the top screen still needs it to close.
+        top: Top,
         pub(super) surface: S,
         held: bool,
         covered: bool,
@@ -202,6 +243,7 @@ mod runner {
         pub(super) fn new(app: A, surface: S) -> Self {
             Self {
                 app,
+                top: Top::default(),
                 surface,
                 held: false,
                 covered: false,
@@ -213,6 +255,12 @@ mod runner {
                 last_video_id: None,
                 ignition: IgnitionEdge::default(),
             }
+        }
+
+        /// Lets the app use the top screen.
+        pub(super) fn with_top(mut self, top: Top) -> Self {
+            self.top = top;
+            self
         }
 
         pub(super) fn state(&self) -> Window {
@@ -259,6 +307,8 @@ mod runner {
                     ServerMsg::SoundPlaying => self.app.sound(super::SoundNotice::Playing),
                     ServerMsg::SoundPaused => self.app.sound(super::SoundNotice::Paused),
                     ServerMsg::SoundLost => self.app.sound(super::SoundNotice::Lost),
+                    ServerMsg::Top(TopNotice::Yours) => self.top.on_yours(&self.app),
+                    ServerMsg::Top(TopNotice::Lost) => self.top.on_lost(&mut self.app),
                 }
             }
             self.take_ready_released()
@@ -293,6 +343,12 @@ mod runner {
         #[cfg(unix)]
         pub(super) fn on_stop(&mut self) {
             self.app.on_stop();
+        }
+
+        /// See [`Top::view_changes`].
+        #[cfg(unix)]
+        pub(super) fn top_view_changes(&self) -> Option<u32> {
+            self.top.view_changes()
         }
 
         /// Runs one 30 Hz step (`update`, `draw`, health, watchdog).
@@ -375,16 +431,34 @@ mod runner {
                 }
             }
 
-            let status = health_status(car, self.surface.screen_health(), self.app.health());
+            let top_request = self.top.tick(now, car, &mut self.app);
+            // Like the touchscreen's worker: it only gives up for fresh memory in a new process.
+            exit_fatal |= self.top.gave_up();
+            // The same for fresh memory, at a moment when nobody sees or wants anything of the app.
+            exit_fatal |= self.top.is_worn_out()
+                && self.state() == Window::Closed
+                && !self.app.wants_top_screen()
+                && self.app.is_idle();
+
+            let screens = self.surface.screen_health().or_else(|| self.top.health());
+            let status = health_status(car, screens, self.app.health());
             systemd.status(&status);
-            if !self.surface.is_stuck() {
+            if !self.surface.is_stuck() && !self.top.is_stuck() {
                 systemd.watchdog(now);
             }
 
-            TickOutcome { send_released: self.take_ready_released(), exit_fatal }
+            TickOutcome { send_released: self.take_ready_released(), top_request, exit_fatal }
         }
 
-        pub(super) fn close_surface(&mut self) {
+        /// The program ends: takes the picture off both screens without waiting. Dropping the step
+        /// then waits for both workers until `deadline` at most.
+        pub(super) fn begin_stop(&mut self, deadline: Instant) {
+            self.top.begin_stop(deadline);
+            self.close_surface();
+            self.surface.set_drop_deadline(deadline);
+        }
+
+        fn close_surface(&mut self) {
             self.surface.close();
             self.held = false;
             self.covered = false;
@@ -413,7 +487,10 @@ mod unit_live {
     use crate::car::Car;
     use crate::dashboard::{Beat, STEP_INTERVAL};
     use crate::handover::unix::HandoverClient;
-    use crate::handover::{WINDOW_HEIGHT, WINDOW_SOCK_PATH, WINDOW_SURFACE_NAME, WINDOW_WIDTH};
+    use crate::handover::{
+        TopRequest, WINDOW_HEIGHT, WINDOW_SOCK_PATH, WINDOW_SURFACE_NAME, WINDOW_WIDTH,
+    };
+    use crate::navigation::{MapView, Navigation};
     use crate::process;
     use crate::runtime::poll;
     use crate::sensor::SensorSession;
@@ -421,8 +498,13 @@ mod unit_live {
     use crate::signal::IGNITION_ID;
     use crate::sys::current_uid;
     use crate::systemd::Systemd;
+    use crate::top::Top;
     use crate::wayland::TouchEvent;
     use crate::wayland::unix::Window as WaylandWindow;
+
+    /// How long the program's end may take in all: systemd kills it after 3 s. The app's own
+    /// [`WindowApp::on_stop`] is part of it, so both screens begin to close before that.
+    const STOP_BUDGET: Duration = Duration::from_millis(2_700);
 
     trait LiveWindowSurface: WindowSurface {
         fn step(&mut self, now: Instant) -> Vec<TouchEvent>;
@@ -554,6 +636,10 @@ mod unit_live {
                 PresentOutcome::Skipped
             }
         }
+
+        fn set_drop_deadline(&mut self, deadline: Instant) {
+            self.screen.set_drop_deadline(deadline);
+        }
     }
 
     #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
@@ -582,15 +668,20 @@ mod unit_live {
     }
 
     pub(super) fn run_window(app: impl WindowApp) -> ExitCode {
-        run_window_with_surface(app, LiveSurface::new())
+        run_window_with_surface(app, LiveSurface::new(), Top::default())
     }
 
     #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
     pub(super) fn run_gles_window(app: impl WindowApp) -> ExitCode {
-        run_window_with_surface(app, GlesLiveSurface::new())
+        let top = Top::new(|| Box::new(nac_draw::top_screen::TopScreen::start()));
+        run_window_with_surface(app, GlesLiveSurface::new(), top)
     }
 
-    fn run_window_with_surface<S: LiveWindowSurface>(app: impl WindowApp, surface: S) -> ExitCode {
+    fn run_window_with_surface<S: LiveWindowSurface>(
+        app: impl WindowApp,
+        surface: S,
+        top: Top,
+    ) -> ExitCode {
         let app_id = process::detect_app_id();
         process::install_panic_hook(app_id.clone());
 
@@ -606,7 +697,8 @@ mod unit_live {
         let mut car = Car::new();
         let mut sensor: SensorSession<UnixStream> = SensorSession::new(now, &[IGNITION_ID]);
         let mut handover = HandoverClient::new(WINDOW_SOCK_PATH, id_str);
-        let mut step = WindowStep::new(app, surface);
+        let mut step = WindowStep::new(app, surface).with_top(top);
+        let mut navigation = Navigation::new();
         let mut beat = Beat::new(now, STEP_INTERVAL);
 
         let mut open = |path: &str, mode: Mode, deadline: Instant| {
@@ -631,6 +723,7 @@ mod unit_live {
 
             if let Some(elapsed) = beat.take_due(now) {
                 let outcome = step.tick(now, elapsed, &mut car, &mut systemd);
+                navigation.step(now, step.top_view_changes(), MapView::of(&car), &mut open);
                 sensor.subscribe(&car.requested_sensor_ids());
                 if let Some(want_sound) = step.take_sound_request() {
                     let t = Instant::now();
@@ -649,6 +742,10 @@ mod unit_live {
                 }
                 if outcome.send_released {
                     handover.send_released(Instant::now());
+                }
+                if let Some(wanted) = outcome.top_request {
+                    let request = if wanted { TopRequest::On } else { TopRequest::Off };
+                    handover.send_top(request, Instant::now());
                 }
                 if outcome.exit_fatal {
                     exit_code = ExitCode::FAILURE;
@@ -678,17 +775,21 @@ mod unit_live {
             poll(&fds, wait.max(Duration::from_millis(1)));
         }
 
-        // Shutdown order: blank/close surface, release sound immediately, then run app teardown
-        // (e.g. final timeline + /stop within the 3 s budget) before replying RELEASED.
-        step.close_surface();
+        // Shutdown order: begin to close both screens, release sound immediately, then run app
+        // teardown (e.g. final timeline + /stop) before replying RELEASED. The end of the
+        // connection tells the launcher that the top screen is free.
         let stop_now = Instant::now();
+        step.begin_stop(stop_now + STOP_BUDGET);
         handover.send_sound_off(stop_now);
         let _ = handover.step(stop_now);
         step.on_stop();
-        // Drop the screen/worker before sending RELEASED so the Wayland surface is guaranteed to
-        // be destroyed before the launcher claims it.
+        // Drop the screens before sending RELEASED, so that the Wayland surface is destroyed before
+        // the launcher claims it, unless its worker hangs for the whole budget.
         drop(step);
         let rel_now = Instant::now();
+        // The cluster may have changed its view meanwhile.
+        let _ = sensor.step(rel_now, &mut car, &mut open);
+        navigation.finish(rel_now, MapView::of(&car));
         handover.send_released(rel_now);
         let _ = handover.step(rel_now);
         systemd.stopping();
@@ -698,16 +799,20 @@ mod unit_live {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
+    use nac_draw::top_screen::TopView;
     use nac_draw::{Canvas, Color, Nv12Frame, Picture, Shape, SubmitTiming};
 
     use super::runner::{PresentOutcome, WindowStep, WindowSurface};
     use super::{Touch, Window, WindowAction, WindowApp};
     use crate::car::Car;
     use crate::dashboard::STEP_INTERVAL;
-    use crate::handover::ServerMsg;
+    use crate::handover::{ServerMsg, TopNotice};
     use crate::systemd::Systemd;
+    use crate::top::{Top, TopDisplay};
     use crate::wayland::TouchEvent;
 
     struct MockSurface {
@@ -720,6 +825,7 @@ mod tests {
         last_presented_video: Option<u64>,
         fail_next_present: bool,
         fatal_on_open: bool,
+        drop_deadline: Option<Instant>,
     }
 
     impl MockSurface {
@@ -734,6 +840,7 @@ mod tests {
                 last_presented_video: None,
                 fail_next_present: false,
                 fatal_on_open: false,
+                drop_deadline: None,
             }
         }
     }
@@ -790,6 +897,74 @@ mod tests {
             self.events.push("present");
             PresentOutcome::Presented(Some(SubmitTiming::default()))
         }
+
+        fn set_drop_deadline(&mut self, deadline: Instant) {
+            self.drop_deadline = Some(deadline);
+        }
+    }
+
+    /// A top screen whose worker can hang or end.
+    #[derive(Default)]
+    struct MockTop {
+        stop_begun: Cell<bool>,
+        openings: Cell<u32>,
+        stuck: Cell<bool>,
+        stopped: Cell<bool>,
+    }
+
+    impl TopDisplay for Rc<MockTop> {
+        fn set_view(&self, _view: TopView) {}
+
+        fn draw_video(&mut self, _frame: Nv12Frame) -> bool {
+            true
+        }
+
+        fn begin_stop(&mut self) {
+            self.stop_begun.set(true);
+        }
+
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        fn openings(&self) -> u32 {
+            self.openings.get()
+        }
+
+        fn view_changes(&self) -> u32 {
+            0
+        }
+
+        fn is_stopped(&self) -> bool {
+            self.stopped.get()
+        }
+
+        fn is_stuck(&self, _limit: Duration) -> bool {
+            self.stuck.get()
+        }
+
+        fn health(&self) -> Option<String> {
+            None
+        }
+
+        fn set_drop_deadline(&mut self, _deadline: Instant) {}
+    }
+
+    /// A step whose app wants the top screen and has just got it.
+    fn step_with_top(
+        t0: Instant,
+        car: &mut Car,
+        systemd: &mut Systemd,
+    ) -> (WindowStep<TestApp, MockSurface>, Rc<MockTop>) {
+        let screen = Rc::new(MockTop::default());
+        let opened = Rc::clone(&screen);
+        let top = Top::new(move || Box::new(Rc::clone(&opened)));
+        let mut app = TestApp::new();
+        app.wants_top = true;
+        let mut step = WindowStep::new(app, MockSurface::new()).with_top(top);
+        assert_eq!(step.tick(t0, STEP_INTERVAL, car, systemd).top_request, Some(true));
+        assert!(!step.handle_handover(&[ServerMsg::Top(TopNotice::Yours)]));
+        (step, screen)
     }
 
     struct TestApp {
@@ -798,6 +973,8 @@ mod tests {
         close_on_next: bool,
         frame_color: u32,
         video: Option<Nv12Frame>,
+        wants_top: bool,
+        busy: bool,
     }
 
     impl TestApp {
@@ -808,6 +985,8 @@ mod tests {
                 close_on_next: false,
                 frame_color: 0x112233,
                 video: None,
+                wants_top: false,
+                busy: false,
             }
         }
     }
@@ -822,6 +1001,14 @@ mod tests {
 
         fn video_frame(&self) -> Option<Nv12Frame> {
             self.video.clone()
+        }
+
+        fn wants_top_screen(&self) -> bool {
+            self.wants_top
+        }
+
+        fn is_idle(&self) -> bool {
+            !self.busy
         }
 
         fn touch(&mut self, touch: Touch) {
@@ -873,7 +1060,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_socket_handover_covers_crash_hang_launcher_restart_partial_lines_and_peer_cap() {
-        use std::cell::Cell;
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
@@ -1121,5 +1307,85 @@ mod tests {
         let _ = step.tick(t0 + Duration::from_secs(5), STEP_INTERVAL, &mut car, &mut systemd);
         let after = systemd.recorded().iter().filter(|m| m.as_str() == "WATCHDOG=1").count();
         assert_eq!(after, 1, "stuck worker must stop feeding systemd watchdog");
+    }
+
+    #[test]
+    fn top_screen_stays_while_the_window_closes_and_is_given_back_on_lost() {
+        let t0 = Instant::now();
+        let (mut car, mut systemd) = (Car::new(), Systemd::for_test());
+        let (mut step, screen) = step_with_top(t0, &mut car, &mut systemd);
+
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+        assert!(step.handle_handover(&[ServerMsg::Release]));
+        assert_eq!(step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd).top_request, None);
+        assert!(!screen.stop_begun.get());
+
+        let _ = step.handle_handover(&[ServerMsg::Top(TopNotice::Lost)]);
+        assert!(screen.stop_begun.get(), "the picture must go before the next step");
+        screen.stopped.set(true);
+        let out = step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd);
+        assert_eq!(out.top_request, Some(false));
+        assert!(!out.exit_fatal);
+    }
+
+    #[test]
+    fn a_stuck_top_screen_stops_the_watchdog_and_one_that_gave_up_restarts_the_app() {
+        let t0 = Instant::now();
+        let (mut car, mut systemd) = (Car::new(), Systemd::for_test());
+        let (mut step, screen) = step_with_top(t0, &mut car, &mut systemd);
+        let mut pings_at = |step: &mut WindowStep<TestApp, MockSurface>, secs| {
+            let now = t0 + Duration::from_secs(secs);
+            let out = step.tick(now, STEP_INTERVAL, &mut car, &mut systemd);
+            let pings = systemd.recorded().iter().filter(|m| m.as_str() == "WATCHDOG=1").count();
+            (pings, out.exit_fatal)
+        };
+
+        assert_eq!(pings_at(&mut step, 5), (2, false));
+        screen.stuck.set(true);
+        assert_eq!(pings_at(&mut step, 10), (2, false));
+        screen.stuck.set(false);
+        screen.stopped.set(true);
+        assert_eq!(pings_at(&mut step, 15), (3, true));
+    }
+
+    #[test]
+    fn a_worn_out_process_ends_only_when_nothing_is_open_wanted_or_lost() {
+        let t0 = Instant::now();
+        let (mut car, mut systemd) = (Car::new(), Systemd::for_test());
+        let (mut step, screen) = step_with_top(t0, &mut car, &mut systemd);
+        let mut tick = |step: &mut WindowStep<TestApp, MockSurface>| {
+            step.tick(t0, STEP_INTERVAL, &mut car, &mut systemd)
+        };
+        screen.openings.set(100);
+        screen.stopped.set(true);
+
+        // The film goes on on the touchscreen after the driver has chosen a dashboard.
+        assert!(!step.handle_handover(&[ServerMsg::Show, ServerMsg::Top(TopNotice::Lost)]));
+        step.app.wants_top = false;
+        let out = tick(&mut step);
+        assert_eq!((out.top_request, out.exit_fatal), (Some(false), false), "window open");
+
+        assert!(step.handle_handover(&[ServerMsg::Release]));
+        step.app.wants_top = true;
+        assert!(!tick(&mut step).exit_fatal, "the app wants the screen");
+        step.app.wants_top = false;
+        step.app.busy = true;
+        assert!(!tick(&mut step).exit_fatal, "a paused film would be gone");
+        step.app.busy = false;
+        assert!(tick(&mut step).exit_fatal);
+    }
+
+    #[test]
+    fn the_programs_end_begins_to_close_both_screens_and_limits_the_wait() {
+        let t0 = Instant::now();
+        let (mut car, mut systemd) = (Car::new(), Systemd::for_test());
+        let (mut step, screen) = step_with_top(t0, &mut car, &mut systemd);
+        assert!(!step.handle_handover(&[ServerMsg::Show]));
+
+        let deadline = t0 + Duration::from_secs(2);
+        step.begin_stop(deadline);
+        assert!(screen.stop_begun.get());
+        assert!(!step.surface.is_open);
+        assert_eq!(step.surface.drop_deadline, Some(deadline));
     }
 }

@@ -13,7 +13,7 @@ use log::{debug, warn};
 
 use crate::canvas::Canvas;
 use crate::dynlib::{dlopen_permanent, dlsym_opt, dlsym_req, preload_bundled_glibc};
-use crate::gles2::GlesRenderer;
+use crate::gles2::GlesSurfaceRenderer;
 use crate::nv12::SubmitTiming;
 use crate::top_screen::{ScreenFrame, TOP_SURFACE_SIZE, TopBackend, TopScreenError, TopView};
 
@@ -284,10 +284,11 @@ impl Drop for WmSession {
     }
 }
 
-/// Real unit backend combining `WindowManagerService` (`WMDM`), EGL on display 2, and `GlesRenderer`.
+/// Real unit backend combining `WindowManagerService` (`WMDM`), EGL on display 2, and
+/// `GlesSurfaceRenderer`.
 pub(crate) struct UnitTopBackend {
     // `renderer` must drop BEFORE `session` so GL resources are released while EGL is current.
-    renderer: GlesRenderer,
+    renderer: GlesSurfaceRenderer,
     session: WmSession,
 }
 
@@ -300,7 +301,7 @@ impl UnitTopBackend {
         // SAFETY: `WmSession::open` just made a valid OpenGL ES 2.0 context current on this thread,
         // and `renderer` is declared before `session` so it drops before `eglMakeCurrent(NULL)`.
         let renderer = unsafe {
-            GlesRenderer::new(|name| {
+            GlesSurfaceRenderer::new(move |name| {
                 let p = egl_proc(name.as_ptr());
                 if !p.is_null() {
                     p
@@ -322,7 +323,7 @@ impl UnitTopBackend {
         &mut self,
         canvas: &Canvas,
     ) -> Result<crate::Frame, TopScreenError> {
-        self.renderer.render(canvas, canvas.pixel_size())?;
+        self.renderer.render(None, canvas, canvas.pixel_size())?;
         Ok(self.renderer.screenshot()?)
     }
 }
@@ -361,7 +362,7 @@ impl TopBackend for UnitTopBackend {
     }
 
     fn present(&mut self, frame: &ScreenFrame<'_>) -> Result<SubmitTiming, TopScreenError> {
-        self.renderer.render(frame.canvas, TOP_SURFACE_SIZE)?;
+        let timing = self.renderer.render(frame.video, frame.canvas, TOP_SURFACE_SIZE)?;
         // Re-check rendering permission between render and swap so we never present over the
         // navigation or reversing camera if permission was withdrawn mid-frame.
         if !RENDERING_ALLOWED.load(Ordering::Acquire) {
@@ -376,6 +377,13 @@ impl TopBackend for UnitTopBackend {
             let err = unsafe { (self.session.libs.egl_get_error)() };
             return Err(TopScreenError::Egl { call: "eglSwapBuffers", error: err });
         }
-        Ok(SubmitTiming::default())
+        Ok(timing)
+    }
+
+    /// The window manager only stops showing new pictures of a hidden client: the last one stays
+    /// until the navigation or another client draws.
+    fn blank(&mut self) -> Result<(), TopScreenError> {
+        let (width, height) = TOP_SURFACE_SIZE;
+        self.present(&ScreenFrame { video: None, canvas: &Canvas::new(width, height) }).map(drop)
     }
 }

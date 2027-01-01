@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use nac_app::runtime::handover::{TOP_RELEASE_TIMEOUT, TopNotice, TopRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::{HitTarget, Page, Screen, ViewState};
@@ -50,6 +51,11 @@ pub const NODE_STATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// unknown.
 pub const FAST_UNIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long after an app with the top screen is gone the navigation is told to ask for it again. The
+/// window manager gives a dead client's screen away after six seconds, and an earlier request would
+/// be refused.
+const MAP_BACK_DELAY: Duration = Duration::from_secs(7);
+
 /// Unit polling interval while idle and hidden.
 pub const SLOW_UNIT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -59,7 +65,8 @@ pub const MAX_RELOAD_ATTEMPTS: usize = 4;
 /// Result text written to `/run/nac-launcher/<id>.result` when an app exceeds 200 MiB RSS.
 pub const OOM_RESULT_TEXT: &str = "Stopped: used too much memory";
 
-/// Result text written to `/run/nac-launcher/<id>.result` when a windowed app hangs on release.
+/// Result text written to `/run/nac-launcher/<id>.result` when a windowed app hangs on release of
+/// the touchscreen or the top screen.
 pub const HUNG_WINDOW_RESULT_TEXT: &str = "Stopped: did not release screen";
 
 /// Why an app was placed into the serial start queue.
@@ -138,6 +145,8 @@ pub enum Event {
     TouchCancel,
     /// A `kind = "window"` app failed to release the touchscreen in time; stop it with retries.
     StopHungWindow(AppId),
+    /// A `kind = "window"` app's word on the top screen; `Off` also when its connection ended.
+    Top(AppId, TopRequest),
     /// Fresh poll of the update worker (`nac-update@*.service`) and `/run/nac-launcher/update-status.toml`.
     UpdatePoll { active: bool, status: Option<UpdateStatus> },
     /// Starting `nac-update@*.service` via systemd failed on the bus.
@@ -182,6 +191,10 @@ pub enum Action {
     /// Hand the touchscreen window to a `kind = "window"` app (immediately if already connected,
     /// or as soon as it connects after starting).
     ShowWindow(AppId),
+    /// Tell a `kind = "window"` app that the top screen is its own, or no longer.
+    TellTop(AppId, TopNotice),
+    /// Tell the unit's navigation the cluster's view, so that its map comes back.
+    BringMapBack,
     /// Start `nac-update@<instance>.service` for a single update or revert operation.
     StartUpdate(UpdateOp),
     /// Reload `/run/nac-launcher/update-manifest.toml` after a completed check.
@@ -213,6 +226,59 @@ fn share_screen(a: AppKind, b: AppKind) -> bool {
     a == b && a != AppKind::Task
 }
 
+/// Who has the top screen.
+///
+/// Not persisted: a `kind = "window"` app tells a restarted launcher with [`TopRequest::Held`].
+#[derive(Debug, Default)]
+struct TopLease {
+    /// The dashboard seen running last, with its process id.
+    dashboard: Option<(AppId, u32)>,
+    /// When the process or the window app that had the screen was seen to be gone. An app that
+    /// ends properly brings the map back itself; one that crashed can't.
+    gone_at: Option<Duration>,
+    /// The app that was told [`TopNotice::Yours`], by this launcher or the last one, and hasn't given the screen back.
+    holder: Option<TopHolder>,
+    /// The app that asked last, until no dashboard and no other app has the screen any more.
+    waiting: Option<AppId>,
+}
+
+#[derive(Debug)]
+struct TopHolder {
+    id: AppId,
+    /// When it was told [`TopNotice::Lost`].
+    lost_at: Option<Duration>,
+}
+
+impl TopLease {
+    fn is_held_by(&self, id: &AppId) -> bool {
+        self.holder.as_ref().is_some_and(|h| &h.id == id)
+    }
+
+    /// The window app `id` has given the screen back, or is gone.
+    fn end(&mut self, id: &AppId, now: Duration) {
+        if self.holder.take_if(|h| &h.id == id).is_some() {
+            self.gone_at = Some(now);
+        }
+        self.waiting.take_if(|w| w == id);
+    }
+
+    /// Takes note of the dashboard `id`'s process, 0 for none. systemd may have started a new one
+    /// since the last look.
+    fn see_dashboard(&mut self, id: &AppId, pid: u32, now: Duration) {
+        if self.dashboard.take_if(|(seen, old)| seen == id && *old != pid).is_some() {
+            self.gone_at = Some(now);
+        }
+        if pid != 0 {
+            self.dashboard = Some((id.clone(), pid));
+        }
+    }
+
+    /// Returns `true` once when the window manager has given the screen of a dead app away.
+    fn take_map_due(&mut self, now: Duration) -> bool {
+        self.gone_at.take_if(|at| now.saturating_sub(*at) >= MAP_BACK_DELAY).is_some()
+    }
+}
+
 /// Startup systemd `Reload` state (not persisted in [`Memory`] so a restarted launcher always
 /// reloads once after boot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +307,7 @@ pub struct Launcher {
     visible: bool,
     view: ViewState,
     active_start: Option<ActiveStart>,
+    top: TopLease,
     /// Earliest monotonic time at which `nac-firewall.service` may be started (`None` once
     /// dispatched or permanently refused).
     outgoing: Option<Duration>,
@@ -276,6 +343,7 @@ impl Launcher {
             visible: false,
             view: ViewState::default(),
             active_start: None,
+            top: TopLease::default(),
             outgoing: Some(Duration::ZERO),
             shutting_down: false,
             memory,
@@ -383,6 +451,9 @@ impl Launcher {
                 self.maybe_reload_systemd(now, &mut actions);
                 self.maybe_allow_outgoing(now, &mut actions);
                 self.check_boot_and_ignition(now, &mut memory_dirty);
+                if self.bus_ready && self.top.take_map_due(now) {
+                    actions.push(Action::BringMapBack);
+                }
                 self.flush_wanted_stops(now, &mut actions);
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
             }
@@ -417,9 +488,16 @@ impl Launcher {
                     return actions;
                 }
                 if snap.is_stopped() {
-                    self.wanted_stops.remove(&id);
+                    if self.wanted_stops.remove(&id).is_some() {
+                        // The end of its connection says so, too, unless systemd had to give up on
+                        // a process that can't be killed.
+                        self.top.end(&id, now);
+                    }
                 } else if self.wanted_stops.contains_key(&id) {
                     snap.active_state = ActiveState::Deactivating;
+                }
+                if self.dashboards().contains(&id) {
+                    self.top.see_dashboard(&id, snap.main_pid, now);
                 }
                 let over_mem = snap
                     .is_starting_or_running()
@@ -612,6 +690,14 @@ impl Launcher {
                     &mut actions,
                 );
             }
+            Event::Top(id, request) => {
+                match request {
+                    TopRequest::On => self.ask_for_top(id, &mut actions, &mut memory_dirty),
+                    TopRequest::Held => self.recall_top_holder(id, &mut actions),
+                    TopRequest::Off => self.top.end(&id, now),
+                }
+                self.advance_queue(now, &mut actions, &mut memory_dirty);
+            }
             Event::Sigterm => {
                 self.shutting_down = true;
                 actions.push(Action::Exit);
@@ -753,7 +839,105 @@ impl Launcher {
         *memory_dirty = true;
     }
 
+    /// Takes note of a window app's wish for the top screen, which [`Self::drive_top`] fulfils.
+    /// The newest wish wins: queued dashboards are dropped.
+    fn ask_for_top(&mut self, id: AppId, actions: &mut Vec<Action>, memory_dirty: &mut bool) {
+        if !self.is_window_app(&id) || self.wanted_stops.contains_key(&id) {
+            return;
+        }
+        if let Some(holder) = self.top.holder.as_ref().filter(|h| h.id == id) {
+            // While it is leaving, it asked before it read `TOP LOST`, which it has yet to answer.
+            if holder.lost_at.is_none() {
+                actions.push(Action::TellTop(id, TopNotice::Yours));
+            }
+            return;
+        }
+        if let Some(older) = self.top.waiting.replace(id.clone())
+            && older != id
+        {
+            actions.push(Action::TellTop(older, TopNotice::Lost));
+        }
+        for dashboard in self.dashboards() {
+            self.dequeue_app(&dashboard, memory_dirty);
+        }
+    }
+
+    /// Takes note of a window app that got the top screen from the launcher before this one, or
+    /// before its connection broke. What changed since then is newer than its wish.
+    fn recall_top_holder(&mut self, id: AppId, actions: &mut Vec<Action>) {
+        if !self.is_window_app(&id) {
+            return;
+        }
+        match self.top.holder {
+            None => self.top.holder = Some(TopHolder { id, lost_at: None }),
+            Some(ref other) if other.id != id => {
+                actions.push(Action::TellTop(id, TopNotice::Lost));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Passes the top screen on between dashboards and window apps. It has a single channel at the
+    /// unit's window manager, so whoever has it must be gone before the next one may open it.
+    fn drive_top(&mut self, now: Duration, actions: &mut Vec<Action>) {
+        let dashboards = self.dashboards();
+        let dashboard_tapped = self
+            .memory
+            .queue
+            .iter()
+            .any(|item| item.reason == QueueReason::User && dashboards.contains(&item.id));
+        if dashboard_tapped && let Some(id) = self.top.waiting.take() {
+            actions.push(Action::TellTop(id, TopNotice::Lost));
+        }
+
+        // One runs beside a holder only if it was started before the holder was recalled.
+        let dashboard_runs = dashboards
+            .iter()
+            .any(|id| self.unit(id).is_some_and(UnitSnapshot::is_starting_or_running));
+        if let Some(ref mut holder) = self.top.holder {
+            let newer_wish = dashboard_tapped || dashboard_runs || self.top.waiting.is_some();
+            if holder.lost_at.is_none() && newer_wish {
+                holder.lost_at = Some(now);
+                actions.push(Action::TellTop(holder.id.clone(), TopNotice::Lost));
+            }
+            let hung = holder.lost_at.is_some_and(|t| now.saturating_sub(t) >= TOP_RELEASE_TIMEOUT);
+            if hung && !self.wanted_stops.contains_key(&holder.id) {
+                let id = holder.id.clone();
+                let reason = Some(HUNG_WINDOW_RESULT_TEXT.to_owned());
+                self.request_stop(id, reason, None, now, actions);
+            }
+            return;
+        }
+
+        // The update worker starts a dashboard again after the exchange if it ran before.
+        if self.top.waiting.is_none() || self.updates.is_exchanging() {
+            return;
+        }
+        let mut free = true;
+        for id in dashboards {
+            let unit = self.unit(&id);
+            free &= unit.is_some_and(UnitSnapshot::is_stopped);
+            if unit.is_some_and(UnitSnapshot::is_starting_or_running) {
+                self.request_stop(id, None, None, now, actions);
+            }
+        }
+        if free && let Some(id) = self.top.waiting.take() {
+            self.top.holder = Some(TopHolder { id: id.clone(), lost_at: None });
+            actions.push(Action::TellTop(id, TopNotice::Yours));
+        }
+    }
+
+    fn is_window_app(&self, id: &AppId) -> bool {
+        self.apps.iter().any(|a| &a.id == id && a.kind == AppKind::Window)
+    }
+
+    fn dashboards(&self) -> Vec<AppId> {
+        self.apps.iter().filter(|a| a.kind == AppKind::Top).map(|a| a.id.clone()).collect()
+    }
+
     fn advance_queue(&mut self, now: Duration, actions: &mut Vec<Action>, memory_dirty: &mut bool) {
+        self.drive_top(now, actions);
+
         if self.shutting_down
             || !self.firmware_ok
             || !self.bus_ready
@@ -807,14 +991,24 @@ impl Launcher {
                 continue;
             }
 
+            // Until its old process has given the top screen back or is gone, starting this app
+            // again would only take back the stop of that process.
+            if self.top.is_held_by(&app.id)
+                && !self.unit(&app.id).is_some_and(UnitSnapshot::is_stopped)
+            {
+                return;
+            }
+
             let others = self.busy_on_same_screen(&app);
-            if !others.is_empty() {
+            let lent_to_window_app = app.kind == AppKind::Top
+                && (self.top.holder.is_some() || self.top.waiting.is_some());
+            if !others.is_empty() || lent_to_window_app {
                 if front.reason == QueueReason::User {
                     for other_id in others {
                         self.request_stop(other_id, None, None, now, actions);
                     }
                     if app.kind == AppKind::Top {
-                        // Keep the tapped dashboard at the head until the old one is gone.
+                        // Keep the tapped dashboard at the head until the screen is free.
                         return;
                     }
                 } else {
@@ -1148,6 +1342,57 @@ mod tests {
             l.handle(Event::Unit(app_id, snap(ActiveState::Inactive)), Duration::from_secs(1));
         }
         l
+    }
+
+    #[test]
+    fn the_map_comes_back_seven_seconds_after_an_app_with_the_top_screen_has_gone() {
+        let at = Duration::from_secs;
+        let pid = |pid| UnitSnapshot { main_pid: pid, ..snap(ActiveState::Active) };
+        let dash = || Event::Unit(id("van-diesel"), pid(100));
+        let gone = || Event::Unit(id("van-diesel"), snap(ActiveState::Failed));
+        let map_back = |l: &mut Launcher, now| {
+            l.handle(Event::Tick, at(now)).iter().filter(|a| **a == Action::BringMapBack).count()
+        };
+        let apps = || {
+            vec![
+                app("drive-in", AppKind::Window, false, false),
+                app("van-diesel", AppKind::Top, false, false),
+            ]
+        };
+        let new = || ready_launcher(apps(), Default::default(), Memory::default(), true);
+
+        // Dead for good, and not before the window manager has noticed.
+        let mut l = new();
+        l.handle(dash(), at(20));
+        l.handle(dash(), at(25));
+        assert_eq!(map_back(&mut l, 60), 0, "it still runs");
+        l.handle(gone(), at(60));
+        l.handle(gone(), at(65));
+        assert_eq!(map_back(&mut l, 66), 0);
+        assert_eq!(map_back(&mut l, 67), 1);
+        assert_eq!(map_back(&mut l, 80), 0, "once");
+
+        // systemd was faster than the launcher's look and has started it again.
+        l.handle(dash(), at(90));
+        l.handle(Event::Unit(id("van-diesel"), pid(101)), at(95));
+        assert_eq!(map_back(&mut l, 102), 1);
+
+        // Without the bus, it waits for it.
+        l.handle(gone(), at(110));
+        l.handle(Event::BusReady(false), at(111));
+        assert_eq!(map_back(&mut l, 120), 0);
+        l.handle(Event::BusReady(true), at(121));
+        assert_eq!(map_back(&mut l, 122), 1);
+
+        // A window app: its connection ends with it. One that only asked never had the screen.
+        let mut l = new();
+        l.handle(Event::Top(id("drive-in"), TopRequest::Held), at(20));
+        l.handle(Event::Top(id("drive-in"), TopRequest::Off), at(30));
+        assert_eq!(map_back(&mut l, 36), 0);
+        assert_eq!(map_back(&mut l, 37), 1);
+        l.handle(Event::Top(id("drive-in"), TopRequest::Off), at(40));
+        l.handle(Event::Unit(id("drive-in"), snap(ActiveState::Failed)), at(40));
+        assert_eq!(map_back(&mut l, 60), 0);
     }
 
     #[test]
@@ -2766,5 +3011,428 @@ mod tests {
             Duration::from_secs(8),
         );
         assert_eq!(info_rows(&l.page())[2].stop, InfoRowStop::None);
+    }
+
+    const DRIVE_IN: (i32, i32) = (100, 90);
+    const VAN_DIESEL: (i32, i32) = (400, 90);
+
+    /// The page is open, `drive-in` runs, and two dashboards and another window app don't.
+    fn launcher_with_film() -> Launcher {
+        let apps = vec![
+            app("drive-in", AppKind::Window, false, false),
+            app("van-diesel", AppKind::Top, true, true),
+            app("light-foot", AppKind::Top, false, false),
+            app("web", AppKind::Window, false, false),
+        ];
+        let switches = legacy_settings(&["van-diesel"]);
+        let booted = Memory { booted: true, ..Memory::default() };
+        let mut l = ready_launcher(apps, switches, booted, true);
+        l.handle(Event::NodeState(7), Duration::from_secs(10));
+        l.handle(Event::Visible(true), Duration::from_secs(10));
+        unit(&mut l, "drive-in", ActiveState::Active, 10_000);
+        l
+    }
+
+    /// As [`launcher_with_film`], with the film on the top screen.
+    fn launcher_with_film_on_top() -> Launcher {
+        let mut l = launcher_with_film();
+        assert_eq!(ask(&mut l, "drive-in", 11_000), [yours("drive-in")]);
+        l
+    }
+
+    fn unit(l: &mut Launcher, app: &str, state: ActiveState, ms: u64) -> Vec<Action> {
+        l.handle(Event::Unit(id(app), snap(state)), Duration::from_millis(ms))
+    }
+
+    fn ask(l: &mut Launcher, app: &str, ms: u64) -> Vec<Action> {
+        l.handle(Event::Top(id(app), TopRequest::On), Duration::from_millis(ms))
+    }
+
+    fn give_back(l: &mut Launcher, app: &str, ms: u64) -> Vec<Action> {
+        l.handle(Event::Top(id(app), TopRequest::Off), Duration::from_millis(ms))
+    }
+
+    fn tick(l: &mut Launcher, ms: u64) -> Vec<Action> {
+        l.handle(Event::Tick, Duration::from_millis(ms))
+    }
+
+    fn yours(app: &str) -> Action {
+        Action::TellTop(id(app), TopNotice::Yours)
+    }
+
+    fn lost(app: &str) -> Action {
+        Action::TellTop(id(app), TopNotice::Lost)
+    }
+
+    fn start(app: &str) -> Action {
+        Action::Start(id(app))
+    }
+
+    fn stop(app: &str) -> Action {
+        Action::Stop(id(app))
+    }
+
+    fn stop_hung(app: &str) -> Action {
+        let reason = HUNG_WINDOW_RESULT_TEXT.to_owned();
+        Action::StopWithReason { id: id(app), reason, rss_bytes: None }
+    }
+
+    #[test]
+    fn film_gets_top_screen_only_once_the_running_dashboard_is_gone() {
+        let mut l = launcher_with_film();
+        unit(&mut l, "van-diesel", ActiveState::Active, 11_000);
+
+        assert_eq!(ask(&mut l, "drive-in", 12_000), [stop("van-diesel")]);
+        // Asking again while the dashboard is still stopping changes nothing.
+        assert_eq!(ask(&mut l, "drive-in", 12_500), []);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Deactivating, 13_000), []);
+        // A lost stop is sent again, as for a dashboard that replaces another.
+        assert_eq!(tick(&mut l, 16_000), [stop("van-diesel")]);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Inactive, 17_000), [yours("drive-in")]);
+        assert_eq!(tick(&mut l, 18_000), []);
+    }
+
+    #[test]
+    fn film_drops_queued_and_stops_starting_dashboard() {
+        // Started, but not yet accepted by systemd: it is still in the queue, too.
+        let mut l = launcher_with_film();
+        assert!(tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 11).contains(&start("van-diesel")));
+        assert_eq!(ask(&mut l, "drive-in", 12_000), [stop("van-diesel"), Action::SaveMemory]);
+        assert!(l.memory().queue.is_empty());
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Inactive, 13_000), [yours("drive-in")]);
+        assert_eq!(tick(&mut l, 40_000), []);
+
+        // Waiting for another dashboard to stop.
+        let mut l = launcher_with_film();
+        unit(&mut l, "light-foot", ActiveState::Active, 11_000);
+        tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 12);
+        assert_eq!(l.memory().queue.len(), 1);
+        assert_eq!(ask(&mut l, "drive-in", 12_500), [Action::SaveMemory]);
+        assert_eq!(unit(&mut l, "light-foot", ActiveState::Inactive, 13_000), [yours("drive-in")]);
+        assert!(l.memory().queue.is_empty());
+    }
+
+    #[test]
+    fn tapped_dashboard_waits_at_the_head_until_the_film_gave_the_screen_back() {
+        let mut l = launcher_with_film_on_top();
+        let acts = tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 12);
+        assert_eq!(acts, [lost("drive-in"), Action::SaveMemory]);
+        assert_eq!(l.memory().queue[0].id, id("van-diesel"));
+        // Told once; a request that crossed `TOP LOST` doesn't cost the dashboard its turn.
+        assert_eq!(tick(&mut l, 12_500), []);
+        assert_eq!(ask(&mut l, "drive-in", 13_000), []);
+
+        assert_eq!(give_back(&mut l, "drive-in", 13_500), [start("van-diesel")]);
+        assert_eq!(tick(&mut l, 20_000), []);
+    }
+
+    #[test]
+    fn film_still_opening_the_screen_has_time_to_give_it_back() {
+        let mut l = launcher_with_film_on_top();
+        tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 12);
+        for ms in [14_000, 17_000, 19_000] {
+            assert_eq!(tick(&mut l, ms), []);
+        }
+        assert_eq!(give_back(&mut l, "drive-in", 19_500), [start("van-diesel")]);
+    }
+
+    #[test]
+    fn film_that_keeps_the_screen_is_stopped_after_eight_seconds_and_the_dashboard_starts() {
+        for connection_ends in [true, false] {
+            let mut l = launcher_with_film_on_top();
+            tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 12);
+            assert_eq!(tick(&mut l, 19_999), []);
+            assert_eq!(tick(&mut l, 20_000), [stop_hung("drive-in")]);
+            assert_eq!(tick(&mut l, 20_500), []);
+            assert_eq!(unit(&mut l, "drive-in", ActiveState::Deactivating, 21_000), []);
+            assert_eq!(tick(&mut l, 24_000), [stop_hung("drive-in")]);
+
+            // The end of the process closes its connection; if systemd gives up on a process that
+            // can't be killed, its word is enough.
+            let acts = if connection_ends {
+                give_back(&mut l, "drive-in", 24_500)
+            } else {
+                unit(&mut l, "drive-in", ActiveState::Failed, 24_500)
+            };
+            assert_eq!(acts, [start("van-diesel")], "connection_ends: {connection_ends}");
+        }
+    }
+
+    #[test]
+    fn autostarted_dashboard_never_takes_the_screen_from_a_film_that_has_or_awaits_it() {
+        let mut l = launcher_with_film_on_top();
+        let acts = l.handle(Event::Ignition(Some(true)), Duration::from_secs(12));
+        assert_eq!(acts, [Action::SaveMemory]);
+        assert!(l.memory().queue.is_empty());
+        assert_eq!(give_back(&mut l, "drive-in", 13_000), []);
+
+        // While the film waits for another dashboard to stop, or for the same one.
+        for running in ["light-foot", "van-diesel"] {
+            let mut l = launcher_with_film();
+            unit(&mut l, running, ActiveState::Active, 11_000);
+            assert_eq!(ask(&mut l, "drive-in", 12_000), [stop(running)]);
+            let acts = l.handle(Event::Ignition(Some(true)), Duration::from_secs(12));
+            assert_eq!(acts, [Action::SaveMemory]);
+            assert!(l.memory().queue.is_empty());
+            assert_eq!(tick(&mut l, 12_500), []);
+            assert_eq!(unit(&mut l, running, ActiveState::Inactive, 13_000), [yours("drive-in")]);
+        }
+    }
+
+    #[test]
+    fn hung_film_app_tapped_again_starts_once_when_its_old_process_is_gone() {
+        for connection_ends in [true, false] {
+            let mut l = launcher_with_film_on_top();
+            tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 12);
+            assert_eq!(tick(&mut l, 20_000), [stop_hung("drive-in")]);
+
+            assert_eq!(tap(&mut l, DRIVE_IN.0, DRIVE_IN.1, 21), [Action::SaveMemory]);
+            assert_eq!(tick(&mut l, 21_500), []);
+            assert_eq!(tick(&mut l, 24_000), [stop_hung("drive-in")]);
+
+            let acts = if connection_ends {
+                give_back(&mut l, "drive-in", 24_500)
+            } else {
+                unit(&mut l, "drive-in", ActiveState::Failed, 24_500)
+            };
+            assert_eq!(acts, [start("drive-in"), Action::ShowWindow(id("drive-in"))]);
+            assert_eq!(tick(&mut l, 25_000), []);
+
+            // The dashboard that was tapped first still gets its turn.
+            l.handle(Event::StartAccepted(id("drive-in")), Duration::from_secs(25));
+            let acts = unit(&mut l, "drive-in", ActiveState::Active, 26_000);
+            assert_eq!(acts, [start("van-diesel")]);
+        }
+    }
+
+    #[test]
+    fn stopping_or_crashing_film_app_frees_the_top_screen() {
+        // "Stop" in App info.
+        let mut l = launcher_with_film_on_top();
+        open_info(&mut l, 12);
+        let (x, y) = stop_btn_center(&info_rows(&l.page())[1]);
+        assert_eq!(tap(&mut l, x, y, 12), [stop("drive-in")]);
+        // A last request on its way out no longer counts.
+        assert_eq!(ask(&mut l, "drive-in", 12_100), []);
+        // A dashboard tapped meanwhile waits for the process; the stop's reason stays the user's.
+        l.handle(Event::Visible(false), Duration::from_millis(12_200));
+        let acts = tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 13);
+        assert_eq!(acts, [lost("drive-in"), Action::SaveMemory]);
+        assert_eq!(tick(&mut l, 15_500), []);
+        assert_eq!(tick(&mut l, 16_000), [stop("drive-in")]);
+        assert_eq!(unit(&mut l, "drive-in", ActiveState::Inactive, 17_000), [start("van-diesel")]);
+
+        // A crash: the connection ends, and systemd starts the app again, without a film.
+        let mut l = launcher_with_film_on_top();
+        assert_eq!(give_back(&mut l, "drive-in", 12_000), []);
+        unit(&mut l, "drive-in", ActiveState::Active, 13_000);
+        assert!(tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 14).contains(&start("van-diesel")));
+    }
+
+    #[test]
+    fn film_app_that_uses_too_much_memory_on_top_frees_the_screen() {
+        let mut l = launcher_with_film_on_top();
+        let too_big =
+            UnitSnapshot { rss_bytes: Some(MEMORY_LIMIT_BYTES + 1), ..snap(ActiveState::Active) };
+        let acts = l.handle(Event::Unit(id("drive-in"), too_big), Duration::from_secs(12));
+        assert!(matches!(acts[..], [Action::StopWithReason { .. }]), "{acts:?}");
+        unit(&mut l, "drive-in", ActiveState::Inactive, 13_000);
+        assert!(tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 14).contains(&start("van-diesel")));
+    }
+
+    #[test]
+    fn film_app_that_disconnects_while_waiting_never_gets_the_screen() {
+        let mut l = launcher_with_film();
+        unit(&mut l, "van-diesel", ActiveState::Active, 11_000);
+        assert_eq!(ask(&mut l, "drive-in", 12_000), [stop("van-diesel")]);
+        assert_eq!(give_back(&mut l, "drive-in", 12_500), []);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Inactive, 13_000), []);
+        assert!(tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 14).contains(&start("van-diesel")));
+    }
+
+    #[test]
+    fn dashboard_tapped_while_the_film_still_waits_wins_without_waiting_for_an_answer() {
+        let mut l = launcher_with_film();
+        unit(&mut l, "light-foot", ActiveState::Active, 11_000);
+        assert_eq!(ask(&mut l, "drive-in", 12_000), [stop("light-foot")]);
+        let acts = tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 13);
+        assert_eq!(acts, [lost("drive-in"), Action::SaveMemory]);
+        assert_eq!(
+            unit(&mut l, "light-foot", ActiveState::Inactive, 14_000),
+            [start("van-diesel")]
+        );
+    }
+
+    #[test]
+    fn restarted_launcher_gives_the_screen_to_an_app_that_still_waits_once_it_knows_all_units() {
+        let old = launcher_with_film_on_top();
+        let memory = Memory {
+            queue: vec![QueueItem { id: id("van-diesel"), reason: QueueReason::User }],
+            ..old.memory().clone()
+        };
+        let mut l = Launcher::new(old.apps().to_vec(), old.settings().clone(), memory, true);
+
+        // The app asks before the bus is there: nothing is known yet, and the film plays on.
+        assert_eq!(ask(&mut l, "drive-in", 1_000), [Action::SaveMemory]);
+        l.handle(Event::BusReady(true), Duration::from_secs(200));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(200));
+        assert_eq!(unit(&mut l, "drive-in", ActiveState::Active, 201_000), []);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Inactive, 201_000), []);
+        // A dashboard that runs after all has to go first.
+        assert_eq!(unit(&mut l, "light-foot", ActiveState::Active, 201_000), [stop("light-foot")]);
+        assert_eq!(unit(&mut l, "light-foot", ActiveState::Inactive, 202_000), [yours("drive-in")]);
+
+        unit(&mut l, "web", ActiveState::Inactive, 202_000);
+        let acts = tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 203);
+        assert_eq!(acts, [lost("drive-in"), Action::SaveMemory]);
+        assert_eq!(give_back(&mut l, "drive-in", 203_500), [start("van-diesel")]);
+    }
+
+    /// A launcher that has just started, with what the last one left of `queue`.
+    fn restarted(queue: &[&str]) -> Launcher {
+        let old = launcher_with_film_on_top();
+        let queue =
+            queue.iter().map(|app| QueueItem { id: id(app), reason: QueueReason::User }).collect();
+        let memory = Memory { queue, ..old.memory().clone() };
+        let mut l = Launcher::new(old.apps().to_vec(), old.settings().clone(), memory, true);
+        l.handle(Event::BusReady(true), Duration::from_secs(200));
+        l.handle(Event::NodeState(7), Duration::from_secs(200));
+        l.handle(Event::ReloadDone(true), Duration::from_secs(200));
+        l.handle(Event::Visible(true), Duration::from_secs(200));
+        l
+    }
+
+    fn still_held(l: &mut Launcher, app: &str, ms: u64) -> Vec<Action> {
+        l.handle(Event::Top(id(app), TopRequest::Held), Duration::from_millis(ms))
+    }
+
+    #[test]
+    fn film_on_top_keeps_the_screen_across_a_launcher_restart() {
+        let mut l = restarted(&[]);
+        // Before any unit is known.
+        assert_eq!(still_held(&mut l, "drive-in", 201_000), []);
+        for (app, state) in [
+            ("drive-in", ActiveState::Active),
+            ("van-diesel", ActiveState::Inactive),
+            ("light-foot", ActiveState::Inactive),
+            ("web", ActiveState::Inactive),
+        ] {
+            assert_eq!(unit(&mut l, app, state, 202_000), []);
+        }
+        let acts = l.handle(Event::Ignition(Some(true)), Duration::from_secs(203));
+        assert_eq!(acts, [Action::SaveMemory]);
+        assert!(l.memory().queue.is_empty());
+
+        let acts = tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 204);
+        assert_eq!(acts, [lost("drive-in"), Action::SaveMemory]);
+        assert_eq!(give_back(&mut l, "drive-in", 204_500), [start("van-diesel")]);
+    }
+
+    #[test]
+    fn dashboard_chosen_before_the_film_app_is_connected_again_wins() {
+        // Already running, and known so before or after the app is back.
+        for known_first in [true, false] {
+            let mut l = restarted(&[]);
+            let acts = if known_first {
+                assert_eq!(unit(&mut l, "van-diesel", ActiveState::Active, 201_000), []);
+                still_held(&mut l, "drive-in", 202_000)
+            } else {
+                assert_eq!(still_held(&mut l, "drive-in", 201_000), []);
+                unit(&mut l, "van-diesel", ActiveState::Active, 202_000)
+            };
+            assert_eq!(acts, [lost("drive-in")], "known_first: {known_first}");
+            assert_eq!(tick(&mut l, 203_000), []);
+            assert_eq!(give_back(&mut l, "drive-in", 203_500), []);
+        }
+
+        // Still in the queue.
+        let mut l = restarted(&["van-diesel"]);
+        unit(&mut l, "van-diesel", ActiveState::Inactive, 201_000);
+        assert_eq!(still_held(&mut l, "drive-in", 202_000), [lost("drive-in")]);
+        assert_eq!(unit(&mut l, "light-foot", ActiveState::Inactive, 202_500), []);
+        assert_eq!(give_back(&mut l, "drive-in", 203_000), [start("van-diesel")]);
+    }
+
+    #[test]
+    fn film_app_connected_again_yields_to_another_one_that_got_the_screen_meanwhile() {
+        let mut l = launcher_with_film_on_top();
+        unit(&mut l, "web", ActiveState::Active, 12_000);
+        give_back(&mut l, "drive-in", 12_000);
+        assert_eq!(ask(&mut l, "web", 12_500), [yours("web")]);
+        assert_eq!(still_held(&mut l, "drive-in", 13_000), [lost("drive-in")]);
+        assert_eq!(give_back(&mut l, "drive-in", 13_500), []);
+        // The other one has kept it, also if it says so once more.
+        assert_eq!(still_held(&mut l, "web", 14_000), []);
+        let acts = tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 15);
+        assert_eq!(acts, [lost("web"), Action::SaveMemory]);
+    }
+
+    #[test]
+    fn film_on_top_shows_a_running_tile_whose_tap_only_opens_the_window() {
+        let mut l = launcher_with_film_on_top();
+        assert_eq!(grid_tiles(&l.page())[0].badge, TileBadge::Running);
+        let acts = tap(&mut l, DRIVE_IN.0, DRIVE_IN.1, 12);
+        assert_eq!(acts, [Action::ShowWindow(id("drive-in"))]);
+        // An app that has the screen and asks again is told so again, and keeps it.
+        assert_eq!(ask(&mut l, "drive-in", 13_000), [yours("drive-in")]);
+        assert_eq!(tick(&mut l, 20_000), []);
+    }
+
+    #[test]
+    fn second_window_app_gets_the_screen_after_the_first_gave_it_back() {
+        let mut l = launcher_with_film_on_top();
+        unit(&mut l, "web", ActiveState::Active, 12_000);
+        assert_eq!(ask(&mut l, "web", 12_000), [lost("drive-in")]);
+        assert_eq!(give_back(&mut l, "drive-in", 12_500), [yours("web")]);
+        // The same the other way round, with an app that doesn't answer.
+        assert_eq!(ask(&mut l, "drive-in", 13_000), [lost("web")]);
+        assert_eq!(tick(&mut l, 20_500), [Action::BringMapBack]); // For the first one's end.
+        assert_eq!(tick(&mut l, 21_000), [stop_hung("web")]);
+        assert_eq!(unit(&mut l, "web", ActiveState::Inactive, 22_000), [yours("drive-in")]);
+    }
+
+    #[test]
+    fn second_window_app_that_asks_replaces_one_that_still_waits() {
+        let mut l = launcher_with_film();
+        unit(&mut l, "web", ActiveState::Active, 11_000);
+        unit(&mut l, "van-diesel", ActiveState::Active, 11_000);
+        assert_eq!(ask(&mut l, "drive-in", 12_000), [stop("van-diesel")]);
+        assert_eq!(ask(&mut l, "web", 12_500), [lost("drive-in")]);
+        // The answer of the first one doesn't end the wish of the second.
+        assert_eq!(give_back(&mut l, "drive-in", 12_600), []);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Inactive, 13_000), [yours("web")]);
+    }
+
+    #[test]
+    fn only_window_apps_can_ask_for_the_top_screen() {
+        let mut l = launcher_with_film();
+        assert_eq!(ask(&mut l, "van-diesel", 11_000), []);
+        assert_eq!(ask(&mut l, "unknown", 11_000), []);
+        assert_eq!(still_held(&mut l, "unknown", 11_000), []);
+        assert!(tap(&mut l, VAN_DIESEL.0, VAN_DIESEL.1, 12).contains(&start("van-diesel")));
+    }
+
+    #[test]
+    fn film_waits_while_an_update_exchanges_an_app() {
+        let mut l = launcher_with_film();
+        unit(&mut l, "van-diesel", ActiveState::Active, 11_000);
+        let poll = |active, phase| Event::UpdatePoll {
+            active,
+            status: Some(UpdateStatus {
+                op: UpdateOp::App(id("van-diesel")),
+                phase,
+                percent: None,
+                message: String::new(),
+            }),
+        };
+        l.handle(poll(true, UpdatePhase::Installing), Duration::from_secs(12));
+        unit(&mut l, "van-diesel", ActiveState::Inactive, 12_000);
+        assert_eq!(ask(&mut l, "drive-in", 12_500), []);
+
+        // The worker has started the dashboard again: it is stopped like any other.
+        l.handle(poll(false, UpdatePhase::Done), Duration::from_secs(14));
+        unit(&mut l, "light-foot", ActiveState::Inactive, 15_000);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Active, 15_000), [stop("van-diesel")]);
+        assert_eq!(unit(&mut l, "van-diesel", ActiveState::Inactive, 16_000), [yours("drive-in")]);
     }
 }

@@ -417,7 +417,10 @@ fn push_verb(vg: &mut VgPath, verb: PathVerb) {
 /// frame via a 2-texture BT.601/BT.709 shader and composites the `femtovg` UI [`Canvas`] on top.
 pub(crate) struct GlesSurfaceRenderer {
     ui: GlesRenderer,
-    nv12: Nv12Shader,
+    /// Compiled with the first video frame, so that a screen without video neither waits for it nor
+    /// depends on it.
+    nv12: Option<Nv12Shader>,
+    load_fn: Box<dyn FnMut(&CStr) -> *const c_void>,
 }
 
 impl GlesSurfaceRenderer {
@@ -425,18 +428,16 @@ impl GlesSurfaceRenderer {
     ///
     /// # Safety
     /// A valid OpenGL ES 2.0 context must be current on the calling thread and remain current
-    /// whenever this renderer is used. Callers tearing down an EGL context without making it
+    /// whenever this renderer is used or dropped. Callers tearing down an EGL context without making it
     /// current must wrap this struct in `ManuallyDrop` so GL destructors are not run without a
     /// current context (destroying the EGL context frees all GL objects).
     pub(crate) unsafe fn new<F>(mut load_fn: F) -> Result<Self, DrawError>
     where
-        F: FnMut(&CStr) -> *const c_void,
+        F: FnMut(&CStr) -> *const c_void + 'static,
     {
         // SAFETY: caller guarantees a valid current GLES2 context.
-        let nv12 = unsafe { Nv12Shader::new(&mut load_fn)? };
-        // SAFETY: caller guarantees a valid current GLES2 context.
-        let ui = unsafe { GlesRenderer::new(load_fn)? };
-        Ok(Self { ui, nv12 })
+        let ui = unsafe { GlesRenderer::new(&mut load_fn)? };
+        Ok(Self { ui, nv12: None, load_fn: Box::new(load_fn) })
     }
 
     /// Renders optional NV12 `video` and UI `canvas` onto the current framebuffer of
@@ -451,10 +452,16 @@ impl GlesSurfaceRenderer {
         surface_size: (u32, u32),
     ) -> Result<SubmitTiming, DrawError> {
         if let Some(frame) = video {
-            let mut timing = if frame.validate(self.nv12.max_tex_size).is_ok() {
-                self.nv12.draw(frame, surface_size)
+            let shader = match self.nv12.take() {
+                Some(shader) => shader,
+                // SAFETY: `new` requires the context to be current whenever `self` is used.
+                None => unsafe { Nv12Shader::new(&mut self.load_fn)? },
+            };
+            let nv12 = self.nv12.insert(shader);
+            let mut timing = if frame.validate(nv12.max_tex_size).is_ok() {
+                nv12.draw(frame, surface_size)
             } else {
-                self.nv12.clear_black(surface_size);
+                nv12.clear_black(surface_size);
                 SubmitTiming::default()
             };
             let t_ui = Instant::now();
@@ -462,25 +469,37 @@ impl GlesSurfaceRenderer {
             timing.submit_us = timing.submit_us.saturating_add(t_ui.elapsed().as_micros() as u64);
             Ok(timing)
         } else {
-            self.nv12.last_frame_id = None;
+            if let Some(nv12) = &mut self.nv12 {
+                nv12.last_frame_id = None;
+            }
             let t_draw = Instant::now();
             self.ui.render(canvas, surface_size)?;
             Ok(SubmitTiming { upload_us: 0, submit_us: t_draw.elapsed().as_micros() as u64 })
         }
     }
 
+    /// Reads back the picture of the last [`Self::render`] without video for visual comparison
+    /// tests.
+    #[cfg(any(test, feature = "cpu"))]
+    #[allow(dead_code)]
+    pub(crate) fn screenshot(&mut self) -> Result<Frame, DrawError> {
+        self.ui.screenshot()
+    }
+
     /// Reads back the current default framebuffer (`width × height`, top-down RGBA8) via
-    /// `glReadPixels` for visual comparison tests.
+    /// `glReadPixels` for visual comparison tests, after a video frame was rendered.
     #[cfg(any(test, feature = "cpu"))]
     #[allow(dead_code)]
     pub(crate) fn read_framebuffer(&self, width: u32, height: u32) -> Result<Frame, DrawError> {
-        self.nv12.read_pixels(width, height)
+        match &self.nv12 {
+            Some(nv12) => nv12.read_pixels(width, height),
+            None => Err(DrawError::Renderer("no video frame was rendered".into())),
+        }
     }
 }
 
 /// 2-texture (`GL_LUMINANCE` Y + `GL_LUMINANCE_ALPHA` UV) OpenGL ES 2.0 NV12 shader backed by
-/// `glow`. Intentionally has no `Drop` implementation so GL objects are never deleted without a
-/// current EGL context; destroying the owning EGL context frees all GPU resources.
+/// `glow`.
 struct Nv12Shader {
     gl: glow::Context,
     program: glow::Program,
@@ -846,6 +865,19 @@ impl Nv12Shader {
     }
 }
 
+impl Drop for Nv12Shader {
+    fn drop(&mut self) {
+        // SAFETY: `GlesSurfaceRenderer::new` requires the context to be current here, too. All
+        // objects were created in `new` and are deleted once.
+        unsafe {
+            self.gl.delete_texture(self.tex_y);
+            self.gl.delete_texture(self.tex_uv);
+            self.gl.delete_buffer(self.vbo);
+            self.gl.delete_program(self.program);
+        }
+    }
+}
+
 unsafe fn compile_shader(
     gl: &glow::Context,
     kind: u32,
@@ -1080,11 +1112,13 @@ mod angle_tests {
             assert!(frac < 0.02, "CPU vs GLES2 outlier fraction too high: {:.4}%", frac * 100.0);
 
             // Also verify the 2-texture NV12 shader with crop, stride, UV order, and edges.
-            let mut surf = GlesSurfaceRenderer::new(|sym| {
+            let mut surf = GlesSurfaceRenderer::new(move |sym| {
                 let p = egl_get_proc(sym.as_ptr());
                 if !p.is_null() { p } else { GetProcAddress(gles_mod, sym.as_ptr()) }
             })
             .expect("create GlesSurfaceRenderer");
+            surf.render(None, scene_pic.canvas(), (w, h)).expect("render without video");
+            assert!(surf.nv12.is_none(), "a screen without video must not depend on the shader");
             let (nv_stride, nv_h) = (400u32, 272u32);
             let crop = (6u32, 4u32, 378u32, 256u32);
             let mut y_plane = vec![16u8; (nv_stride * nv_h) as usize];

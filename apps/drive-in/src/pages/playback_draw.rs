@@ -1,7 +1,7 @@
 //! Drawing for Drive-in's playback controls page (800×424 overlay screens).
 //!
-//! Draws only the UI overlay (or solid navy background on `Loading`, `Error`, and
-//! `Resume { on_black: true }`); the video frame itself is composited underneath by the GLES2
+//! Draws only the UI overlay (or solid navy background on `Loading`, `Error`, `OnTop`, and wherever
+//! `on_black` is set); the video frame itself is composited underneath by the GLES2
 //! touchscreen renderer.
 
 use nac_app::{Align, Canvas, Color, Shape, TextStyle};
@@ -10,7 +10,8 @@ use super::geometry::{HEIGHT, MIDDLE, Rect, WIDTH};
 use super::icons::Icon;
 use super::look;
 use super::playback::{
-    BACK_BUTTON, PlaybackInfo, PlaybackScreen, RESUME_BUTTON, RETRY_BUTTON, TRACK_LEFT, TRACK_RIGHT,
+    BACK_BUTTON, PlaybackInfo, PlaybackScreen, RESUME_BUTTON, RETRY_BUTTON, TRACK_LEFT,
+    TRACK_RIGHT, TopStatus,
 };
 
 const PLAY_CENTER: (f32, f32) = (400.0, 365.0);
@@ -20,6 +21,13 @@ const TRACK_H: f32 = 6.0;
 const THUMB_R: f32 = 10.0;
 const THUMB_Y: f32 = 296.0;
 const SPINNER_CENTER: (f32, f32) = (400.0, 185.0);
+const TOP_SPINNER_CENTER: (f32, f32) = (400.0, 143.0);
+/// Which way the button moves the picture.
+const UP: f32 = 1.0;
+const DOWN: f32 = -1.0;
+const TITLE_WIDTH: f32 = 690.0;
+/// Beside the button that moves the picture.
+const TITLE_WIDTH_WITH_TRANSFER: f32 = 440.0;
 
 /// Draws the playback screen overlay into `canvas` (`800 × 424`).
 pub fn draw(canvas: &mut Canvas, info: &PlaybackInfo, screen: &PlaybackScreen) {
@@ -40,9 +48,10 @@ pub fn draw(canvas: &mut Canvas, info: &PlaybackInfo, screen: &PlaybackScreen) {
             draw_spinner(canvas, SPINNER_CENTER, 22.0, *frame);
             canvas.text("Loading…", (MIDDLE, 259.0), &look::centred(27.0, look::PRIMARY));
         }
-        PlaybackScreen::Controls { paused, loading, frame, pos_ms, duration_ms } => {
+        PlaybackScreen::Controls { paused, loading, frame, pos_ms, duration_ms, moving } => {
             canvas.still(draw_fades);
-            draw_header(canvas, info);
+            draw_titles(canvas, info, TITLE_WIDTH_WITH_TRANSFER);
+            draw_transfer(canvas, "To top screen", UP, !moving);
             draw_timeline(canvas, *pos_ms, *duration_ms, true);
             if *loading {
                 draw_spinner(canvas, PLAY_CENTER, 18.0, *frame);
@@ -50,9 +59,28 @@ pub fn draw(canvas: &mut Canvas, info: &PlaybackInfo, screen: &PlaybackScreen) {
                 draw_play_pause(canvas, *paused);
             }
         }
-        PlaybackScreen::PhoneCall { pos_ms, duration_ms } => {
-            draw_veil(canvas, 0.64);
-            canvas.still(draw_fades);
+        PlaybackScreen::OnTop { status, frame, pos_ms, duration_ms } => {
+            look::fill(canvas, Rect::new(0.0, 0.0, WIDTH, HEIGHT), look::BACKGROUND);
+            draw_titles(canvas, info, TITLE_WIDTH_WITH_TRANSFER);
+            draw_transfer(canvas, "To touchscreen", DOWN, true);
+            let text = match status {
+                TopStatus::Playing => "Playing on the top screen",
+                TopStatus::Paused => "Paused on the top screen",
+                TopStatus::Loading => "Loading on the top screen…",
+            };
+            canvas.text(text, (MIDDLE, 211.0), &look::centred(26.0, look::PRIMARY));
+            let ready = *status != TopStatus::Loading;
+            draw_timeline(canvas, *pos_ms, *duration_ms, ready);
+            if ready {
+                let paused = *status == TopStatus::Paused;
+                draw_top_screen(canvas, paused);
+                draw_play_pause(canvas, paused);
+            } else {
+                draw_spinner(canvas, TOP_SPINNER_CENTER, 22.0, *frame);
+            }
+        }
+        PlaybackScreen::PhoneCall { pos_ms, duration_ms, on_black } => {
+            draw_dimmed(canvas, *on_black);
             draw_header(canvas, info);
             draw_phone_icon(canvas, (MIDDLE, 152.0));
             canvas.text("Paused for a call", (MIDDLE, 215.0), &look::centred(29.0, look::PRIMARY));
@@ -64,12 +92,7 @@ pub fn draw(canvas: &mut Canvas, info: &PlaybackInfo, screen: &PlaybackScreen) {
             draw_timeline(canvas, *pos_ms, *duration_ms, false);
         }
         PlaybackScreen::Resume { pos_ms, duration_ms, on_black } => {
-            if *on_black {
-                look::fill(canvas, Rect::new(0.0, 0.0, WIDTH, HEIGHT), look::BACKGROUND);
-            } else {
-                draw_veil(canvas, 0.64);
-                canvas.still(draw_fades);
-            }
+            draw_dimmed(canvas, *on_black);
             draw_header(canvas, info);
             look::button(canvas, RESUME_BUTTON, "Resume", true);
             draw_timeline(canvas, *pos_ms, *duration_ms, false);
@@ -85,12 +108,42 @@ pub fn draw(canvas: &mut Canvas, info: &PlaybackInfo, screen: &PlaybackScreen) {
 }
 
 fn draw_header(canvas: &mut Canvas, info: &PlaybackInfo) {
+    draw_titles(canvas, info, TITLE_WIDTH);
+}
+
+/// The button that moves the picture to the other screen, [`UP`] or [`DOWN`].
+fn draw_transfer(canvas: &mut Canvas, text: &str, direction: f32, enabled: bool) {
+    let (icon_color, text_color) =
+        if enabled { (look::ACCENT, look::PRIMARY) } else { (look::MUTED, look::MUTED) };
+    canvas.place((565.0, 34.0), 0.0, |canvas| draw_transfer_icon(canvas, direction, icon_color));
+    canvas.text(text, (593.0, 42.0), &look::label(20.0, text_color));
+}
+
+/// A screen with an arrow into it, 28 pixels. Downwards, it is the same turned over.
+fn draw_transfer_icon(canvas: &mut Canvas, direction: f32, color: Color) {
+    let y = |up: f32| up * direction;
+    canvas.stroke(Shape::rectangle((-12.0, y(-4.7) - 7.3), (24.0, 14.6), 1.7), 1.7, color);
+    canvas.stroke(Shape::line(&[(0.0, y(12.9)), (0.0, y(-4.3))]), 2.1, color);
+    canvas.stroke(Shape::line(&[(-5.1, y(0.9)), (0.0, y(-4.3)), (5.1, y(0.9))]), 2.1, color);
+}
+
+fn draw_titles(canvas: &mut Canvas, info: &PlaybackInfo, width: f32) {
     Icon::Back.draw(canvas, BACK_BUTTON.centre(), look::PRIMARY);
     let title_style = look::label(23.0, look::PRIMARY);
-    look::title(canvas, &info.title, (80.0, 30.0), 690.0, &title_style);
+    look::title(canvas, &info.title, (80.0, 30.0), width, &title_style);
     if let Some(sub) = &info.subtitle {
         let sub_style = look::label(19.0, look::SECONDARY);
-        look::title(canvas, sub, (80.0, 57.0), 690.0, &sub_style);
+        look::title(canvas, sub, (80.0, 57.0), width, &sub_style);
+    }
+}
+
+/// Darkens the picture, or covers the page if there is none on this screen.
+fn draw_dimmed(canvas: &mut Canvas, on_black: bool) {
+    if on_black {
+        look::fill(canvas, Rect::new(0.0, 0.0, WIDTH, HEIGHT), look::BACKGROUND);
+    } else {
+        draw_veil(canvas, 0.64);
+        canvas.still(draw_fades);
     }
 }
 
@@ -190,6 +243,20 @@ fn draw_play_pause(canvas: &mut Canvas, paused: bool) {
     } else {
         canvas.fill(Shape::rectangle((cx - 11.0, cy - 13.0), (7.0, 26.0), 2.0), look::BACKGROUND);
         canvas.fill(Shape::rectangle((cx + 4.0, cy - 13.0), (7.0, 26.0), 2.0), look::BACKGROUND);
+    }
+}
+
+/// A small screen that shows what the film does, not what a tap would do.
+fn draw_top_screen(canvas: &mut Canvas, paused: bool) {
+    canvas.stroke(Shape::rectangle((374.5, 118.5), (51.0, 37.0), 5.0), 4.5, look::ACCENT);
+    canvas.stroke(Shape::line(&[(389.2, 162.2), (410.8, 162.2)]), 4.6, look::ACCENT);
+    if paused {
+        for x in [392.3, 402.3] {
+            canvas.fill(Shape::rectangle((x, 127.5), (5.4, 19.0), 0.0), look::ACCENT);
+        }
+    } else {
+        let triangle = [(392.0, 127.0), (392.0, 147.0), (409.0, 137.0)];
+        canvas.fill(Shape::polygon(&triangle), look::ACCENT);
     }
 }
 

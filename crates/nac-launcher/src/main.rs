@@ -211,6 +211,7 @@ mod unix_main {
         systemd_dir: &'a Path,
         launcher_bin: &'a str,
         icons: &'a mut BTreeMap<AppId, Image>,
+        ignition: &'a mut Ignition,
     }
 
     fn apply_surface_cmd(window: &mut Window, cmd: SurfaceCmd) {
@@ -311,6 +312,14 @@ mod unix_main {
                                         launcher.handle(Event::StopHungWindow(app_id), uptime),
                                     );
                                 }
+                            }
+                        }
+                        Action::TellTop(id, notice) => {
+                            self.handover.send_top(&id.to_string(), notice);
+                        }
+                        Action::BringMapBack => {
+                            if let Some(view) = self.ignition.map_view() {
+                                self.bus.tell_navigation(view, now);
                             }
                         }
                         Action::StartUpdate(op) => {
@@ -484,6 +493,7 @@ mod unix_main {
                     systemd_dir: &systemd_dir,
                     launcher_bin: &launcher_bin,
                     icons: &mut icons,
+                    ignition: &mut ignition,
                 };
 
                 if shutdown.prohibit_exists() {
@@ -533,6 +543,12 @@ mod unix_main {
                         }
                     }
                 }
+                for (id, request) in shell.handover.take_top_requests() {
+                    if let Ok(id) = AppId::parse(&id) {
+                        let event = Event::Top(id, request);
+                        should_exit |= shell.dispatch(&mut launcher, event, now, uptime);
+                    }
+                }
                 shell.bus.set_sound_booted(launcher.is_booted(), now);
                 while let Some((cid, notice)) = shell.bus.pop_sound_reply() {
                     shell.handover.send_sound(cid, notice);
@@ -562,8 +578,8 @@ mod unix_main {
                     }
                 }
 
-                ignition.step(now);
-                let cur_ign = ignition.state();
+                shell.ignition.step(now);
+                let cur_ign = shell.ignition.state();
                 if cur_ign != last_ignition {
                     last_ignition = cur_ign;
                     should_exit |=

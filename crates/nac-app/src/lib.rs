@@ -12,6 +12,8 @@ mod dashboard;
 mod ensure;
 mod handover;
 mod ignition;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod navigation;
 mod process;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod sensor;
@@ -21,6 +23,8 @@ mod store;
 #[cfg(unix)]
 mod sys;
 mod systemd;
+#[cfg(any(test, unix))]
+mod top;
 mod wayland;
 mod window;
 
@@ -36,7 +40,9 @@ pub use nac_draw::{
 pub use process::catch_panic;
 pub use signal::{Gear, Position, Signal, StopStart, Switch};
 pub use store::Store;
-pub use window::{SoundNotice, Touch, Window, WindowAction, WindowApp, gles_window, window};
+pub use window::{
+    SoundNotice, TopNotice, Touch, Window, WindowAction, WindowApp, gles_window, window,
+};
 
 /// Low-level unit runtime helpers used by `nac-launcher` (not needed by regular apps).
 pub mod runtime {
@@ -44,6 +50,7 @@ pub mod runtime {
 
     pub use crate::ensure::release_all_buttons;
     pub use crate::ignition::Ignition;
+    pub use crate::navigation::MapView;
     pub use crate::process::{APP_ID_ENV, log};
     pub use crate::shutdown::Shutdown;
     pub use crate::store::{SETTINGS_DIR, write_atomic};

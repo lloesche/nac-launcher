@@ -257,7 +257,6 @@ impl Player {
         self.refresh_token = refresh_token;
         let fx = self.machine.handle(PlayerEvent::Start { item_key: key, offset_ms });
         self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
-        self.sync_decode_video();
     }
 
     pub fn seek(&mut self, offset_ms: u64) {
@@ -269,7 +268,6 @@ impl Player {
         };
         let fx = self.machine.handle(PlayerEvent::Seek { offset_ms: clamped });
         self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
-        self.sync_decode_video();
     }
 
     pub fn pause(&mut self) {
@@ -285,22 +283,33 @@ impl Player {
         };
         let fx = self.machine.handle(ev);
         self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
-        self.sync_decode_video();
     }
 
     pub fn stop(&mut self) {
         let fx = self.machine.handle(PlayerEvent::UserStop);
         self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
-        self.sync_decode_video();
     }
 
     pub fn on_sound(&mut self, notice: SoundNotice) {
         let fx = self.machine.handle(PlayerEvent::Sound(notice));
         self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
-        self.sync_decode_video();
     }
 
-    /// Single visibility input (`Window::Open` = `true`, `Covered` / `Closed` = `false`).
+    /// A dashboard took the top screen from the film. It stops with its last picture until the user
+    /// resumes it, and everything it used is free.
+    pub fn on_screen_lost(&mut self) {
+        let fx = self.machine.handle(PlayerEvent::ScreenLost);
+        self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
+    }
+
+    /// Whether the film's picture is on the top screen. Without its sound, it goes on only there.
+    pub fn on_top_screen(&mut self, on_top: bool) {
+        let fx = self.machine.handle(PlayerEvent::OnTopScreen(on_top));
+        self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
+    }
+
+    /// Single visibility input: whether the picture is on a screen that shows it, whichever one. A
+    /// film that moves from one to the other stays visible, so nothing happens here.
     /// Decoding depends ONLY on visibility (and Active), NOT on `runs()`.
     /// On uncovering while active and not user-paused (playing, loading, or paused by a call),
     /// drops any pre-cover picture so an old frame is never shown while waiting for a fresh one.
@@ -311,7 +320,7 @@ impl Player {
             self.current_frame = None;
             self.displayed_pts_us = None;
         }
-        self.sync_decode_video();
+        self.sync_session();
     }
 
     /// Polls the active session's [`SessionStatus`], syncs `user_paused` and `decode_video`,
@@ -326,8 +335,8 @@ impl Player {
             let fx = self.machine.handle(PlayerEvent::Session(status));
             self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
         }
-        // Fail cleanly if the launcher never answers `SOUND ON` within `sound_ask_timeout`
-        // (e.g. an older launcher that does not support the sound handover yet).
+        // No answer to `SOUND ON` within `sound_ask_timeout` (a launcher that hangs, or an older one
+        // that doesn't know the request) is the same as a refusal.
         if matches!(
             self.machine.state(),
             PlayerState::Active(a) if a.sound == SoundStatus::Asked
@@ -335,20 +344,12 @@ impl Player {
             let since = *self.sound_asked_at.get_or_insert_with(Instant::now);
             if since.elapsed() >= self.timing.sound_ask_timeout {
                 self.sound_asked_at = None;
-                let fx = self.machine.handle(PlayerEvent::Session(SessionStatus {
-                    position_ms: self.machine.position_ms(),
-                    error: Some(SessionError::Fatal(
-                        PlaybackError::Audio,
-                        "launcher did not answer SOUND ON within timeout".into(),
-                    )),
-                    ..Default::default()
-                }));
-                self.apply_effects(fx, Instant::now() + Duration::from_millis(2500));
+                nac_app::runtime::log(format_args!("drive-in: no answer to SOUND ON"));
+                self.on_sound(SoundNotice::Lost);
             }
         } else {
             self.sound_asked_at = None;
         }
-        self.sync_decode_video();
         self.pace_video_frame();
     }
 
@@ -367,10 +368,14 @@ impl Player {
         matches!(self.machine.state(), PlayerState::Active(_)) && self.picture_visible
     }
 
-    fn sync_decode_video(&self) {
-        let want = self.want_decode_video();
+    /// Tells the session what follows from the machine's state and the picture's visibility.
+    fn sync_session(&self) {
         if let Some(s) = self.current.as_ref() {
-            s.set_decode_video(want);
+            s.set_decode_video(self.want_decode_video());
+            s.set_silent(matches!(
+                self.machine.state(),
+                PlayerState::Active(a) if a.sound == SoundStatus::Lost
+            ));
         }
     }
 
@@ -412,7 +417,10 @@ impl Player {
         }
     }
 
+    /// Called after each event, also without effects.
     fn apply_effects(&mut self, effects: Vec<PlayerEffect>, stop_deadline: Instant) {
+        // First, so that a film whose sound is lost can't be heard once it is uncorked.
+        self.sync_session();
         for fx in effects {
             match fx {
                 PlayerEffect::DropPicture => {
@@ -1302,6 +1310,79 @@ mod tests {
     }
 
     #[test]
+    fn a_film_without_its_sound_plays_silence_to_its_end_on_the_same_stream() {
+        let segs: Vec<Vec<u8>> =
+            (0..40).map(|i| make_av_ts_with_opts(12, 12, 64, i * 500_000)).collect();
+        let srv = spawn_server(ServerOpts { segments: segs, ..Default::default() });
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let sinks = Arc::new(AtomicUsize::new(0));
+        let (recorded_bg, sinks_bg) = (Arc::clone(&recorded), Arc::clone(&sinks));
+        let sink_factory: SinkFactory = Arc::new(move |rate, _| {
+            sinks_bg.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(RealTimeSink::new(rate, Arc::clone(&recorded_bg), Arc::default())))
+        });
+        let mut player = Player::with_factories(
+            Config::default().with_root_store(srv.roots.clone()),
+            fast_timing(),
+            sink_factory,
+            Arc::new(|_| Ok(None)),
+        );
+        player.on_picture_visible(true);
+        player.on_top_screen(true);
+        player.start(
+            PlexTarget {
+                base_url: srv.base_url.clone(),
+                token: "tok".into(),
+                client_id: "cid".into(),
+            },
+            sample_item(),
+            0,
+            None,
+        );
+
+        /// Steps until a second of sound more was written, and returns the newer part of it: what
+        /// comes first may have been on its way already.
+        fn next_sound(player: &mut Player, recorded: &Mutex<Vec<i16>>) -> Vec<i16> {
+            let from = recorded.lock().unwrap().len();
+            let deadline = Instant::now() + PATIENCE;
+            while recorded.lock().unwrap().len() < from + 96_000 {
+                assert!(Instant::now() < deadline, "the film doesn't go on");
+                player.step();
+                if player.take_sound_request() == Some(true) {
+                    player.on_sound(SoundNotice::Playing);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            recorded.lock().unwrap()[from + 48_000..].to_vec()
+        }
+        let is_silent = |sound: &[i16]| sound.iter().all(|&sample| sample == 0);
+
+        assert!(!is_silent(&next_sound(&mut player, &recorded)));
+        player.on_sound(SoundNotice::Lost);
+        let position = player.position_ms();
+        assert!(is_silent(&next_sound(&mut player, &recorded)));
+        assert!(player.position_ms() > position);
+
+        // Pause and play brings the sound back.
+        player.pause();
+        player.resume();
+        assert!(!is_silent(&next_sound(&mut player, &recorded)));
+
+        player.on_sound(SoundNotice::Lost);
+        let deadline = Instant::now() + PATIENCE;
+        while *player.state() != PlayerState::Idle {
+            assert!(Instant::now() < deadline, "the film doesn't end: {:?}", player.state());
+            player.step();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sinks.load(Ordering::Relaxed), 1);
+
+        player.shutdown(Instant::now() + Duration::from_secs(2));
+        srv.done.store(true, Ordering::Release);
+        srv.handle.join().unwrap();
+    }
+
+    #[test]
     fn stuck_pulseaudio_sink_fails_even_while_video_is_waiting() {
         struct StuckSink;
         impl AudioSink for StuckSink {
@@ -1556,7 +1637,7 @@ mod tests {
     }
 
     #[test]
-    fn sound_ask_timeout_fails_with_audio_error() {
+    fn no_answer_about_the_sound_counts_as_a_refusal() {
         let srv = spawn_server(ServerOpts::default());
         let rec = Arc::new(Mutex::new(Vec::new()));
         let fail = Arc::new(AtomicBool::new(false));
@@ -1584,20 +1665,33 @@ mod tests {
             None,
         );
 
-        // Intentionally never answer `take_sound_request()` (simulating an older launcher).
-        let dl = Instant::now() + PATIENCE;
-        while Instant::now() < dl {
-            player.step();
-            if matches!(player.state(), PlayerState::Stopped { .. }) {
-                break;
+        // Nobody ever answers `take_sound_request()`.
+        let step_until = |player: &mut Player, done: fn(&PlayerState) -> bool| {
+            let deadline = Instant::now() + PATIENCE;
+            while !done(player.state()) {
+                assert!(Instant::now() < deadline, "still {:?}", player.state());
+                player.step();
+                thread::sleep(Duration::from_millis(10));
             }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(
-            *player.state(),
-            PlayerState::Stopped { error: Some(PlaybackError::Audio) },
-            "unanswered SOUND ON must fail cleanly after timeout"
-        );
+        };
+        // On the touchscreen, the user decides.
+        step_until(&mut player, |state| matches!(state, PlayerState::Stopped { .. }));
+        assert_eq!(*player.state(), PlayerState::Stopped { error: None });
+
+        // On the top screen, the film goes on silently, also after pause and play.
+        player.on_top_screen(true);
+        player.resume();
+        let goes_on = |state: &PlayerState| match state {
+            PlayerState::Active(a) => a.runs() && a.sound == SoundStatus::Lost,
+            PlayerState::Stopped { error } => panic!("stopped: {error:?}"),
+            PlayerState::Idle => false,
+        };
+        step_until(&mut player, goes_on);
+        player.pause();
+        player.resume();
+        assert!(!goes_on(player.state()), "it asks again");
+        step_until(&mut player, goes_on);
+
         player.shutdown(Instant::now() + Duration::from_secs(2));
         srv.done.store(true, Ordering::Release);
         srv.handle.join().unwrap();

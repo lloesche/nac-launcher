@@ -1,5 +1,5 @@
 //! End-to-end tests driving `DriveIn` itself with `--features test-decoder`:
-//! open film, Back, end of film, covered window, and 401 token renewal without unlinking.
+//! open film, Back, end of film, covered window, film on the top screen, and 401 token renewal without unlinking.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nac_app::{SoundNotice, Window, WindowApp};
+use nac_app::{SoundNotice, TopNotice, Window, WindowAction, WindowApp};
 use nac_http::{Clock, Config};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 
 use super::super::Page;
-use super::super::playback::PlaybackScreen;
+use super::super::playback::{PlaybackScreen, TopStatus};
 use super::Unit;
 use crate::player::playback::tests::{PATIENCE, RealTimeSink, TONE_48K_TS, fast_timing};
 use crate::player::playback::{RenewedRoute, TokenRefresher};
@@ -235,6 +235,17 @@ fn step(unit: &mut Unit) {
 }
 
 fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefresher>) -> Unit {
+    unit_counting_decoders(srv, token, refresher, &Arc::default())
+}
+
+/// `opened` counts how often the film's decoder is opened.
+fn unit_counting_decoders(
+    srv: &MiniPlex,
+    token: &str,
+    refresher: Option<TokenRefresher>,
+    opened: &Arc<AtomicUsize>,
+) -> Unit {
+    let opened = Arc::clone(opened);
     let mut unit = Unit::at_home();
     let player = crate::player::Player::with_factories(
         srv.http_cfg.clone(),
@@ -247,7 +258,10 @@ fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefreshe
                 1,
             )))
         }),
-        Arc::new(|_| Ok(Some(Box::new(crate::player::pattern::PatternDecoder::new())))),
+        Arc::new(move |_| {
+            opened.fetch_add(1, Ordering::Relaxed);
+            Ok(Some(Box::new(crate::player::pattern::PatternDecoder::new())))
+        }),
     );
     unit.app.playback.set_player(player);
     unit.line.borrow_mut().play_target = Some(PlayTarget {
@@ -374,6 +388,220 @@ fn drive_in_covered_window_pauses_picture_and_resumes_when_uncovered() {
         unit.app.playback.is_active(),
         unit.app.playback.screen()
     );
+    unit.app.on_stop();
+}
+
+const TRANSFER: (i32, i32) = (668, 35);
+
+/// It has its sound, and a picture, which may come later.
+fn is_playing_with_picture(unit: &Unit) -> bool {
+    let screen = unit.app.playback.screen();
+    matches!(screen, Some(PlaybackScreen::Controls { loading: false, .. }))
+        && unit.app.video_frame().is_some()
+}
+
+/// Opens the film and moves it to the top screen, which the launcher gives at once.
+fn move_to_top(unit: &mut Unit) {
+    unit.tap(500, 200);
+    assert!(wait_until(unit, is_playing_with_picture));
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    assert!(unit.app.wants_top_screen());
+    step(unit);
+    assert!(unit.app.video_frame().is_some(), "on the touchscreen until the launcher answers");
+    assert!(unit.app.top_frame().is_none());
+    unit.app.top_screen(TopNotice::Yours);
+    // In the same step: without a picture, the library would hide the screen again.
+    assert!(unit.app.top_frame().is_some());
+    assert!(unit.app.video_frame().is_none());
+    step(unit);
+}
+
+fn is_on_top(unit: &Unit, status: TopStatus) -> bool {
+    matches!(
+        unit.app.playback.screen(),
+        Some(PlaybackScreen::OnTop { status: now, .. }) if now == status
+    )
+}
+
+/// Waits for a picture on the top screen that is newer than the present one.
+fn film_goes_on_on_top(unit: &mut Unit) -> bool {
+    let before = unit.app.top_frame().map(|frame| frame.id);
+    wait_until(unit, |u| u.app.top_frame().is_some_and(|frame| Some(frame.id) > before))
+}
+
+#[test]
+fn a_film_on_the_top_screen_needs_neither_the_window_nor_its_sound() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let opened = Arc::default();
+    let mut unit = unit_counting_decoders(&srv, "tok", None, &opened);
+    move_to_top(&mut unit);
+    for window in [Window::Covered, Window::Open] {
+        unit.window = window;
+        assert!(film_goes_on_on_top(&mut unit), "{window:?}");
+    }
+    // "Back" closes the window, and no more.
+    unit.tap(36, 35);
+    assert_eq!(unit.step(), WindowAction::Close);
+    unit.window = Window::Closed;
+    assert!(film_goes_on_on_top(&mut unit));
+    unit.app.sound(SoundNotice::Lost);
+    assert!(film_goes_on_on_top(&mut unit));
+    assert_eq!(unit.app.take_sound_request(), None, "the sound is never taken back by itself");
+    assert_eq!(opened.load(Ordering::Relaxed), 1, "one decoder all the time");
+
+    unit.window = Window::Open;
+    step(&mut unit);
+    assert!(is_on_top(&unit, TopStatus::Playing), "{:?}", unit.app.playback.screen());
+    // Back on the touchscreen, the user decides about the sound.
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    step(&mut unit);
+    assert!(unit.app.top_frame().is_none());
+    assert!(is_paused_with_picture(&unit));
+    unit.app.on_stop();
+}
+
+/// On the touchscreen, with the last picture and "Resume".
+fn is_paused_with_picture(unit: &Unit) -> bool {
+    let screen = unit.app.playback.screen();
+    matches!(screen, Some(PlaybackScreen::Resume { on_black: false, .. }))
+        && unit.app.video_frame().is_some()
+}
+
+#[test]
+fn a_film_on_the_touchscreen_pauses_when_it_loses_its_sound() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let mut unit = unit_with_server(&srv, "tok", None);
+    unit.tap(500, 200);
+    assert!(wait_until(&mut unit, is_playing_with_picture));
+    unit.app.sound(SoundNotice::Lost);
+    step(&mut unit);
+    assert!(is_paused_with_picture(&unit));
+
+    // Also while it waits for the top screen.
+    unit.tap(400, 212);
+    assert!(wait_until(&mut unit, is_playing_with_picture));
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    step(&mut unit);
+    unit.app.sound(SoundNotice::Lost);
+    step(&mut unit);
+    assert!(is_paused_with_picture(&unit));
+    unit.app.on_stop();
+}
+
+#[test]
+fn a_call_pauses_a_film_on_the_top_screen_and_it_goes_on_afterwards() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let mut unit = unit_with_server(&srv, "tok", None);
+    move_to_top(&mut unit);
+    assert!(film_goes_on_on_top(&mut unit));
+    unit.app.sound(SoundNotice::Paused);
+    step(&mut unit);
+    assert!(matches!(unit.app.playback.screen(), Some(PlaybackScreen::PhoneCall { .. })));
+    assert!(unit.app.top_frame().is_some(), "the last picture stays");
+    unit.app.sound(SoundNotice::Playing);
+    // Three pictures may have been decoded before the call.
+    for _ in 0..5 {
+        assert!(film_goes_on_on_top(&mut unit));
+    }
+    assert!(is_on_top(&unit, TopStatus::Playing));
+    unit.app.on_stop();
+}
+
+#[test]
+fn a_film_that_loses_the_top_screen_waits_to_be_resumed_on_the_touchscreen() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let mut unit = unit_with_server(&srv, "tok", None);
+    move_to_top(&mut unit);
+    unit.window = Window::Closed;
+    step(&mut unit);
+
+    unit.app.top_screen(TopNotice::Lost);
+    assert!(!unit.app.wants_top_screen());
+    assert!(unit.app.top_frame().is_none());
+    assert!(!unit.app.is_idle(), "the paused film must not be lost");
+    assert_eq!(unit.app.take_sound_request(), Some(false), "the radio comes back");
+
+    unit.window = Window::Open;
+    step(&mut unit);
+    assert!(matches!(
+        unit.app.playback.screen(),
+        Some(PlaybackScreen::Resume { on_black: false, .. })
+    ));
+    assert!(unit.app.video_frame().is_some(), "with its last picture");
+    unit.tap(400, 212);
+    assert!(wait_until(&mut unit, |u| {
+        matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
+    }));
+    assert!(!unit.app.wants_top_screen());
+    unit.app.on_stop();
+}
+
+#[test]
+fn the_top_screen_is_kept_between_films_until_the_launcher_takes_it() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let mut unit = unit_with_server(&srv, "tok", None);
+    move_to_top(&mut unit);
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    unit.tap(36, 35);
+    assert!(!unit.app.playback.is_active());
+    assert!(unit.app.is_idle());
+    step(&mut unit);
+    assert!(unit.app.wants_top_screen());
+    assert!(unit.app.top_frame().is_none());
+
+    // The next film starts on the touchscreen, and moves without asking the launcher.
+    unit.settle();
+    unit.tap(500, 200);
+    assert!(wait_until(&mut unit, |u| u.app.video_frame().is_some()));
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    step(&mut unit);
+    assert!(unit.app.top_frame().is_some());
+    unit.tap(TRANSFER.0, TRANSFER.1);
+
+    // A dashboard takes only the screen from a film on the touchscreen.
+    unit.app.top_screen(TopNotice::Lost);
+    step(&mut unit);
+    assert!(!unit.app.wants_top_screen());
+    assert!(matches!(unit.app.playback.screen(), Some(PlaybackScreen::Controls { .. })));
+    unit.app.on_stop();
+}
+
+#[test]
+fn a_film_on_its_way_up_keeps_its_decoder_behind_another_page() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let opened = Arc::default();
+    let mut unit = unit_counting_decoders(&srv, "tok", None, &opened);
+    unit.tap(500, 200);
+    assert!(wait_until(&mut unit, is_playing_with_picture));
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    unit.window = Window::Covered;
+    step(&mut unit);
+    unit.app.top_screen(TopNotice::Yours);
+    assert!(unit.app.top_frame().is_some());
+    assert!(film_goes_on_on_top(&mut unit));
+    assert_eq!(opened.load(Ordering::Relaxed), 1);
+    unit.app.on_stop();
+}
+
+#[test]
+fn a_wish_for_the_top_screen_ends_with_the_film_or_with_a_refusal() {
+    let srv = MiniPlex::start(LONG_FILM, None);
+    let mut unit = unit_with_server(&srv, "tok", None);
+    unit.tap(500, 200);
+    assert!(wait_until(&mut unit, |u| u.app.video_frame().is_some()));
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    assert!(unit.app.wants_top_screen());
+    unit.app.top_screen(TopNotice::Lost);
+    assert!(!unit.app.wants_top_screen());
+    step(&mut unit);
+    assert!(
+        matches!(unit.app.playback.screen(), Some(PlaybackScreen::Controls { moving: false, .. })),
+        "the film goes on on the touchscreen"
+    );
+    unit.tap(TRANSFER.0, TRANSFER.1);
+    assert!(unit.app.wants_top_screen());
+    unit.tap(36, 35);
+    assert!(!unit.app.wants_top_screen());
     unit.app.on_stop();
 }
 

@@ -105,10 +105,20 @@ App contract for PulseAudio playback: `AudioManager` only completes `SRC_INTERNE
 finds a matching PulseAudio client, and it matches the *client's* property list rather than the
 stream's. An app therefore sets `application.process.binary=internet` on its PulseAudio context
 before connecting, opens its stream paused (corked), then sends `SOUND ON`, and uncorks the stream
-only after receiving `SOUND PLAYING`. On `SOUND PAUSED` or `SOUND LOST`, the app corks its stream;
-after `SOUND LOST`, it must never send `SOUND ON` again automatically, only when the user chooses
-to resume. Sending `SOUND ON` without a matching PulseAudio stream ends in `SOUND LOST` after the
-3 s connect timeout and restores the radio.
+only after receiving `SOUND PLAYING`. On `SOUND PAUSED` or `SOUND LOST`, the app corks its stream.
+Only a film on the top screen goes on after `SOUND LOST`: its stream, which sets its pace, stays
+uncorked and carries silence. After `SOUND LOST`, an app must never send `SOUND ON` again
+automatically, only when the user chooses to resume. Sending `SOUND ON` without a matching PulseAudio
+stream ends in `SOUND LOST` after the 3 s connect timeout and restores the radio.
+
+A window app borrows the top screen over the same channel. It asks with `TOP ON`; the launcher stops
+a running dashboard, waits until it is gone, and answers `TOP YOURS`, and only then does the app open
+the screen. With `TOP LOST` the launcher takes it back, or refuses it, because the user tapped a
+dashboard or another window app asked. The app answers `TOP OFF` once its picture is gone, and is
+stopped if that takes longer than 8 seconds: an app that is still opening the screen needs about 5
+and can't be interrupted. It also sends `TOP OFF` when it no longer wants the screen, and the end of
+its connection counts as that. After a restart of the launcher, an app that has the screen says
+`TOP ON HELD`. That isn't a new wish: a dashboard chosen in the meantime wins.
 
 ## The library
 
@@ -228,6 +238,24 @@ two numbers. The navigation is then told to stop drawing while an app of ours ha
 on when it ends. The window manager reads the file only when it starts, early in the boot, so the
 change counts from the next boot on.
 
+The navigation does stop, but not at once. It asks for the screen only when its app tells it the
+cluster's view, which is once per change of that view, and goes by the answer until the next time.
+Told in between that it may no longer draw, it goes on over our picture. Once it was refused, it
+stays away even after we have left, and the screen is black. Which of us is first after a change of
+the view is a matter of chance, so the navigation's pop-up could stay away, too.
+
+The library therefore repeats the app's call, `SetMapViewMode` on the system bus, with the view that
+the cluster has at that moment. The navigation then asks again and gets the right answer. If that is
+no, the window manager tells us again that we may draw, and the library draws the picture anew, over
+the navigation's last one, even if it hasn't changed. The library makes the call 0.3 seconds after
+the last change of the cluster's view, or of ours: the app's picture was shown or hidden, or the
+screen was given back. So it hardly ever carries a view that the cluster has just left, and if it
+does, that change brings the next call. While the cluster shows nothing of the
+unit, there is no call. An app that ends makes its last call at once if its connection is ready. One
+that crashed can't, so the launcher makes the call seven seconds after an app with the top screen
+has gone; before that, the window manager still keeps the screen for it. Nothing waits for these
+calls, and if one fails, the next change brings the next one.
+
 A call to the window manager can take six seconds if it doesn't answer, and drawing takes time, too. So a
 thread of its own owns the window manager, OpenGL and the renderer. The loop hands it the wanted view
 and the newest recorded picture, and never waits for it. If that thread is stuck for fifteen seconds, the
@@ -310,20 +338,19 @@ launcher that was started again goes on exactly like one that has just been star
      failure. One operation runs at a time; leaving `"App info"` does not cancel it, and the
      launcher's start queue waits only while an app folder is being exchanged (never during check,
      download, or launcher self-update).
-     app folder is being exchanged (installing or reverting), never while checking or downloading.
    - In safe mode, switches keep their saved rule positions in muted colours and ignore taps while
      the safe-mode banner appears in the footer; updates and reverts remain available. The
      bottom-right corner (`"Apps"` with a grid icon) returns to the grid, and the bottom-left
      corner stays clear for the unit's back arrow.
 6. **One app per screen.** At most one `top` app runs on the top screen and at most one `window`
-   app runs on the touchscreen; a `top` app and a `window` app run side by side, and `task` apps
-   count against neither screen. Tapping another app for the same screen stops the first one: a
-   top-screen dashboard waits in the queue until the first has exited (one `WMDM` channel), while
-   a touchscreen window app starts immediately while the previous one's stop (`SIGTERM`, 3 s,
-   `SIGKILL`) finishes in the background (the launcher already owns the window while the grid is
-   shown). If the new app fails to start, the first stays stopped. Returning to the launcher or
-   opening a unit page stops nobody. Autostart never replaces an app already running on the same
-   screen: what the driver chose stays.
+   app runs on the touchscreen; a `top` app and a `window` app run side by side, except while the
+   `window` app has the top screen, and `task` apps count against neither screen. Tapping another
+   app for the same screen stops the first one: a top-screen dashboard waits in the queue until the
+   first has exited (one `WMDM` channel), while a touchscreen window app starts immediately while
+   the previous one's stop (`SIGTERM`, 3 s, `SIGKILL`) finishes in the background (the launcher
+   already owns the window while the grid is shown). If the new app fails to start, the first stays
+   stopped. Returning to the launcher or opening a unit page stops nobody. Autostart never replaces
+   an app already running on the same screen: what the driver chose stays.
 
 What has to survive a crash of the launcher is one small file, `/run/nac-launcher/state.toml`, replaced as
 a whole: the times of the last starts, safe mode, whether the `on_boot` apps had their turn, whether the

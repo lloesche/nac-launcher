@@ -13,6 +13,8 @@ use crate::player::state::{ActiveLabel, PlaybackError, PlayerState};
 
 /// App back arrow (`[0, 0, 72, 70]`).
 pub const BACK_BUTTON: Rect = Rect::new(0.0, 0.0, 72.0, 70.0);
+/// "To top screen" and "To touchscreen" (`[536, 0, 264, 70]`).
+pub const TRANSFER_BUTTON: Rect = Rect::new(536.0, 0.0, 264.0, 70.0);
 /// Seek bar touch box (`[90, 268, 620, 56]`).
 pub const SEEK_BOX: Rect = Rect::new(90.0, 268.0, 620.0, 56.0);
 /// Visual seek track X range (`x = 106..692`).
@@ -50,18 +52,74 @@ pub struct PlaybackSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackScreen {
     Playing,
-    Controls { paused: bool, loading: bool, frame: usize, pos_ms: u64, duration_ms: u64 },
-    Loading { frame: usize },
-    Buffering { frame: usize },
-    PhoneCall { pos_ms: u64, duration_ms: u64 },
-    Resume { pos_ms: u64, duration_ms: u64, on_black: bool },
-    Error { error: PlaybackError },
+    Controls {
+        paused: bool,
+        loading: bool,
+        frame: usize,
+        pos_ms: u64,
+        duration_ms: u64,
+        /// The picture is about to move to the top screen.
+        moving: bool,
+    },
+    Loading {
+        frame: usize,
+    },
+    Buffering {
+        frame: usize,
+    },
+    PhoneCall {
+        pos_ms: u64,
+        duration_ms: u64,
+        on_black: bool,
+    },
+    Resume {
+        pos_ms: u64,
+        duration_ms: u64,
+        on_black: bool,
+    },
+    Error {
+        error: PlaybackError,
+    },
+    /// The picture is on the top screen; its controls stay here.
+    OnTop {
+        status: TopStatus,
+        frame: usize,
+        pos_ms: u64,
+        duration_ms: u64,
+    },
+}
+
+impl PlaybackScreen {
+    /// Whether the page has a timeline to seek on.
+    fn has_seek_bar(self) -> bool {
+        matches!(self, Self::Controls { .. } | Self::OnTop { .. })
+    }
+}
+
+/// What the film on the top screen does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopStatus {
+    Playing,
+    Paused,
+    Loading,
+}
+
+/// Where the film's picture is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Touchscreen,
+    /// Still on the touchscreen, until the app has the top screen.
+    Moving,
+    TopScreen,
 }
 
 /// Commands emitted by [`PlaybackUi`] for the host (`DriveIn`) to execute on [`Player`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackCommand {
+    /// Ends the film and leads back to the library.
     Back,
+    /// Closes the window; the film goes on on the top screen.
+    CloseWindow,
     Pause,
     Resume,
     Seek(u64),
@@ -76,11 +134,14 @@ enum TouchTarget {
     Retry,
     Picture,
     Scrub,
+    ToTopScreen,
+    ToTouchscreen,
 }
 
 /// Pure playback controls UI state machine.
 pub struct PlaybackUi {
     info: PlaybackInfo,
+    place: Place,
     controls_visible: bool,
     hide_in: Duration,
     anim_elapsed: Duration,
@@ -95,6 +156,7 @@ impl PlaybackUi {
     pub fn new(info: PlaybackInfo, initial_pos_ms: u64) -> Self {
         Self {
             info,
+            place: Place::Touchscreen,
             controls_visible: true,
             hide_in: AUTO_HIDE_DELAY,
             anim_elapsed: Duration::ZERO,
@@ -112,6 +174,27 @@ impl PlaybackUi {
 
     pub fn info(&self) -> &PlaybackInfo {
         &self.info
+    }
+
+    /// The picture waits for the top screen.
+    pub fn is_moving(&self) -> bool {
+        self.place == Place::Moving
+    }
+
+    pub fn is_on_top(&self) -> bool {
+        self.place == Place::TopScreen
+    }
+
+    /// The app has the top screen: a picture that waits for it moves there.
+    pub fn top_screen_ready(&mut self) {
+        if self.is_moving() {
+            self.place = Place::TopScreen;
+        }
+    }
+
+    /// The app doesn't have the top screen any more, or didn't get it.
+    pub fn top_screen_lost(&mut self) {
+        self.place = Place::Touchscreen;
     }
 
     /// Advances timers and synchronizes with the latest [`PlaybackSnapshot`].
@@ -140,7 +223,7 @@ impl PlaybackUi {
 
         // A drag is never cut off by loading/buffering; only cancel if playback left Active or
         // entered a phone call.
-        if self.scrub_ms.is_some() && !matches!(self.screen(), PlaybackScreen::Controls { .. }) {
+        if self.scrub_ms.is_some() && !self.screen().has_seek_bar() {
             self.cancel_touch();
         }
     }
@@ -193,7 +276,7 @@ impl PlaybackUi {
                 if target == Some(TouchTarget::Scrub) {
                     let pos_ms = self.scrub_ms.take()?;
                     self.hide_in = AUTO_HIDE_DELAY;
-                    if !matches!(screen, PlaybackScreen::Controls { .. }) {
+                    if !screen.has_seek_bar() {
                         return None;
                     }
                     let clamped = pos_ms.min(self.info.duration_ms.saturating_sub(1_000));
@@ -218,7 +301,21 @@ impl PlaybackUi {
         target: TouchTarget,
     ) -> Option<PlaybackCommand> {
         match target {
-            TouchTarget::Back => Some(PlaybackCommand::Back),
+            TouchTarget::Back => Some(if self.closes_window() {
+                PlaybackCommand::CloseWindow
+            } else {
+                PlaybackCommand::Back
+            }),
+            TouchTarget::ToTopScreen => {
+                self.place = Place::Moving;
+                None
+            }
+            TouchTarget::ToTouchscreen => {
+                self.place = Place::Touchscreen;
+                self.controls_visible = true;
+                self.hide_in = AUTO_HIDE_DELAY;
+                None
+            }
             TouchTarget::Resume => {
                 self.controls_visible = true;
                 self.hide_in = AUTO_HIDE_DELAY;
@@ -231,7 +328,11 @@ impl PlaybackUi {
             }
             TouchTarget::PlayPause => {
                 self.hide_in = AUTO_HIDE_DELAY;
-                if matches!(screen, PlaybackScreen::Controls { paused: true, .. }) {
+                if matches!(
+                    screen,
+                    PlaybackScreen::Controls { paused: true, .. }
+                        | PlaybackScreen::OnTop { status: TopStatus::Paused, .. }
+                ) {
                     Some(PlaybackCommand::Resume)
                 } else {
                     Some(PlaybackCommand::Pause)
@@ -253,57 +354,62 @@ impl PlaybackUi {
         }
     }
 
+    /// "Back" leaves a film on the top screen alone, also during a call. One that has stopped is
+    /// ended, as on the touchscreen.
+    fn closes_window(&self) -> bool {
+        self.is_on_top() && matches!(self.last_snapshot.state, PlayerState::Active(_))
+    }
+
     /// Computes the exact screen to render from the current state and snapshot.
     pub fn screen(&self) -> PlaybackScreen {
         let s = &self.last_snapshot;
         let duration_ms = self.info.duration_ms;
         let display_pos_ms = self.scrub_ms.unwrap_or(s.position_ms);
         let frame = ((self.anim_elapsed.as_millis() / SPINNER_STEP.as_millis()) % 8) as usize;
+        let on_black = !s.has_picture || self.is_on_top();
+        let controls = |paused, loading| PlaybackScreen::Controls {
+            paused,
+            loading,
+            frame,
+            pos_ms: display_pos_ms,
+            duration_ms,
+            moving: self.is_moving(),
+        };
 
         match &s.state {
             PlayerState::Idle => PlaybackScreen::Loading { frame },
             PlayerState::Stopped { error: Some(error) } => PlaybackScreen::Error { error: *error },
-            PlayerState::Stopped { error: None } => PlaybackScreen::Resume {
-                pos_ms: display_pos_ms,
-                duration_ms,
-                on_black: !s.has_picture,
-            },
+            PlayerState::Stopped { error: None } => {
+                PlaybackScreen::Resume { pos_ms: display_pos_ms, duration_ms, on_black }
+            }
             PlayerState::Active(a) => match a.label() {
-                ActiveLabel::Paused => PlaybackScreen::Controls {
-                    paused: true,
-                    loading: false,
+                ActiveLabel::Call => {
+                    PlaybackScreen::PhoneCall { pos_ms: display_pos_ms, duration_ms, on_black }
+                }
+                label if self.is_on_top() => PlaybackScreen::OnTop {
+                    status: match label {
+                        ActiveLabel::Playing => TopStatus::Playing,
+                        ActiveLabel::Paused => TopStatus::Paused,
+                        _ => TopStatus::Loading,
+                    },
                     frame,
                     pos_ms: display_pos_ms,
                     duration_ms,
                 },
-                ActiveLabel::Call => {
-                    PlaybackScreen::PhoneCall { pos_ms: display_pos_ms, duration_ms }
-                }
+                ActiveLabel::Paused => controls(true, false),
                 ActiveLabel::Starting => PlaybackScreen::Loading { frame },
                 ActiveLabel::Loading => {
                     if !s.has_picture {
                         PlaybackScreen::Loading { frame }
                     } else if self.controls_visible || self.scrub_ms.is_some() {
-                        PlaybackScreen::Controls {
-                            paused: false,
-                            loading: true,
-                            frame,
-                            pos_ms: display_pos_ms,
-                            duration_ms,
-                        }
+                        controls(false, true)
                     } else {
                         PlaybackScreen::Buffering { frame }
                     }
                 }
                 ActiveLabel::Playing => {
                     if self.controls_visible || self.scrub_ms.is_some() {
-                        PlaybackScreen::Controls {
-                            paused: false,
-                            loading: false,
-                            frame,
-                            pos_ms: display_pos_ms,
-                            duration_ms,
-                        }
+                        controls(false, false)
                     } else {
                         PlaybackScreen::Playing
                     }
@@ -337,15 +443,31 @@ fn target_at(screen: PlaybackScreen, pt: Point, can_seek: bool) -> Option<TouchT
                 None
             }
         }
-        PlaybackScreen::Controls { paused, loading, .. } => {
+        PlaybackScreen::Controls { paused, loading, moving, .. } => {
             if BACK_BUTTON.contains(pt) {
                 Some(TouchTarget::Back)
+            } else if TRANSFER_BUTTON.contains(pt) {
+                (!moving).then_some(TouchTarget::ToTopScreen)
             } else if can_seek && SEEK_BOX.contains(pt) {
                 Some(TouchTarget::Scrub)
             } else if !loading && PLAY_PAUSE_BUTTON.contains(pt) {
                 Some(TouchTarget::PlayPause)
             } else if !paused && !loading {
                 Some(TouchTarget::Picture)
+            } else {
+                None
+            }
+        }
+        PlaybackScreen::OnTop { status, .. } => {
+            let ready = status != TopStatus::Loading;
+            if BACK_BUTTON.contains(pt) {
+                Some(TouchTarget::Back)
+            } else if TRANSFER_BUTTON.contains(pt) {
+                Some(TouchTarget::ToTouchscreen)
+            } else if ready && can_seek && SEEK_BOX.contains(pt) {
+                Some(TouchTarget::Scrub)
+            } else if ready && PLAY_PAUSE_BUTTON.contains(pt) {
+                Some(TouchTarget::PlayPause)
             } else {
                 None
             }
@@ -361,11 +483,16 @@ fn offers_target(screen: PlaybackScreen, target: TouchTarget) -> bool {
         (PlaybackScreen::Resume { .. }, TouchTarget::Resume) => true,
         (PlaybackScreen::Error { .. }, TouchTarget::Retry) => true,
         (PlaybackScreen::Controls { loading: false, .. }, TouchTarget::PlayPause) => true,
+        (PlaybackScreen::OnTop { status, .. }, TouchTarget::PlayPause) => {
+            status != TopStatus::Loading
+        }
+        (PlaybackScreen::Controls { .. }, TouchTarget::ToTopScreen) => true,
+        (PlaybackScreen::OnTop { .. }, TouchTarget::ToTouchscreen) => true,
         (PlaybackScreen::Playing, TouchTarget::Picture)
         | (PlaybackScreen::Controls { paused: false, loading: false, .. }, TouchTarget::Picture) => {
             true
         }
-        (PlaybackScreen::Controls { .. }, TouchTarget::Scrub) => true,
+        (_, TouchTarget::Scrub) => screen.has_seek_bar(),
         _ => false,
     }
 }
@@ -387,6 +514,9 @@ pub fn x_to_ms(x: f32, duration_ms: u64) -> u64 {
 pub struct PlaybackHost {
     player: Option<crate::player::Player>,
     ui: Option<PlaybackUi>,
+    /// The launcher gave the app the top screen. It is kept until the launcher takes it, also without
+    /// a film: each new opening costs memory that the unit never gets back.
+    has_top_screen: bool,
     /// Item awaiting a server route when opened while disconnected (`connection-error` screen).
     pending_open: Option<(crate::player::stream::PlayItem, PlaybackInfo, u64)>,
 }
@@ -446,7 +576,18 @@ impl PlaybackHost {
         let Some(player) = &mut self.player else {
             return false;
         };
-        player.on_picture_visible(window == nac_app::Window::Open && self.ui.is_some());
+        if self.has_top_screen
+            && let Some(ui) = &mut self.ui
+        {
+            ui.top_screen_ready();
+        }
+        let on_top = self.ui.as_ref().is_some_and(PlaybackUi::is_on_top);
+        // On its way up, the decoder stays open also behind another page: opening it again would
+        // take seconds.
+        let moving = self.ui.as_ref().is_some_and(PlaybackUi::is_moving);
+        let on_touchscreen = self.ui.is_some() && window == nac_app::Window::Open;
+        player.on_top_screen(on_top);
+        player.on_picture_visible(on_top || moving || on_touchscreen);
         player.step();
         let Some(ui) = &mut self.ui else {
             return false;
@@ -484,7 +625,7 @@ impl PlaybackHost {
                     p.seek(ms);
                 }
             }
-            PlaybackCommand::Resume | PlaybackCommand::Retry => {}
+            PlaybackCommand::CloseWindow | PlaybackCommand::Resume | PlaybackCommand::Retry => {}
         }
         Some(cmd)
     }
@@ -525,10 +666,14 @@ impl PlaybackHost {
         true
     }
 
-    pub(super) fn handle_touch<B: super::Backend>(&mut self, backend: &B, touch: Touch) -> bool {
-        let Some(cmd) = self.touch(touch) else {
-            return false;
-        };
+    /// Returns what the arrow back means for the window once it was tapped: `Keep` for the library,
+    /// or `Close` if the film goes on on the top screen.
+    pub(super) fn handle_touch<B: super::Backend>(
+        &mut self,
+        backend: &B,
+        touch: Touch,
+    ) -> Option<nac_app::WindowAction> {
+        let cmd = self.touch(touch)?;
         if matches!(cmd, PlaybackCommand::Resume | PlaybackCommand::Retry) {
             if let Some(pt) = backend.play_target() {
                 if let Some((play_item, info, offset_ms)) = self.pending_open.take() {
@@ -541,7 +686,11 @@ impl PlaybackHost {
                 self.resume();
             }
         }
-        cmd == PlaybackCommand::Back
+        match cmd {
+            PlaybackCommand::Back => Some(nac_app::WindowAction::Keep),
+            PlaybackCommand::CloseWindow => Some(nac_app::WindowAction::Close),
+            _ => None,
+        }
     }
 
     pub fn resume(&mut self) {
@@ -558,9 +707,39 @@ impl PlaybackHost {
         true
     }
 
+    /// The picture for the touchscreen.
     pub fn video_frame(&self) -> Option<nac_draw::Nv12Frame> {
-        self.ui.as_ref()?;
+        self.frame(false)
+    }
+
+    /// The picture for the top screen.
+    pub fn top_frame(&self) -> Option<nac_draw::Nv12Frame> {
+        self.frame(true)
+    }
+
+    /// The film's picture is on one screen only.
+    fn frame(&self, on_top: bool) -> Option<nac_draw::Nv12Frame> {
+        self.ui.as_ref().filter(|ui| ui.is_on_top() == on_top)?;
         self.player.as_ref()?.current_video_frame().cloned()
+    }
+
+    pub fn wants_top_screen(&self) -> bool {
+        self.has_top_screen || self.ui.as_ref().is_some_and(PlaybackUi::is_moving)
+    }
+
+    pub fn top_screen(&mut self, notice: nac_app::TopNotice) {
+        self.has_top_screen = notice == nac_app::TopNotice::Yours;
+        let (Some(ui), Some(player)) = (&mut self.ui, &mut self.player) else { return };
+        if self.has_top_screen {
+            // At once: the library asks for the first picture in the same step.
+            ui.top_screen_ready();
+            player.on_top_screen(ui.is_on_top());
+        } else {
+            if ui.is_on_top() {
+                player.on_screen_lost();
+            }
+            ui.top_screen_lost();
+        }
     }
 
     pub fn sound(&mut self, notice: nac_app::SoundNotice) {
@@ -868,7 +1047,10 @@ mod tests {
                 has_picture: true,
             },
         );
-        assert_eq!(ui.screen(), PlaybackScreen::PhoneCall { pos_ms: 30_000, duration_ms: 600_000 });
+        assert_eq!(
+            ui.screen(),
+            PlaybackScreen::PhoneCall { pos_ms: 30_000, duration_ms: 600_000, on_black: false }
+        );
         assert_eq!(tap(&mut ui, 400, 365), None);
         assert_eq!(tap(&mut ui, 36, 35), Some(PlaybackCommand::Back));
 
@@ -954,6 +1136,111 @@ mod tests {
         ui.step(Duration::from_millis(33), running_snap(34_000));
         assert_eq!(ui.screen(), PlaybackScreen::Playing);
         assert_eq!(ui.touch(Touch::Up { x: 36, y: 36 }), Some(PlaybackCommand::Back));
+    }
+
+    fn on_top(status: TopStatus, pos_ms: u64) -> PlaybackScreen {
+        PlaybackScreen::OnTop { status, frame: 0, pos_ms, duration_ms: 600_000 }
+    }
+
+    /// A film on the top screen, just moved there.
+    fn film_on_top() -> PlaybackUi {
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
+        ui.step(Duration::ZERO, running_snap(10_000));
+        assert_eq!(tap(&mut ui, 668, 35), None);
+        ui.top_screen_ready();
+        assert_eq!(ui.screen(), on_top(TopStatus::Playing, 10_000));
+        ui
+    }
+
+    #[test]
+    fn the_button_waits_for_the_top_screen_and_is_inert_meanwhile() {
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
+        ui.step(Duration::ZERO, running_snap(10_000));
+        ui.top_screen_ready();
+        assert!(!ui.is_on_top(), "only the button moves the picture");
+
+        tap(&mut ui, 668, 35);
+        for _ in 0..2 {
+            assert!(ui.is_moving() && !ui.is_on_top());
+            assert!(matches!(ui.screen(), PlaybackScreen::Controls { moving: true, .. }));
+            // Neither starts anew nor hides the controls.
+            assert_eq!(tap(&mut ui, 668, 35), None);
+        }
+        ui.top_screen_lost();
+        assert!(matches!(ui.screen(), PlaybackScreen::Controls { moving: false, .. }));
+    }
+
+    #[test]
+    fn controls_of_a_film_on_top_stay_and_work() {
+        let mut ui = film_on_top();
+        ui.step(SPINNER_STEP * 8 * 25, running_snap(40_000));
+        assert_eq!(ui.screen(), on_top(TopStatus::Playing, 40_000));
+        assert_eq!(tap(&mut ui, 400, 200), None);
+        assert_eq!(ui.screen(), on_top(TopStatus::Playing, 40_000));
+
+        assert_eq!(tap(&mut ui, 399, 296), Some(PlaybackCommand::Seek(300_000)));
+        assert_eq!(tap(&mut ui, 400, 365), Some(PlaybackCommand::Pause));
+        let mut paused = running_snap(40_000);
+        if let PlayerState::Active(a) = &mut paused.state {
+            a.user_paused = true;
+        }
+        ui.step(Duration::ZERO, paused);
+        assert_eq!(ui.screen(), on_top(TopStatus::Paused, 40_000));
+        assert_eq!(tap(&mut ui, 400, 365), Some(PlaybackCommand::Resume));
+
+        // Back on the touchscreen, the controls are there for the usual time.
+        assert_eq!(tap(&mut ui, 668, 35), None);
+        ui.step(Duration::from_secs(3), running_snap(40_000));
+        assert!(matches!(ui.screen(), PlaybackScreen::Controls { paused: false, .. }));
+    }
+
+    #[test]
+    fn a_film_that_loads_on_top_can_only_be_left_or_moved() {
+        let mut ui = film_on_top();
+        let mut loading = running_snap(10_000);
+        loading.has_picture = false;
+        if let PlayerState::Active(a) = &mut loading.state {
+            a.buffered = false;
+        }
+        ui.step(Duration::ZERO, loading);
+        assert_eq!(ui.screen(), on_top(TopStatus::Loading, 10_000));
+        assert_eq!(tap(&mut ui, 399, 296), None);
+        assert_eq!(tap(&mut ui, 400, 365), None);
+        assert_eq!(tap(&mut ui, 36, 35), Some(PlaybackCommand::CloseWindow));
+        tap(&mut ui, 668, 35);
+        assert!(!ui.is_on_top());
+    }
+
+    #[test]
+    fn back_closes_the_window_only_while_the_film_goes_on_on_top() {
+        let mut ui = film_on_top();
+        assert_eq!(tap(&mut ui, 36, 35), Some(PlaybackCommand::CloseWindow));
+
+        let mut call = running_snap(10_000);
+        if let PlayerState::Active(a) = &mut call.state {
+            a.sound = SoundStatus::Paused;
+        }
+        ui.step(Duration::ZERO, call);
+        assert_eq!(
+            ui.screen(),
+            PlaybackScreen::PhoneCall { pos_ms: 10_000, duration_ms: 600_000, on_black: true }
+        );
+        assert_eq!(tap(&mut ui, 36, 35), Some(PlaybackCommand::CloseWindow));
+
+        let state = PlayerState::Stopped { error: Some(PlaybackError::Connection) };
+        ui.step(Duration::ZERO, PlaybackSnapshot { state, ..running_snap(10_000) });
+        assert_eq!(tap(&mut ui, 36, 35), Some(PlaybackCommand::Back));
+    }
+
+    #[test]
+    fn a_tap_on_the_button_does_nothing_once_the_film_has_stopped() {
+        let mut ui = PlaybackUi::new(info(600_000), 10_000);
+        ui.step(Duration::ZERO, running_snap(10_000));
+        ui.touch(Touch::Down { x: 668, y: 35 });
+        let state = PlayerState::Stopped { error: None };
+        ui.step(Duration::ZERO, PlaybackSnapshot { state, ..running_snap(10_000) });
+        assert_eq!(ui.touch(Touch::Up { x: 668, y: 35 }), None);
+        assert!(!ui.is_moving());
     }
 
     #[test]

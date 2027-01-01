@@ -1,6 +1,11 @@
 //! Live `nactwin` proof for `nac_app::gles_window`: renders a moving 800x424 NV12 test picture
 //! (2 px coloured outer border + moving bright bar) on the touchscreen, logs frame count / FPS /
 //! handover timings, and supports clean close on tap.
+//!
+//! Started by the launcher, it also shows the picture on the top screen. A tap on the left third of
+//! the touchscreen closes the window (the picture on the top screen goes on), one in the middle
+//! moves the picture to the top screen and back, and one on the right gives the top screen back.
+//! While the picture is on the top screen, the touchscreen shows these three as buttons.
 
 #[cfg(unix)]
 fn main() -> std::process::ExitCode {
@@ -11,8 +16,8 @@ fn main() -> std::process::ExitCode {
     use std::time::{Duration, Instant};
 
     use nac_app::{
-        Canvas, Car, Nv12ColorSpace, Nv12Frame, SubmitTiming, Touch, Window, WindowAction,
-        WindowApp,
+        Align, Canvas, Car, Color, Nv12ColorSpace, Nv12Frame, Shape, SubmitTiming, TextStyle,
+        TopNotice, Touch, Window, WindowAction, WindowApp,
     };
 
     if std::env::args().nth(1).as_deref() == Some("--self-test") {
@@ -195,6 +200,11 @@ fn main() -> std::process::ExitCode {
         started: Option<Instant>,
         last_log: Instant,
         close_requested: bool,
+        /// The top screen is ours, or asked for.
+        wants_top: bool,
+        has_top: bool,
+        /// The picture belongs on the top screen; until we have that, it stays on the touchscreen.
+        to_top: bool,
     }
 
     impl Nv12ProofApp {
@@ -213,6 +223,9 @@ fn main() -> std::process::ExitCode {
                 started: None,
                 last_log: Instant::now(),
                 close_requested: false,
+                wants_top: false,
+                has_top: false,
+                to_top: false,
             };
             app.paint_nv12(0);
             app
@@ -258,13 +271,38 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    impl Nv12ProofApp {
+        fn on_top(&self) -> bool {
+            self.has_top && self.to_top
+        }
+
+        fn leave_top(&mut self) {
+            self.wants_top = false;
+            self.has_top = false;
+            self.to_top = false;
+        }
+
+        fn picture(&self) -> Nv12Frame {
+            Nv12Frame {
+                id: self.frame_id,
+                y: Arc::from(self.y_buf.as_slice()),
+                uv: Arc::from(self.uv_buf.as_slice()),
+                stride: STRIDE,
+                coded_height: CODED_H,
+                crop: (0, 0, VIS_W, VIS_H),
+                dest: Nv12Frame::fit_dest(VIS_W, VIS_H, 800, 425),
+                color_space: Nv12ColorSpace::Bt601,
+            }
+        }
+    }
+
     impl WindowApp for Nv12ProofApp {
         fn update(&mut self, _car: &Car, window: Window, _elapsed: Duration) -> WindowAction {
             if self.close_requested {
                 self.close_requested = false;
                 return WindowAction::Close;
             }
-            if window == Window::Open {
+            if window == Window::Open || self.on_top() {
                 if self.started.is_none() {
                     self.started = Some(Instant::now());
                 }
@@ -278,34 +316,66 @@ fn main() -> std::process::ExitCode {
                 let avg_up = self.upload_sum_us.checked_div(self.presented).unwrap_or(0);
                 let avg_dr = self.draw_sum_us.checked_div(self.presented).unwrap_or(0);
                 eprintln!(
-                    "GLES_NV12_PROOF window={window:?} presented={} fps={fps:.1} upload_avg_us={avg_up} upload_max_us={} draw_avg_us={avg_dr} draw_max_us={}",
-                    self.presented, self.upload_max_us, self.draw_max_us
+                    "GLES_NV12_PROOF window={window:?} top={} frame={} presented={} fps={fps:.1} upload_avg_us={avg_up} upload_max_us={} draw_avg_us={avg_dr} draw_max_us={}",
+                    self.on_top(),
+                    self.frame_id,
+                    self.presented,
+                    self.upload_max_us,
+                    self.draw_max_us
                 );
             }
             WindowAction::Keep
         }
 
         fn video_frame(&self) -> Option<Nv12Frame> {
-            Some(Nv12Frame {
-                id: self.frame_id,
-                y: Arc::from(self.y_buf.as_slice()),
-                uv: Arc::from(self.uv_buf.as_slice()),
-                stride: STRIDE,
-                coded_height: CODED_H,
-                crop: (0, 0, VIS_W, VIS_H),
-                dest: Nv12Frame::fit_dest(VIS_W, VIS_H, 800, 425),
-                color_space: Nv12ColorSpace::Bt601,
-            })
+            (!self.on_top()).then(|| self.picture())
         }
 
-        fn draw(&self, _canvas: &mut Canvas) {
+        fn wants_top_screen(&self) -> bool {
+            self.wants_top
+        }
+
+        fn top_frame(&self) -> Option<Nv12Frame> {
+            self.to_top.then(|| self.picture())
+        }
+
+        fn top_screen(&mut self, notice: TopNotice) {
+            eprintln!("GLES_NV12_PROOF top screen: {notice:?}");
+            self.has_top = notice == TopNotice::Yours;
+            if !self.has_top {
+                self.leave_top();
+            }
+        }
+
+        fn draw(&self, canvas: &mut Canvas) {
             // Leave canvas empty during fullscreen NV12 video so GlesSurfaceRenderer skips the
             // femtovg FBO pass completely and draws only the 2-texture NV12 quad.
+            if !self.on_top() {
+                return;
+            }
+            let (width, height) = canvas.size();
+            let style = TextStyle::new(28.0, Color::rgb(0xffffff)).align(Align::Center);
+            canvas.text("Playing on the top screen", (width / 2.0, 120.0), &style);
+            let third = width / 3.0;
+            for (i, label) in ["Close", "To touchscreen", "Give back"].into_iter().enumerate() {
+                let left = third * i as f32;
+                let button = Shape::rectangle((left + 10.0, 200.0), (third - 20.0, 150.0), 12.0);
+                canvas.fill(button, Color::rgb(0x28405c));
+                canvas.text(label, (left + third / 2.0, height * 0.67), &style);
+            }
         }
 
         fn touch(&mut self, touch: Touch) {
-            if matches!(touch, Touch::Up { .. }) {
-                self.close_requested = true;
+            let Touch::Up { x, .. } = touch else {
+                return;
+            };
+            match x * 3 / 800 {
+                0 => self.close_requested = true,
+                1 => {
+                    self.to_top = !self.to_top;
+                    self.wants_top |= self.to_top;
+                }
+                _ => self.leave_top(),
             }
         }
 

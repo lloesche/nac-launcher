@@ -745,7 +745,7 @@ impl WaylandEglBackend {
             // SAFETY: valid OpenGL ES 2.0 context is current on this worker thread; wrapped in
             // `ManuallyDrop` so GL destructors never run without a current context.
             let renderer = match unsafe {
-                GlesSurfaceRenderer::new(|name| {
+                GlesSurfaceRenderer::new(move |name| {
                     let p = egl_proc(name.as_ptr());
                     if !p.is_null() {
                         p

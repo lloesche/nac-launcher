@@ -194,7 +194,7 @@ fn what_does_not_fit_is_shortened() {
 
 #[test]
 fn player_screens() {
-    use crate::pages::playback::{PlaybackInfo, PlaybackScreen};
+    use crate::pages::playback::{PlaybackInfo, PlaybackScreen, TopStatus};
     use crate::pages::playback_draw;
     use crate::player::state::PlaybackError;
     use nac_draw::{Color, Picture, Shape};
@@ -206,7 +206,13 @@ fn player_screens() {
     };
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pages");
 
-    let cases: [(&str, PlaybackScreen, bool); 7] = [
+    let on_top = |status| PlaybackScreen::OnTop {
+        status,
+        frame: 0,
+        pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+        duration_ms: info.duration_ms,
+    };
+    let cases: [(&str, PlaybackScreen, bool); 12] = [
         (
             "player-controls",
             PlaybackScreen::Controls {
@@ -215,6 +221,7 @@ fn player_screens() {
                 frame: 0,
                 pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
                 duration_ms: info.duration_ms,
+                moving: false,
             },
             true,
         ),
@@ -226,8 +233,33 @@ fn player_screens() {
                 frame: 0,
                 pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
                 duration_ms: info.duration_ms,
+                moving: false,
             },
             true,
+        ),
+        (
+            "player-moving",
+            PlaybackScreen::Controls {
+                paused: false,
+                loading: false,
+                frame: 0,
+                pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+                duration_ms: info.duration_ms,
+                moving: true,
+            },
+            true,
+        ),
+        ("player-on-top-playing", on_top(TopStatus::Playing), false),
+        ("player-on-top-paused", on_top(TopStatus::Paused), false),
+        ("player-on-top-loading", on_top(TopStatus::Loading), false),
+        (
+            "player-on-top-phone-call",
+            PlaybackScreen::PhoneCall {
+                pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
+                duration_ms: info.duration_ms,
+                on_black: true,
+            },
+            false,
         ),
         ("player-loading", PlaybackScreen::Loading { frame: 0 }, false),
         ("player-buffering", PlaybackScreen::Buffering { frame: 2 }, true),
@@ -236,6 +268,7 @@ fn player_screens() {
             PlaybackScreen::PhoneCall {
                 pos_ms: 18 * 60 * 1_000 + 24 * 1_000,
                 duration_ms: info.duration_ms,
+                on_black: false,
             },
             true,
         ),

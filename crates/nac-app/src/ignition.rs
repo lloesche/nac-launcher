@@ -1,6 +1,7 @@
-//! Ignition state client for `nac-launcher`, backed by [`SensorSession`].
+//! Ignition state client for `nac-launcher`, backed by [`SensorSession`]. It also knows the
+//! instrument cluster's view, for the navigation's map after the end of an app.
 //!
-//! Subscribes only to signal `334` (`IGNITION`, `ETAT_PRINCIP_SEV`). Both contact (`1`) and
+//! The ignition is signal `334` (`IGNITION`, `ETAT_PRINCIP_SEV`). Both contact (`1`) and
 //! cranking/starting (`2`) report `Some(true)`; a pushed `0` or a sustained `0` for 5 seconds
 //! after connecting reports `Some(false)`; unknown or disconnected states report `None`.
 
@@ -15,8 +16,9 @@ use std::path::Path;
 use nac_dbus::{Connection, Error as DbusError, Mode};
 
 use crate::car::Car;
+use crate::navigation::MapView;
 use crate::sensor::SensorSession;
-use crate::signal::{IGNITION, IGNITION_ID};
+use crate::signal::{CLUSTER_DISPLAY_MODE_ID, IGNITION, IGNITION_ID};
 #[cfg(unix)]
 use crate::sys::current_uid;
 
@@ -30,7 +32,8 @@ struct IgnitionCore<S> {
 #[cfg_attr(not(unix), allow(dead_code))]
 impl<S: Read + Write> IgnitionCore<S> {
     fn new(now: Instant) -> Self {
-        Self { car: Car::new(), session: SensorSession::new(now, &[IGNITION_ID]) }
+        let session = SensorSession::new(now, &[IGNITION_ID, CLUSTER_DISPLAY_MODE_ID]);
+        Self { car: Car::new(), session }
     }
 
     fn step<F>(&mut self, now: Instant, open: &mut F)
@@ -46,6 +49,10 @@ impl<S: Read + Write> IgnitionCore<S> {
 
     fn state(&self) -> Option<bool> {
         self.car.get(IGNITION)
+    }
+
+    fn map_view(&self) -> Option<MapView> {
+        MapView::of(&self.car)
     }
 }
 
@@ -112,6 +119,20 @@ impl Ignition {
         #[cfg(unix)]
         {
             self.inner.state()
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// The instrument cluster's present view, or `None` if it shows nothing of the unit, or that is
+    /// unknown.
+    #[must_use]
+    pub fn map_view(&self) -> Option<MapView> {
+        #[cfg(unix)]
+        {
+            self.inner.map_view()
         }
         #[cfg(not(unix))]
         {

@@ -100,6 +100,14 @@ pub trait WindowApp {
     fn video_frame(&self) -> Option<Nv12Frame> { None }
     /// CPU-side handover timings (`upload_us`, `submit_us`) reported by `gles_window`.
     fn on_submit_timing(&mut self, timing: SubmitTiming) {}
+    /// Whether the app wants the top screen (`gles_window` only), asked at every step.
+    fn wants_top_screen(&self) -> bool { false }
+    /// The video frame for the top screen, asked at every step while the app has it.
+    fn top_frame(&self) -> Option<Nv12Frame> { None }
+    /// The launcher's answer, and the loss of the top screen later on.
+    fn top_screen(&mut self, notice: TopNotice) {}
+    /// Whether the program may be started afresh without the user losing anything.
+    fn is_idle(&self) -> bool { true }
     /// A finger touch on the touchscreen, in canvas pixels.
     fn touch(&mut self, touch: Touch) {}
     /// 30 steps a second, also while the window is `Covered` or `Closed`.
@@ -115,6 +123,7 @@ pub trait WindowApp {
 
 pub enum Window { Open, Covered, Closed }
 pub enum WindowAction { Keep, Close }
+pub enum TopNotice { Yours, Lost }
 pub enum Touch { Down { x: i32, y: i32 }, Move { x: i32, y: i32 }, Up { x: i32, y: i32 }, Cancel }
 ```
 
@@ -124,6 +133,25 @@ or `"Running"`. Tapping the row again opens the window without restarting the ap
 bottom-left arrow closes the whole Connect Apps area and leaves the app open behind it, so an app
 needs its own way back ending in `WindowAction::Close`. The accelerometer (`FORWARD_G`,
 `SIDEWAYS_G`) is not available in `WindowApp` (dashboards only).
+
+### Video on the top screen
+
+An app under `gles_window` can show video on the top screen, whether its window is open or not:
+
+- It returns `true` from `wants_top_screen`. The launcher stops the dashboard, the library opens the
+  screen, which takes several seconds, and the app gets `TopNotice::Yours` once a picture can be
+  shown there. Until then the video can go on on the touchscreen.
+- From then on, `top_frame` is shown alone on black, scaled and centred for the cluster's full or
+  half view. `None` shows nothing, so the map is back. While paused, the app goes on returning the
+  same frame. The library hides the picture for pop-ups and while the cluster shows something else.
+- To move the video back, the app returns `None` but keeps wanting the screen: each new opening
+  costs about 14 MB that the unit's libraries never give back. Returning `false` from
+  `wants_top_screen` gives the screen back. After five openings the program is started afresh as
+  soon as its window is closed, it doesn't want the screen and `is_idle` says that nothing would be
+  lost, such as a paused film.
+- `TopNotice::Lost` means that the driver chose a dashboard, that no answer came within 10 s, or that
+  the screen didn't open within 10 s after that. The library takes the picture away by itself, and
+  asks again only after `wants_top_screen` was `false`.
 
 ## The car
 
