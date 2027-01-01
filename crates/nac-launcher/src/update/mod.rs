@@ -7,6 +7,7 @@
 //! survives ignition-off, and reports progress atomically through
 //! `/run/nac-launcher/update-status.toml`.
 
+pub mod channel;
 pub mod installer;
 pub mod manifest;
 pub mod status;
@@ -20,7 +21,9 @@ use std::time::Duration;
 
 use nac_apps::{AppId, AppVersion};
 
+use crate::notice;
 use crate::units::write_systemd_unit;
+use crate::update::channel::Channel;
 use crate::update::manifest::UpdateManifest;
 use crate::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
 use crate::view::UpdateViewInput;
@@ -33,14 +36,16 @@ pub const UPDATE_TEMPLATE_UNIT: &str = "nac-update@.service";
 const START_GRACE_WINDOW: Duration = Duration::from_secs(5);
 
 /// Returns the systemd instance unit name for `op` (e.g. `nac-update@check.service`,
-/// `nac-update@app-van-diesel.service`).
+/// `nac-update@app-stable-van-diesel.service`).
 pub fn update_unit_instance(op: &UpdateOp) -> String {
-    match op {
-        UpdateOp::Check => "nac-update@check.service".to_owned(),
-        UpdateOp::Launcher => "nac-update@launcher.service".to_owned(),
-        UpdateOp::App(id) => format!("nac-update@app-{id}.service"),
-        UpdateOp::Revert(id) => format!("nac-update@revert-{id}.service"),
-    }
+    format!("nac-update@{}.service", op.instance())
+}
+
+/// The version of this launcher, without the commit that [`NAC_VERSION`](env!) ends with.
+pub fn running_launcher_version() -> AppVersion {
+    let version = env!("NAC_VERSION");
+    AppVersion::parse(version.split_once('+').map_or(version, |(version, _commit)| version))
+        .unwrap_or_default()
 }
 
 /// Renders `/run/systemd/system/nac-update@.service` (written once at startup).
@@ -83,7 +88,8 @@ pub struct UpdateState {
     pub launcher_version: AppVersion,
     pub backups: BTreeMap<AppId, AppVersion>,
     pub bundled_ids: BTreeSet<AppId>,
-    pub manifest: Option<UpdateManifest>,
+    /// What the last check found, by release channel.
+    pub manifests: BTreeMap<Channel, UpdateManifest>,
     status: Option<UpdateStatus>,
     busy: bool,
     starting_until: Option<Duration>,
@@ -91,14 +97,11 @@ pub struct UpdateState {
 
 impl Default for UpdateState {
     fn default() -> Self {
-        let launcher_version =
-            AppVersion::parse(env!("CARGO_PKG_VERSION").split('+').next().unwrap_or("0.1.0"))
-                .unwrap_or(AppVersion { major: 0, minor: 1, patch: 0, dev: None });
         Self {
-            launcher_version,
+            launcher_version: running_launcher_version(),
             backups: BTreeMap::new(),
             bundled_ids: BTreeSet::new(),
-            manifest: None,
+            manifests: BTreeMap::new(),
             status: None,
             busy: false,
             starting_until: None,
@@ -116,7 +119,7 @@ impl UpdateState {
     pub fn is_exchanging(&self) -> bool {
         self.busy
             && self.status.as_ref().is_some_and(|s| {
-                !matches!(s.op, UpdateOp::Launcher)
+                !matches!(s.op, UpdateOp::Launcher(_))
                     && matches!(s.phase, UpdatePhase::Installing | UpdatePhase::Reverting)
             })
     }
@@ -148,7 +151,7 @@ impl UpdateState {
             op,
             phase: UpdatePhase::Error,
             percent: None,
-            message: "Could not start update service.".to_owned(),
+            message: notice::UPDATE_DIDNT_START.to_owned(),
         });
     }
 
@@ -196,7 +199,7 @@ impl UpdateState {
                     op: st.op,
                     phase: UpdatePhase::Error,
                     percent: None,
-                    message: "Update was interrupted.".to_owned(),
+                    message: notice::UPDATE_INTERRUPTED.to_owned(),
                 };
                 let changed = self.status.as_ref() != Some(&interrupted);
                 self.status = Some(interrupted);
@@ -208,7 +211,7 @@ impl UpdateState {
                     op,
                     phase: UpdatePhase::Error,
                     percent: None,
-                    message: "Update was interrupted.".to_owned(),
+                    message: notice::UPDATE_INTERRUPTED.to_owned(),
                 });
                 true
             }
@@ -222,7 +225,7 @@ impl UpdateState {
             launcher_version: self.launcher_version,
             backups: &self.backups,
             bundled_ids: &self.bundled_ids,
-            manifest: self.manifest.as_ref(),
+            manifests: &self.manifests,
             status: self.status.as_ref(),
             busy: self.busy,
         }
@@ -234,10 +237,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_running_launcher_knows_its_version() {
+        assert!(AppVersion::parse(env!("NAC_VERSION").split('+').next().unwrap()).is_ok());
+        assert_ne!(running_launcher_version(), AppVersion::default());
+    }
+
+    #[test]
     fn update_template_unit_isolates_worker_with_safe_limits() {
         let id = AppId::parse("van-diesel").unwrap();
         assert_eq!(update_unit_instance(&UpdateOp::Check), "nac-update@check.service");
-        assert_eq!(update_unit_instance(&UpdateOp::App(id)), "nac-update@app-van-diesel.service");
+        assert_eq!(
+            update_unit_instance(&UpdateOp::App { id, channel: Channel::Development }),
+            "nac-update@app-development-van-diesel.service"
+        );
         let unit = render_update_template_unit("/mnt/mmc_ovip_rw/launcher/nac-launcher");
         assert!(unit.contains("ConditionPathExists=!/run/prohibit_service_start"));
         assert!(unit.contains("Type=simple"));
@@ -248,7 +260,6 @@ mod tests {
         assert!(unit.contains("ControlGroup=cpu:/nac-apps"));
         assert!(unit.contains("LimitCORE=1"));
         assert!(!unit.contains("PartOf="));
-        assert_eq!(update_unit_instance(&UpdateOp::Launcher), "nac-update@launcher.service");
     }
 
     #[test]
@@ -257,7 +268,7 @@ mod tests {
         assert!(st.begin(UpdateOp::Check, UpdatePhase::Checking, None, Duration::from_secs(10)));
         st.start_failed();
         assert!(!st.is_busy());
-        assert_eq!(st.view_input().status.unwrap().message, "Could not start update service.");
+        assert_eq!(st.view_input().status.unwrap().message, "Update didn't start");
 
         // Next good job completes -> apply_poll MUST return true so manifest & apps reload.
         assert!(st.begin(UpdateOp::Check, UpdatePhase::Checking, None, Duration::from_secs(20)));
@@ -289,7 +300,7 @@ mod tests {
         let mut st = UpdateState::default();
         let id = AppId::parse("van-diesel").unwrap();
         assert!(st.begin(
-            UpdateOp::App(id.clone()),
+            UpdateOp::App { id: id.clone(), channel: Channel::Stable },
             UpdatePhase::Downloading,
             Some(0),
             Duration::from_secs(10),
@@ -298,7 +309,7 @@ mod tests {
         assert!(!st.apply_poll(
             true,
             Some(UpdateStatus {
-                op: UpdateOp::App(id.clone()),
+                op: UpdateOp::App { id: id.clone(), channel: Channel::Stable },
                 phase: UpdatePhase::Downloading,
                 percent: Some(40),
                 message: String::new(),
@@ -309,7 +320,7 @@ mod tests {
         assert!(st.apply_poll(
             false,
             Some(UpdateStatus {
-                op: UpdateOp::App(id),
+                op: UpdateOp::App { id, channel: Channel::Stable },
                 phase: UpdatePhase::Downloading,
                 percent: Some(40),
                 message: String::new(),
@@ -319,7 +330,7 @@ mod tests {
         assert!(!st.is_busy());
         let final_st = st.view_input().status.unwrap();
         assert_eq!(final_st.phase, UpdatePhase::Error);
-        assert_eq!(final_st.message, "Update was interrupted.");
+        assert_eq!(final_st.message, "Update interrupted");
     }
 
     #[test]
@@ -342,7 +353,7 @@ mod tests {
     fn launcher_update_installing_does_not_block_app_starts() {
         let mut st = UpdateState::default();
         assert!(st.begin(
-            UpdateOp::Launcher,
+            UpdateOp::Launcher(Channel::Stable),
             UpdatePhase::Installing,
             None,
             Duration::from_secs(1)
@@ -355,7 +366,7 @@ mod tests {
 
         let mut app_st = UpdateState::default();
         assert!(app_st.begin(
-            UpdateOp::App(AppId::parse("van-diesel").unwrap()),
+            UpdateOp::App { id: AppId::parse("van-diesel").unwrap(), channel: Channel::Stable },
             UpdatePhase::Installing,
             None,
             Duration::from_secs(1),

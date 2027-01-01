@@ -1,8 +1,9 @@
-//! RAM-only progress, cached manifest, and lock files under `/run/nac-launcher/`.
+//! RAM-only progress, cached manifests, and lock files under `/run/nac-launcher/`.
 //!
 //! All files live in tmpfs (never on eMMC) and are replaced atomically via temp file + rename so
 //! the launcher never observes a half-written status or manifest.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,13 +12,11 @@ use nac_app::runtime::write_atomic;
 use nac_apps::{AppId, read_bounded};
 use serde::{Deserialize, Serialize};
 
+use crate::update::channel::Channel;
 use crate::update::manifest::{MAX_DOWNLOAD_BYTES, UpdateManifest};
 
 /// Status file written by `nac-update@.service` and polled by `nac-launcher`.
 pub const UPDATE_STATUS_FILE: &str = "update-status.toml";
-
-/// Manifest cached for the current boot after a successful check.
-pub const UPDATE_MANIFEST_FILE: &str = "update-manifest.toml";
 
 /// Lock file held exclusively by `nac-update@.service` while an operation runs.
 pub const UPDATE_LOCK_FILE: &str = "update.lock";
@@ -27,12 +26,51 @@ const MAX_STATUS_BYTES: usize = 4 * 1024;
 
 /// Which update operation the worker is running or last finished.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "id", rename_all = "lowercase")]
+#[serde(tag = "kind", content = "of", rename_all = "lowercase")]
 pub enum UpdateOp {
+    /// Fetch the manifests of all release channels.
     Check,
-    Launcher,
-    App(AppId),
+    /// Install the launcher that this channel has.
+    Launcher(Channel),
+    /// Install the app that this channel has.
+    App { id: AppId, channel: Channel },
+    /// Swap the app with its local backup.
     Revert(AppId),
+}
+
+impl UpdateOp {
+    /// Name of the operation as an instance of `nac-update@.service` (`check`, `launcher-stable`,
+    /// `app-development-van-diesel`, `revert-van-diesel`).
+    pub fn instance(&self) -> String {
+        match self {
+            Self::Check => "check".to_owned(),
+            Self::Launcher(channel) => format!("launcher-{channel}"),
+            Self::App { id, channel } => format!("app-{channel}-{id}"),
+            Self::Revert(id) => format!("revert-{id}"),
+        }
+    }
+
+    /// Parses an [`UpdateOp::instance`].
+    pub fn from_instance(name: &str) -> Option<Self> {
+        if name == "check" {
+            return Some(Self::Check);
+        }
+        let (kind, rest) = name.split_once('-')?;
+        match kind {
+            "launcher" => Channel::from_key(rest).map(Self::Launcher),
+            "app" => {
+                let (channel, id) = rest.split_once('-')?;
+                Some(Self::App { id: AppId::parse(id).ok()?, channel: Channel::from_key(channel)? })
+            }
+            "revert" => AppId::parse(rest).ok().map(Self::Revert),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this operation exchanges the app `id`.
+    pub fn is_for_app(&self, id: &AppId) -> bool {
+        matches!(self, Self::App { id: of, .. } | Self::Revert(of) if of == id)
+    }
 }
 
 /// Phase reported by the worker inside [`UpdateStatus`].
@@ -71,9 +109,10 @@ pub fn status_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(UPDATE_STATUS_FILE)
 }
 
-/// Path to `update-manifest.toml` inside `runtime_dir`.
-pub fn manifest_path(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join(UPDATE_MANIFEST_FILE)
+/// Path to `update-<channel>.toml` inside `runtime_dir`: the channel's manifest as the last check
+/// since the unit's start found it.
+pub fn manifest_path(runtime_dir: &Path, channel: Channel) -> PathBuf {
+    runtime_dir.join(format!("update-{channel}.toml"))
 }
 
 /// Path to `update.lock` inside `runtime_dir`.
@@ -100,17 +139,36 @@ pub fn read_status(runtime_dir: &Path) -> Option<UpdateStatus> {
     toml::from_str(&text).ok()
 }
 
-/// Atomically caches the manifest in `<runtime_dir>/update-manifest.toml`.
-pub fn write_cached_manifest(runtime_dir: &Path, manifest: &UpdateManifest) -> io::Result<()> {
+/// Atomically caches what a check found for `channel`. `None` removes an earlier manifest.
+pub fn write_cached_manifest(
+    runtime_dir: &Path,
+    channel: Channel,
+    manifest: Option<&UpdateManifest>,
+) -> io::Result<()> {
+    let path = manifest_path(runtime_dir, channel);
+    let Some(manifest) = manifest else {
+        return match fs::remove_file(path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        };
+    };
     let text = toml::to_string(manifest)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    write_atomic(&manifest_path(runtime_dir), text.as_bytes(), false)
+    write_atomic(&path, text.as_bytes(), false)
 }
 
-/// Loads `<runtime_dir>/update-manifest.toml`, returning `None` if missing or invalid.
-pub fn read_cached_manifest(runtime_dir: &Path) -> Option<UpdateManifest> {
-    let raw = read_bounded(&manifest_path(runtime_dir), MAX_DOWNLOAD_BYTES).ok()?;
+/// Loads the cached manifest of `channel`, returning `None` if missing or invalid.
+pub fn read_cached_manifest(runtime_dir: &Path, channel: Channel) -> Option<UpdateManifest> {
+    let raw = read_bounded(&manifest_path(runtime_dir, channel), MAX_DOWNLOAD_BYTES).ok()?;
     UpdateManifest::parse(&raw)
+}
+
+/// Loads the cached manifests of all channels that have one.
+pub fn read_cached_manifests(runtime_dir: &Path) -> BTreeMap<Channel, UpdateManifest> {
+    Channel::ALL
+        .into_iter()
+        .filter_map(|channel| Some((channel, read_cached_manifest(runtime_dir, channel)?)))
+        .collect()
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Option<String> {
@@ -187,7 +245,10 @@ mod tests {
     fn status_round_trips_removes_and_corrupt_file_returns_none() {
         let dir = temp_runtime("roundtrip");
         let status = UpdateStatus {
-            op: UpdateOp::App(AppId::parse("van-diesel").unwrap()),
+            op: UpdateOp::App {
+                id: AppId::parse("van-diesel").unwrap(),
+                channel: Channel::Development,
+            },
             phase: UpdatePhase::Downloading,
             percent: Some(40),
             message: String::new(),
@@ -201,6 +262,45 @@ mod tests {
         fs::write(status_path(&dir), b"not valid toml ====").unwrap();
         assert_eq!(read_status(&dir), None);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_operation_survives_its_instance_name_and_its_status_file() {
+        let dir = temp_runtime("ops");
+        // An app may be called like a channel.
+        let id = AppId::parse("stable-development").unwrap();
+        for (op, name) in [
+            (UpdateOp::Check, "check"),
+            (UpdateOp::Launcher(Channel::Development), "launcher-development"),
+            (
+                UpdateOp::App { id: id.clone(), channel: Channel::Stable },
+                "app-stable-stable-development",
+            ),
+            (UpdateOp::Revert(id), "revert-stable-development"),
+        ] {
+            assert_eq!(op.instance(), name);
+            assert_eq!(UpdateOp::from_instance(name), Some(op.clone()));
+            let status = UpdateStatus {
+                op,
+                phase: UpdatePhase::Done,
+                percent: None,
+                message: String::new(),
+            };
+            write_status(&dir, &status).unwrap();
+            assert_eq!(read_status(&dir), Some(status));
+        }
+        for name in [
+            "",
+            "check-",
+            "check-stable",
+            "launcher",
+            "launcher-nightly",
+            "app-van-diesel",
+            "revert-",
+        ] {
+            assert_eq!(UpdateOp::from_instance(name), None, "{name}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

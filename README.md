@@ -39,7 +39,12 @@ the unit's Connect Apps button and starts apps of our own.
 Ready-to-use archives for Windows, Linux, and macOS are published on the
 [Releases](https://github.com/lloesche/nac-launcher/releases) page. Each archive contains a single
 `nac-launcher-install` program with the launcher, unit runtime libraries, and bundled apps built in,
-together with all licences and `SOURCES.txt`.
+together with all licences and `SOURCES.txt`. Releases have a version of three numbers (`0.1.0`). The
+pre-release `latest` is built from `main` after every change and has a fourth one that counts up
+(`0.1.0.57`).
+
+Later updates need no PC: the launcher's `App info` page checks for them when asked, and has a release
+channel for the launcher and for each app, `Stable` (the releases) or `Development` (`latest`).
 
 Connect your PC to the unit (by default the unit's Wi-Fi hotspot at `172.31.254.1`; pass `--host`
 and `--port` for another address such as `192.168.4.2` or an emulated unit):

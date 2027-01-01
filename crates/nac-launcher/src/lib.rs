@@ -8,6 +8,7 @@ pub mod firewall;
 pub mod launcher;
 pub mod layout;
 pub mod manifest;
+pub mod notice;
 pub mod portal;
 pub mod render;
 pub mod settings;

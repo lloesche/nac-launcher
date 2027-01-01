@@ -13,8 +13,10 @@ cd "$REPO_ROOT"
 
 REPO_URL="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-lloesche/nac-launcher}"
 
+# The workspace version, with NAC_BUILD_NUMBER (if set) as the fourth number of a development build.
 version() {
-  awk '
+  local base
+  base="$(awk '
     /^\[workspace\.package\]/ { in_pkg = 1; next }
     /^\[/ { in_pkg = 0 }
     in_pkg && /^version[[:space:]]*=/ {
@@ -22,7 +24,8 @@ version() {
       print
       exit
     }
-  ' Cargo.toml
+  ' Cargo.toml)"
+  echo "$base${NAC_BUILD_NUMBER:+.$NAC_BUILD_NUMBER}"
 }
 
 sha256_file() {

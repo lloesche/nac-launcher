@@ -10,6 +10,9 @@ name: Release
 #   attached directly.
 #
 # A branch named `<someone>/release` tries the full build without publishing.
+#
+# Builds without a tag are development builds: the launcher and each app carry the number of commits
+# on `main` as the fourth number of their version (`0.1.0.57`). A tag builds the plain versions.
 on:
   push:
     branches: [main, '*/release']
@@ -38,17 +41,20 @@ jobs:
     outputs:
       name: ${{ steps.name.outputs.name }}
       release_tag: ${{ steps.name.outputs.release_tag }}
+      build_number: ${{ steps.name.outputs.build_number }}
       has_sources: ${{ steps.sources.outputs.has_sources }}
       sources_archive: ${{ steps.sources.outputs.sources_archive }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+          # The build number counts the commits.
+          fetch-depth: 0
       - name: Name the downloads
         id: name
         run: |
-          name=${GITHUB_SHA::7}
           release_tag=
+          build_number=
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             name=$GITHUB_REF_NAME
             release_tag=$GITHUB_REF_NAME
@@ -57,9 +63,16 @@ jobs:
               echo "::error::The tag is $name, but Cargo.toml has version $version"
               exit 1
             }
+          else
+            fork_point=$(git merge-base HEAD origin/main)
+            build_number=$(git rev-list --count "$fork_point")
+            export NAC_BUILD_NUMBER=$build_number
+            echo "NAC_BUILD_NUMBER=$build_number" >>"$GITHUB_ENV"
+            name=v$(bash release/pack.sh version)
           fi
           echo "name=$name" >>"$GITHUB_OUTPUT"
           echo "release_tag=$release_tag" >>"$GITHUB_OUTPUT"
+          echo "build_number=$build_number" >>"$GITHUB_OUTPUT"
       - name: Install Rust
         run: |
           toolchain=$(cat rust-version)
@@ -152,6 +165,7 @@ jobs:
     env:
       NAME: ${{ needs.arm-bundle.outputs.name }}
       NAC_RELEASE_TAG: ${{ needs.arm-bundle.outputs.release_tag }}
+      NAC_BUILD_NUMBER: ${{ needs.arm-bundle.outputs.build_number }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

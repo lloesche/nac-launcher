@@ -40,8 +40,8 @@ Apps and settings live in two folders on the eMMC:
 A folder's name in `apps/` means nothing except its ending (`.app`, `.bak`, or `.stg`). Folder
 names and `program` names must contain only `[A-Za-z0-9._+-]` so they are safe in systemd unit
 files without quoting or `%` expansion; anything else is skipped and logged. The app's `id`
-(`a-z`, `0-9`, `-`, with `launcher` reserved) and version (`MAJOR.MINOR.PATCH` or
-`MAJOR.MINOR.PATCH-dev.<N>` for builds from `main`) stand in `app.toml`:
+(`a-z`, `0-9`, `-`, with `launcher` reserved) and version (`MAJOR.MINOR.PATCH`, with a fourth number
+in development builds) stand in `app.toml`:
 
 ```toml
 id = "start-stop-stopper"
@@ -71,7 +71,8 @@ launcher (an install may be in progress).
   power fails between renames, two `.app` folders exist for the same `id`: the higher version wins
   (breaking equal versions by the higher trailing number, never by modification time), any older
   `.bak` is deleted first, and the demoted `.app` moves to `.bak` so it always beats an older
-  backup even after a revert. A `.bak` with no live `.app` is left untouched and never shown.
+  backup even after a revert. An update to an older version that is cut off there hasn't happened,
+  and can be tried again. A `.bak` with no live `.app` is left untouched and never shown.
 - **Going back (revert).** The launcher stops the app, renames `.bak` to a free `.app` folder, and
   then renames the previous `.app` to `.bak`. If power fails in between, the higher version still
   wins on the next start, so nothing happened and the driver can try again. Running the same swap
@@ -269,7 +270,9 @@ loop stops answering the watchdog, and systemd starts the app again.
 for root only), keyed by the app's `id` (passed by the launcher in `NAC_APP_ID`), so settings
 survive every update and revert. The launcher's own settings live in `settings/launcher.toml` with
 per-app `app-id = bool` entries under `[on_boot]` and `[on_ignition]` (the older `[autostart]` table
-is kept untouched for older launchers and used as a fallback). If `NAC_APP_ID` is not set (e.g. a binary started by hand),
+is kept untouched for older launchers and used as a fallback), and the release channels in
+`launcher_channel` and, per app, under `[channels]`. If `NAC_APP_ID` is not set (e.g. a binary
+started by hand),
 `Store` logs that and keeps settings in memory only. Unknown keys are ignored and missing keys take
 their defaults so an older version can read what a newer one wrote. Writes go to a new temporary
 file (removing any leftover first), flushed, renamed over the old one, and the folder flushed.
@@ -313,34 +316,47 @@ launcher that was started again goes on exactly like one that has just been star
    or an error. A tap on a tile starts the app, or stops it if it is starting or running (for a
    `window` app, tapping while running opens its window without restarting it). At the
    bottom right sits `"App info"`, which opens a scrollable list (three visible rows, with
-   `Launcher` first) showing each app's name, installed version, `"On boot"` / `"On ignition"`
-   switches (only where `app.toml` allows them), and the update / revert controls on the right.
+   `Launcher` first) showing each app's name, `"On boot"` / `"On ignition"` switches (only where
+   `app.toml` allows them), update status, release channel, installed version, and the way back.
    While an app is starting, running, or waiting in the queue (and not being updated or reverted),
    a `"Stop"` button appears in its row (never in `Launcher`'s row); tapping it dequeues or stops
    the app (`SIGTERM`, 3 s, `SIGKILL`) and shows `"Stopping…"` until it is gone, without restarting
    it automatically.
-   - `"Check for updates"` at the top right fetches `https://nacapps.opensourcery.eu/update.toml`
-     over HTTPS. Nothing touches the network until tapped; before a check, status cells stay blank.
-   - Bundled apps offer `"Update to <ver>"`, `"Install"`, or `"Up to date"`. Unmanaged apps show
-     their version and switches only.
+   - Each row has a **release channel**, `Stable` (the newest tagged release) unless the user chooses
+     `Development` (the pre-release `latest`, built from `main` after every change). A tap on it opens
+     a menu with both, which takes all touches: one outside of it only closes it, and a drag closes
+     it and scrolls the list. The channel can't be changed while its own row is being updated.
+   - `"Check for updates"` at the bottom fetches the manifests of both channels,
+     `https://nacapps.opensourcery.eu/stable.toml` and `development.toml`, over HTTPS. Nothing
+     touches the network until tapped; before a check, status cells stay blank. Each manifest is kept
+     in RAM (`/run/nac-launcher/update-<channel>.toml`) until the next check or restart of the unit,
+     so that another channel changes its row at once. If one of them can't be fetched, its rows show
+     no status and the footer says why in a few words; the other channel's rows aren't affected.
+     That a channel has no build yet is only said if a row would be updated from it.
+   - A bundled app and the launcher offer `"Update"` if the version in their channel's manifest is
+     another than the installed one, newer or older: an older one is the way from development back to
+     stable. Otherwise they are `"Up to date"`. An app that isn't installed but in one of the
+     manifests has a row as well, with `"Install"` if its channel has it. Apps that the installer or
+     launcher didn't install have no status.
    - Any bundled app with a local `.bak` folder shows its revert button immediately — offline and
      before any check.
    - All network and folder-swap work runs outside the launcher's main loop in a systemd template
      unit (`nac-update@.service`, written once at startup so triggering it needs no `Reload`, with
      `KillMode=process` and `TimeoutStopSec=15`). Downloads stay in RAM (32 MiB cap), and a package
-     is only installed if its SHA-256 is the one in `update.toml`. App packages unpack into `.stg`
-     before stopping the app, swapping via `nac-apps`, reloading systemd only if the unit file
-     changed, and restarting the app if it was running. Launcher updates
-     (`nac-update@launcher.service`) extract `nac-launcher-setup` from the `nac-launcher-<ver>.nacb`
-     package into `/run/nac-launcher/setup-<pid>-<seq>` (`create_new`) and run `install-launcher
-     <len>` (240 s wait budget; the worker never kills setup, leaving it to finish if the wait
-     expires, and maps its `DONE` line to a short page notice while logging details). Setup tests
-     `--version`, swaps launcher and glibc, watches the restarted launcher for 45 s, and rolls back
-     automatically on failure. One operation runs at a time; leaving `"App info"` does not cancel
-     it, and the launcher's start queue waits only while an app folder is being exchanged (never
-     during check, download, or launcher self-update).
+     is only installed if its SHA-256 is the one in the manifest. The unit's instance name carries
+     the channel (`app-development-<id>`, `launcher-stable`; a check is just `check`). App
+     packages unpack into `.stg` before stopping the app, swapping via `nac-apps`, reloading systemd
+     only if the unit file changed, and restarting the app if it was running. Launcher updates
+     extract `nac-launcher-setup` from the `nac-launcher-<ver>.nacb` package into
+     `/run/nac-launcher/setup-<pid>-<seq>` (`create_new`) and run `install-launcher <len>` (240 s
+     wait budget; the worker never kills setup, leaving it to finish if the wait expires, and maps
+     its `DONE` line to a short page notice while logging details). Setup tests `--version`, swaps
+     launcher and glibc, watches the restarted launcher for 45 s, and rolls back automatically on
+     failure. One operation runs at a time; leaving `"App info"` does not cancel it, and the
+     launcher's start queue waits only while an app folder is being exchanged (never during check,
+     download, or launcher self-update).
    - In safe mode, switches keep their saved rule positions in muted colours and ignore taps while
-     the safe-mode banner appears in the footer; updates and reverts remain available. The
+     `"Safe mode"` appears in the footer; updates and reverts remain available. The
      bottom-right corner (`"Apps"` with a grid icon) returns to the grid, and the bottom-left
      corner stays clear for the unit's back arrow.
 6. **One app per screen.** At most one `top` app runs on the top screen and at most one `window`
@@ -454,6 +470,10 @@ all. The button is grey then, and the unit is otherwise as always.
 binary copied to `/tmp` over SSH and removed on exit) and the unit bundle (`launcher/nac-launcher`,
 `launcher/glibc/`, and bundled `apps/<id>/`).
 
+- **Versions.** The launcher has the version of the workspace, and each app the one in its `app.toml`.
+  Builds from `main` carry the number of commits on `main` as a fourth number (`0.1.0.57`), which the
+  release workflow passes in `NAC_BUILD_NUMBER` and only the built files contain. A release, made by a
+  tag, has the plain versions.
 - **Bundled vs user apps.** Every bundled app folder carries a `.bundled` marker containing its own
   app id (`<id>\n`). A folder without a matching marker is treated as user-installed: `install`
   leaves it untouched with a warning if an id collides, and `uninstall` keeps it and its settings.

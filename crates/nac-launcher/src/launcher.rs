@@ -12,11 +12,12 @@ use std::time::Duration;
 use nac_app::runtime::handover::{TOP_RELEASE_TIMEOUT, TopNotice, TopRequest};
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{HitTarget, Page, Screen, ViewState};
+use crate::layout::{HitTarget, InfoRowTarget, Page, Screen, ViewState};
 use crate::manifest::{AppId, AppKind, AppManifest, AppVersion};
 use crate::settings::{AutostartTrigger, LauncherSettings};
 use crate::units::{ActiveState, MEMORY_LIMIT_BYTES, UnitSnapshot};
 use crate::update::UpdateState;
+use crate::update::channel::Channel;
 use crate::update::manifest::UpdateManifest;
 use crate::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
 use crate::view::{PageInput, app_allows, app_info_row_count, build_page};
@@ -151,8 +152,8 @@ pub enum Event {
     UpdatePoll { active: bool, status: Option<UpdateStatus> },
     /// Starting `nac-update@*.service` via systemd failed on the bus.
     UpdateStartFailed,
-    /// Verified manifest loaded from `/run/nac-launcher/update-manifest.toml`.
-    UpdateManifestLoaded(Option<UpdateManifest>),
+    /// The manifests that the last checks left in `/run/nac-launcher/update-<channel>.toml`.
+    UpdateManifestsLoaded(BTreeMap<Channel, UpdateManifest>),
     /// Fresh scan of `apps/` (live `.app`, `.bak` versions, and `.bundled` markers) after an app
     /// install, update, or revert.
     AppsReloaded {
@@ -179,7 +180,7 @@ pub enum Action {
     /// Persist [`Launcher::memory`] to `/run/nac-launcher/state.toml`.
     SaveMemory,
     /// Persist [`Launcher::settings`] via `Store`.
-    SaveSwitches,
+    SaveSettings,
     /// Query `NodeStateManager.GetNodeState`.
     QueryNodeState,
     /// Reload systemd once after boot so newly written unit files are known.
@@ -197,8 +198,8 @@ pub enum Action {
     BringMapBack,
     /// Start `nac-update@<instance>.service` for a single update or revert operation.
     StartUpdate(UpdateOp),
-    /// Reload `/run/nac-launcher/update-manifest.toml` after a completed check.
-    ReloadUpdateManifest,
+    /// Reload `/run/nac-launcher/update-<channel>.toml` after a completed check.
+    ReloadUpdateManifests,
     /// Re-scan `apps/` and refresh systemd unit files without restarting the launcher.
     ReloadApps,
     /// Exit the launcher process.
@@ -652,7 +653,7 @@ impl Launcher {
                     for slot in self.units.values_mut() {
                         *slot = None;
                     }
-                    actions.push(Action::ReloadUpdateManifest);
+                    actions.push(Action::ReloadUpdateManifests);
                     actions.push(Action::ReloadApps);
                 } else if !self.updates.is_exchanging() {
                     self.advance_queue(now, &mut actions, &mut memory_dirty);
@@ -662,8 +663,9 @@ impl Launcher {
                 self.updates.start_failed();
                 self.advance_queue(now, &mut actions, &mut memory_dirty);
             }
-            Event::UpdateManifestLoaded(manifest) => {
-                self.updates.manifest = manifest;
+            Event::UpdateManifestsLoaded(manifests) => {
+                self.updates.manifests = manifests;
+                self.view.list_changed(self.page_item_count());
             }
             Event::AppsReloaded { apps, backups, bundled_ids, units_changed } => {
                 let mut next_units = BTreeMap::new();
@@ -676,6 +678,7 @@ impl Launcher {
                 self.units = next_units;
                 self.updates.backups = backups;
                 self.updates.bundled_ids = bundled_ids;
+                self.view.list_changed(self.page_item_count());
                 if units_changed {
                     self.reload = ReloadState::Pending;
                     self.maybe_reload_systemd(now, &mut actions);
@@ -731,7 +734,7 @@ impl Launcher {
             firmware_ok: self.firmware_ok,
             safe_mode: self.memory.safe_mode,
             store_failed: self.store_failed,
-            view: self.view,
+            view: &self.view,
             updates: self.updates.view_input(),
         })
     }
@@ -739,7 +742,7 @@ impl Launcher {
     fn page_item_count(&self) -> usize {
         match self.view.screen() {
             Screen::Grid => self.apps.len(),
-            Screen::AppInfo => app_info_row_count(&self.apps, self.updates.manifest.as_ref()),
+            Screen::AppInfo => app_info_row_count(&self.apps, &self.updates.manifests),
         }
     }
 
@@ -1105,7 +1108,7 @@ impl Launcher {
             }
             HitTarget::UpdateLauncher => {
                 self.start_update_op(
-                    UpdateOp::Launcher,
+                    UpdateOp::Launcher(self.settings.launcher_channel),
                     UpdatePhase::Downloading,
                     Some(0),
                     now,
@@ -1113,8 +1116,9 @@ impl Launcher {
                 );
             }
             HitTarget::UpdateApp(id) | HitTarget::InstallApp(id) => {
+                let channel = self.settings.app_channel(&id);
                 self.start_update_op(
-                    UpdateOp::App(id),
+                    UpdateOp::App { id, channel },
                     UpdatePhase::Downloading,
                     Some(0),
                     now,
@@ -1130,6 +1134,18 @@ impl Launcher {
                     actions,
                 );
             }
+            HitTarget::OpenChannelMenu(target) => self.view.open_channel_menu(target),
+            HitTarget::ChooseChannel { target, channel } => {
+                self.view.close_channel_menu();
+                let chosen = match target {
+                    InfoRowTarget::Launcher => &mut self.settings.launcher_channel,
+                    InfoRowTarget::App(id) => self.settings.channels.entry(id).or_default(),
+                };
+                if std::mem::replace(chosen, channel) != channel {
+                    actions.push(Action::SaveSettings);
+                }
+            }
+            HitTarget::CloseChannelMenu => self.view.close_channel_menu(),
         }
     }
 
@@ -1163,7 +1179,7 @@ impl Launcher {
             return;
         }
         if self.settings.set(id, trigger, enabled) {
-            actions.push(Action::SaveSwitches);
+            actions.push(Action::SaveSettings);
         }
     }
 
@@ -1945,25 +1961,30 @@ mod tests {
         assert_eq!(rows[4].on_boot, None);
         assert_eq!(rows[4].on_ignition, None);
 
-        let half = APP_INFO_LAYOUT.switch_half_width;
         // Toggle "On boot" ON for row 1 (both): y = 60 + 102 + 50 = 212.
         assert_eq!(
-            tap(&mut l, APP_INFO_LAYOUT.boot_switch_x + half + 20, 212, 12),
-            vec![Action::SaveSwitches]
+            tap(&mut l, APP_INFO_LAYOUT.boot_switch.center_x, 212, 12),
+            vec![Action::SaveSettings]
         );
         assert!(l.settings().get(&id("both"), AutostartTrigger::Boot));
         assert!(!l.settings().get(&id("both"), AutostartTrigger::Ignition));
 
         // Toggle "On ignition" ON for row 1 (both): y = 212.
         assert_eq!(
-            tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 212, 13),
-            vec![Action::SaveSwitches]
+            tap(&mut l, APP_INFO_LAYOUT.ignition_switch.center_x, 212, 13),
+            vec![Action::SaveSettings]
         );
         assert!(l.settings().get(&id("both"), AutostartTrigger::Boot));
         assert!(l.settings().get(&id("both"), AutostartTrigger::Ignition));
 
-        // Tapping empty ignition slot on row 2 (boot-only, y = 60 + 204 + 50 = 314) does nothing.
-        assert!(tap(&mut l, APP_INFO_LAYOUT.ignition_switch_x + half + 20, 314, 14).is_empty());
+        // The only switch of row 2 (boot-only, y = 60 + 204 + 50 = 314) has its own place, and a
+        // tap anywhere on it turns it on, the next one off.
+        let only = APP_INFO_LAYOUT.single_switch;
+        for (x, enabled) in [(only.x, true), (only.x + only.width - 1, false)] {
+            assert_eq!(tap(&mut l, x, 314, 14), vec![Action::SaveSettings]);
+            assert_eq!(l.settings().get(&id("boot-only"), AutostartTrigger::Boot), enabled);
+        }
+        assert!(tap(&mut l, only.x - 1, 314, 14).is_empty());
 
         // Second tap on bottom-right corner ("Apps") returns to Grid.
         assert!(tap(&mut l, 700, 400, 15).is_empty());
@@ -1992,14 +2013,14 @@ mod tests {
         tap(&mut l, 700, 400, 11);
 
         // Before any check: offline Revert on row 1 (van-diesel, y = 60 + 102 + 50 = 212) works!
-        let rev_acts = tap(&mut l, 725, 212, 12);
+        let rev_acts = tap(&mut l, 744, 212, 12);
         assert_eq!(rev_acts, vec![Action::StartUpdate(UpdateOp::Revert(id("van-diesel")))]);
         assert!(l.is_update_busy());
 
-        // While busy, tapping "Check for updates" ([531..800, 0..60]) is ignored.
-        assert!(tap(&mut l, 678, 30, 13).is_empty());
+        // While busy, tapping "Check for updates" is ignored.
+        assert!(tap(&mut l, 200, 395, 13).is_empty());
 
-        // Completion emits both ReloadUpdateManifest and ReloadApps.
+        // Completion emits both ReloadUpdateManifests and ReloadApps.
         let done_acts = l.handle(
             Event::UpdatePoll {
                 active: false,
@@ -2012,11 +2033,11 @@ mod tests {
             },
             Duration::from_secs(14),
         );
-        assert_eq!(done_acts, vec![Action::ReloadUpdateManifest, Action::ReloadApps]);
+        assert_eq!(done_acts, vec![Action::ReloadUpdateManifests, Action::ReloadApps]);
         assert!(!l.is_update_busy());
 
         // Now tapping "Check for updates" starts UpdateOp::Check.
-        let check_acts = tap(&mut l, 678, 30, 15);
+        let check_acts = tap(&mut l, 200, 395, 15);
         assert_eq!(check_acts, vec![Action::StartUpdate(UpdateOp::Check)]);
     }
 
@@ -2037,11 +2058,10 @@ mod tests {
         let mut l_v1 = ready_launcher(apps_v1, settings, Memory::default(), true);
         l_v1.handle(Event::Visible(true), Duration::from_secs(10));
         tap(&mut l_v1, 700, 400, 11);
-        let half = APP_INFO_LAYOUT.switch_half_width;
         // Row 0 is Launcher, row 1 is my-app, row 2 is other (y = 60 + 204 + 50 = 314).
         assert_eq!(
-            tap(&mut l_v1, APP_INFO_LAYOUT.boot_switch_x + half + 20, 314, 12),
-            vec![Action::SaveSwitches]
+            tap(&mut l_v1, APP_INFO_LAYOUT.single_switch.center_x, 314, 12),
+            vec![Action::SaveSettings]
         );
         let saved = l_v1.settings().clone();
 
@@ -2517,7 +2537,7 @@ mod tests {
             Event::UpdatePoll {
                 active: true,
                 status: Some(crate::update::status::UpdateStatus {
-                    op: UpdateOp::App(id("stt")),
+                    op: UpdateOp::App { id: id("stt"), channel: Channel::Stable },
                     phase: crate::update::status::UpdatePhase::Downloading,
                     percent: Some(25),
                     message: String::new(),
@@ -2536,7 +2556,7 @@ mod tests {
             Event::UpdatePoll {
                 active: true,
                 status: Some(crate::update::status::UpdateStatus {
-                    op: UpdateOp::App(id("stt")),
+                    op: UpdateOp::App { id: id("stt"), channel: Channel::Stable },
                     phase: crate::update::status::UpdatePhase::Installing,
                     percent: None,
                     message: "Installing".to_owned(),
@@ -2547,13 +2567,13 @@ mod tests {
         let a_during = l.handle(Event::Ignition(Some(true)), Duration::from_secs(16));
         assert!(!a_during.contains(&Action::Start(id("stt"))));
 
-        // Worker finishes -> ReloadApps & ReloadUpdateManifest fire, all unit states become
+        // Worker finishes -> ReloadApps & ReloadUpdateManifests fire, all unit states become
         // unknown, and `Start` is NOT emitted yet on stale states.
         let a_done = l.handle(
             Event::UpdatePoll {
                 active: false,
                 status: Some(crate::update::status::UpdateStatus {
-                    op: UpdateOp::App(id("stt")),
+                    op: UpdateOp::App { id: id("stt"), channel: Channel::Stable },
                     phase: crate::update::status::UpdatePhase::Done,
                     percent: None,
                     message: "Updated.".to_owned(),
@@ -2583,7 +2603,7 @@ mod tests {
             Event::UpdatePoll {
                 active: true,
                 status: Some(crate::update::status::UpdateStatus {
-                    op: UpdateOp::App(id("van-diesel")),
+                    op: UpdateOp::App { id: id("van-diesel"), channel: Channel::Stable },
                     phase: crate::update::status::UpdatePhase::Installing,
                     percent: None,
                     message: String::new(),
@@ -2595,7 +2615,7 @@ mod tests {
             Event::UpdatePoll {
                 active: false,
                 status: Some(crate::update::status::UpdateStatus {
-                    op: UpdateOp::App(id("van-diesel")),
+                    op: UpdateOp::App { id: id("van-diesel"), channel: Channel::Stable },
                     phase: crate::update::status::UpdatePhase::Installing,
                     percent: None,
                     message: String::new(),
@@ -2639,8 +2659,8 @@ mod tests {
 
     fn stop_btn_center(row: &InfoRowView) -> (i32, i32) {
         (
-            APP_INFO_LAYOUT.stop_x + APP_INFO_LAYOUT.stop_width / 2,
-            row.y + APP_INFO_LAYOUT.stop_top_offset + APP_INFO_LAYOUT.stop_height / 2,
+            row.stop_slot().x + row.stop_slot().width / 2,
+            row.y + APP_INFO_LAYOUT.controls_top_offset + APP_INFO_LAYOUT.controls_height / 2,
         )
     }
 
@@ -2673,9 +2693,9 @@ mod tests {
         assert_eq!(rows[0].stop, InfoRowStop::None);
         assert_eq!(rows[1].stop, InfoRowStop::Stop);
         let (sx, sy) = stop_btn_center(&rows[1]);
-        // Bottom edge of the Stop button (y+95, below switch bottom y+87) also hits StopApp.
+        // The bottom edge of the Stop button (y+95) hits StopApp, too.
         assert_eq!(
-            l.page().hit_test(APP_INFO_LAYOUT.stop_x + 5, rows[1].y + 95),
+            l.page().hit_test(APP_INFO_LAYOUT.stop.x + 5, rows[1].y + 95),
             Some(HitTarget::StopApp(id("stopper")))
         );
 
@@ -2984,7 +3004,7 @@ mod tests {
             Event::UpdatePoll {
                 active: true,
                 status: Some(crate::update::status::UpdateStatus {
-                    op: UpdateOp::App(id("app-a")),
+                    op: UpdateOp::App { id: id("app-a"), channel: Channel::Stable },
                     phase: crate::update::status::UpdatePhase::Downloading,
                     percent: Some(40),
                     message: String::new(),
@@ -3419,7 +3439,7 @@ mod tests {
         let poll = |active, phase| Event::UpdatePoll {
             active,
             status: Some(UpdateStatus {
-                op: UpdateOp::App(id("van-diesel")),
+                op: UpdateOp::App { id: id("van-diesel"), channel: Channel::Stable },
                 phase,
                 percent: None,
                 message: String::new(),

@@ -4,12 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nac_draw::{Image, Picture, assert_picture};
+use nac_draw::{Color, Image, Picture, TextStyle, assert_picture};
 use nac_launcher::launcher::{Event, Launcher, Memory, OOM_RESULT_TEXT};
+use nac_launcher::layout::APP_INFO_LAYOUT;
 use nac_launcher::manifest::{AppId, AppKind, AppManifest, AppVersion};
+use nac_launcher::notice;
 use nac_launcher::render::draw_page;
 use nac_launcher::settings::LauncherSettings;
 use nac_launcher::units::{ActiveState, UnitSnapshot};
+use nac_launcher::update::channel::Channel;
 use nac_launcher::update::manifest::{AppPackage, LauncherPackage, UpdateManifest};
 use nac_launcher::update::status::{UpdateOp, UpdatePhase, UpdateStatus};
 
@@ -39,6 +42,8 @@ fn sample_app(
 }
 
 fn open_app_info(launcher: &mut Launcher) {
+    // The pictures don't depend on the version that is being built.
+    launcher.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
     launcher.handle(Event::Visible(true), Duration::from_secs(10));
     launcher.handle(Event::TouchDown { x: 700, y: 400 }, Duration::from_secs(11));
     launcher.handle(Event::TouchUp { x: 700, y: 400 }, Duration::from_secs(11));
@@ -212,85 +217,113 @@ fn site_grid_matches_reference_picture() {
     assert_picture(&picture, workspace.join("site").join("img").join("launcher-grid"));
 }
 
-fn sample_update_manifest() -> UpdateManifest {
-    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
+/// A release with the launcher and the `apps` (`id`, name, version) in it.
+fn release(launcher: &str, apps: &[(&str, &str, &str)]) -> UpdateManifest {
+    let version = |v: &str| AppVersion::parse(v).unwrap();
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
     UpdateManifest {
-        release: "v0.2.0".to_owned(),
+        release: "latest".to_owned(),
         launcher: LauncherPackage {
-            version: AppVersion::parse("0.2.0").unwrap(),
-            file: "nac-launcher-0.2.0.nacb".to_owned(),
-            sha256: hash.clone(),
+            version: version(launcher),
+            file: format!("nac-launcher-{launcher}.nacb"),
+            sha256: sha256.clone(),
         },
-        apps: vec![
-            AppPackage {
-                id: AppId::parse("van-diesel").unwrap(),
-                name: "Van Diesel".to_owned(),
-                version: AppVersion::parse("0.2.0").unwrap(),
-                file: "van-diesel-0.2.0.nacb".to_owned(),
-                sha256: hash.clone(),
-            },
-            AppPackage {
-                id: AppId::parse("light-foot").unwrap(),
-                name: "Light Foot".to_owned(),
-                version: AppVersion::parse("0.2.0").unwrap(),
-                file: "light-foot-0.2.0.nacb".to_owned(),
-                sha256: hash.clone(),
-            },
-            AppPackage {
-                id: AppId::parse("road-notes").unwrap(),
-                name: "Road Notes".to_owned(),
-                version: AppVersion::parse("0.1.0").unwrap(),
-                file: "road-notes-0.1.0.nacb".to_owned(),
-                sha256: hash,
-            },
-        ],
+        apps: apps
+            .iter()
+            .map(|&(id, name, v)| AppPackage {
+                id: AppId::parse(id).unwrap(),
+                name: name.to_owned(),
+                version: version(v),
+                file: format!("{id}-{v}.nacb"),
+                sha256: sha256.clone(),
+            })
+            .collect(),
     }
 }
 
-fn update_test_launcher() -> Launcher {
-    let apps = vec![
-        sample_app("van-diesel", "Van Diesel", "0.2.0", AppKind::Top, false, false),
-        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
-        sample_app("custom-app", "Custom App", "2.3.1", AppKind::Task, true, false),
-    ];
-    let mut launcher = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
-    launcher.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
+/// The state that the mock-ups of `10-release-channel` show: Start/Stop Stopper runs and follows
+/// development, all else is stable, and three apps aren't installed.
+fn channel_launcher(both_switches: bool) -> Launcher {
+    let stopper = AppId::parse("start-stop-stopper").unwrap();
+    let apps = vec![sample_app(
+        "start-stop-stopper",
+        "Start/Stop Stopper",
+        "0.1.0.57",
+        AppKind::Task,
+        both_switches,
+        true,
+    )];
+    let settings = LauncherSettings {
+        on_ignition: BTreeMap::from([(stopper.clone(), true)]),
+        channels: BTreeMap::from([(stopper.clone(), Channel::Development)]),
+        ..LauncherSettings::default()
+    };
+    let mut launcher = Launcher::new(apps, settings, Memory::default(), true);
     launcher.set_update_inventory(
-        BTreeMap::from([(
-            AppId::parse("van-diesel").unwrap(),
-            AppVersion::parse("0.1.0").unwrap(),
-        )]),
-        BTreeSet::from([AppId::parse("van-diesel").unwrap(), AppId::parse("light-foot").unwrap()]),
+        BTreeMap::from([(stopper.clone(), AppVersion::parse("0.1.0.56").unwrap())]),
+        BTreeSet::from([stopper.clone()]),
     );
+    let apps = |v| {
+        [
+            ("drive-in", "Drive-in", v),
+            ("light-foot", "Light Foot", v),
+            ("start-stop-stopper", "Start/Stop Stopper", v),
+            ("van-diesel", "Van Diesel", v),
+        ]
+    };
+    let manifests = BTreeMap::from([
+        (Channel::Stable, release("0.1.0", &apps("0.1.0"))),
+        (Channel::Development, release("0.1.0.58", &apps("0.1.0.58"))),
+    ]);
+    launcher.handle(Event::UpdateManifestsLoaded(manifests), Duration::from_secs(10));
+    set_unit(&mut launcher, "start-stop-stopper", ActiveState::Active);
     open_app_info(&mut launcher);
     launcher
 }
 
-#[test]
-fn app_info_update_states_match_reference_pictures() {
-    let icons = sample_icons();
+fn set_unit(launcher: &mut Launcher, id: &str, state: ActiveState) {
+    launcher.handle(
+        Event::Unit(
+            AppId::parse(id).unwrap(),
+            UnitSnapshot { active_state: state, ..UnitSnapshot::default() },
+        ),
+        Duration::from_secs(10),
+    );
+}
+
+fn tap(launcher: &mut Launcher, x: i32, y: i32) {
+    launcher.handle(Event::TouchDown { x, y }, Duration::from_secs(12));
+    launcher.handle(Event::TouchUp { x, y }, Duration::from_secs(12));
+}
+
+fn assert_page(launcher: &Launcher, golden: &str) {
     let mut picture = Picture::new();
+    draw_page(&launcher.page(), &sample_icons(), &mut picture);
+    assert_picture(&picture, golden_base(golden));
+}
 
-    // 1. Checked manifest with available updates, Up to date + Revert, and Install row.
-    let mut available = update_test_launcher();
-    available.handle(
-        Event::UpdateManifestLoaded(Some(sample_update_manifest())),
-        Duration::from_secs(12),
-    );
-    draw_page(&available.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("app-info-available"));
+#[test]
+fn release_channels_match_the_mockups() {
+    assert_page(&channel_launcher(false), "channels-closed");
+    assert_page(&channel_launcher(true), "channels-both");
 
-    // 2. Active download progress bar on Light Foot (40%).
-    let mut updating = update_test_launcher();
-    updating.handle(
-        Event::UpdateManifestLoaded(Some(sample_update_manifest())),
-        Duration::from_secs(12),
-    );
+    let mut open = channel_launcher(false);
+    tap(&mut open, 500, 111);
+    assert_page(&open, "channels-open");
+
+    let mut bottom = channel_launcher(false);
+    tap(&mut bottom, 500, 315);
+    assert_page(&bottom, "channels-bottom");
+
+    let mut updating = channel_launcher(false);
     updating.handle(
         Event::UpdatePoll {
             active: true,
             status: Some(UpdateStatus {
-                op: UpdateOp::App(AppId::parse("light-foot").unwrap()),
+                op: UpdateOp::App {
+                    id: AppId::parse("start-stop-stopper").unwrap(),
+                    channel: Channel::Development,
+                },
                 phase: UpdatePhase::Downloading,
                 percent: Some(40),
                 message: String::new(),
@@ -298,11 +331,14 @@ fn app_info_update_states_match_reference_pictures() {
         },
         Duration::from_secs(13),
     );
-    draw_page(&updating.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("app-info-update"));
+    assert_page(&updating, "channels-updating");
+}
 
-    // 3. Offline check failure banner in footer with local Revert still active.
-    let mut offline = update_test_launcher();
+#[test]
+fn failed_check_and_stop_states_match_reference_pictures() {
+    // A failed check says so in the place of the row count; the local way back stays.
+    let mut offline = channel_launcher(false);
+    offline.handle(Event::UpdateManifestsLoaded(BTreeMap::new()), Duration::from_secs(12));
     offline.handle(
         Event::UpdatePoll {
             active: false,
@@ -310,127 +346,46 @@ fn app_info_update_states_match_reference_pictures() {
                 op: UpdateOp::Check,
                 phase: UpdatePhase::Error,
                 percent: None,
-                message: "Could not reach update server.".to_owned(),
+                message: "Server not reached".to_owned(),
             }),
         },
         Duration::from_secs(12),
     );
-    draw_page(&offline.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("app-info-offline"));
-}
+    set_unit(&mut offline, "start-stop-stopper", ActiveState::Inactive);
+    assert_page(&offline, "app-info-offline");
 
-fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
+    // "Stopping…" in both widths, and "Stop" in a row without switches.
     let apps = vec![
-        sample_app("van-diesel", "Van Diesel", "0.1.0", AppKind::Top, false, false),
-        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
         sample_app("drive-in", "Drive-in", "0.1.0", AppKind::Window, false, false),
-        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.1.0", AppKind::Task, true, true),
+        sample_app("start-stop-stopper", "Start/Stop Stopper", "0.1.0", AppKind::Task, false, true),
+        sample_app("trip-meter", "Trip Meter", "0.1.0", AppKind::Task, true, true),
     ];
-    let settings = LauncherSettings {
-        on_ignition: BTreeMap::from([(AppId::parse("start-stop-stopper").unwrap(), true)]),
-        ..LauncherSettings::default()
-    };
-    let mut launcher = Launcher::new(apps, settings, Memory::default(), true);
-    launcher.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
-    launcher.set_update_inventory(
-        BTreeMap::from([(
-            AppId::parse("start-stop-stopper").unwrap(),
-            AppVersion::parse("0.0.9").unwrap(),
-        )]),
-        BTreeSet::from([
-            AppId::parse("van-diesel").unwrap(),
-            AppId::parse("light-foot").unwrap(),
-            AppId::parse("drive-in").unwrap(),
-            AppId::parse("start-stop-stopper").unwrap(),
-        ]),
-    );
-    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
-    let manifest = UpdateManifest {
-        release: "v0.2.0".to_owned(),
-        launcher: LauncherPackage {
-            version: AppVersion::parse("0.1.0").unwrap(),
-            file: "nac-launcher-0.1.0.nacb".to_owned(),
-            sha256: hash.clone(),
-        },
-        apps: vec![
-            AppPackage {
-                id: AppId::parse("light-foot").unwrap(),
-                name: "Light Foot".to_owned(),
-                version: AppVersion::parse("0.2.0").unwrap(),
-                file: "light-foot-0.2.0.nacb".to_owned(),
-                sha256: hash.clone(),
-            },
-            AppPackage {
-                id: AppId::parse("drive-in").unwrap(),
-                name: "Drive-in".to_owned(),
-                version: AppVersion::parse("0.1.0").unwrap(),
-                file: "drive-in-0.1.0.nacb".to_owned(),
-                sha256: hash.clone(),
-            },
-            AppPackage {
-                id: AppId::parse("start-stop-stopper").unwrap(),
-                name: "Start/Stop Stopper".to_owned(),
-                version: AppVersion::parse("0.2.0").unwrap(),
-                file: "start-stop-stopper-0.2.0.nacb".to_owned(),
-                sha256: hash,
-            },
-        ],
-    };
-    launcher.handle(Event::UpdateManifestLoaded(Some(manifest)), Duration::from_secs(10));
-    launcher.handle(
-        Event::Unit(
-            AppId::parse("drive-in").unwrap(),
-            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
-        ),
-        Duration::from_secs(10),
-    );
-    launcher.handle(
-        Event::Unit(
-            AppId::parse("start-stop-stopper").unwrap(),
-            UnitSnapshot { active_state: stopper_state, ..UnitSnapshot::default() },
-        ),
-        Duration::from_secs(10),
-    );
-    open_app_info(&mut launcher);
-    // Scroll down two rows (204 px) so Light Foot, Drive-in, and Start/Stop Stopper are visible.
-    launcher.handle(Event::TouchDown { x: 400, y: 320 }, Duration::from_secs(12));
-    launcher.handle(Event::TouchMove { x: 400, y: 116 }, Duration::from_secs(12));
-    launcher.handle(Event::TouchUp { x: 400, y: 116 }, Duration::from_secs(12));
-    launcher
+    let mut stopping = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
+    set_unit(&mut stopping, "drive-in", ActiveState::Active);
+    set_unit(&mut stopping, "start-stop-stopper", ActiveState::Deactivating);
+    set_unit(&mut stopping, "trip-meter", ActiveState::Deactivating);
+    open_app_info(&mut stopping);
+    stopping.handle(Event::TouchDown { x: 400, y: 320 }, Duration::from_secs(12));
+    stopping.handle(Event::TouchMove { x: 400, y: 218 }, Duration::from_secs(12));
+    stopping.handle(Event::TouchUp { x: 400, y: 218 }, Duration::from_secs(12));
+    assert_page(&stopping, "app-info-stopping");
 }
 
 #[test]
-fn app_info_stop_states_match_reference_pictures() {
-    let icons = sample_icons();
-    let mut picture = Picture::new();
-
-    // 1. Running app without switches ("Drive-in") alongside Launcher & Light Foot.
-    let apps = vec![
-        sample_app("light-foot", "Light Foot", "0.1.0", AppKind::Top, false, false),
-        sample_app("drive-in", "Drive-in", "0.1.0", AppKind::Window, false, false),
+fn notices_fit_in_the_place_of_the_row_count() {
+    let style = TextStyle::new(APP_INFO_LAYOUT.notice_font_size, Color::rgb(0));
+    let version = AppVersion::parse("0.1.0.1234").unwrap();
+    let with_values = [
+        notice::updated_to(version),
+        notice::reverted_to(version),
+        notice::server_error(503),
+        notice::no_build_yet(Channel::Stable),
+        notice::no_build_yet(Channel::Development),
     ];
-    let mut running = Launcher::new(apps, LauncherSettings::default(), Memory::default(), true);
-    running.set_launcher_version(AppVersion::parse("0.1.0").unwrap());
-    running.handle(
-        Event::Unit(
-            AppId::parse("drive-in").unwrap(),
-            UnitSnapshot { active_state: ActiveState::Active, ..UnitSnapshot::default() },
-        ),
-        Duration::from_secs(10),
-    );
-    open_app_info(&mut running);
-    draw_page(&running.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("app-info-stop-running"));
-
-    // 2. Fullest row: longest name, version, Stop button, both switches, Update to, and Revert.
-    let full = stop_test_launcher(ActiveState::Active);
-    draw_page(&full.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("app-info-full"));
-
-    // 3. Same view with Start/Stop Stopper in "Stopping…" state.
-    let stopping = stop_test_launcher(ActiveState::Deactivating);
-    draw_page(&stopping.page(), &icons, &mut picture);
-    assert_picture(&picture, golden_base("app-info-stopping"));
+    for text in notice::ALL.iter().copied().chain(with_values.iter().map(String::as_str)) {
+        let width = style.width(text);
+        assert!(width <= APP_INFO_LAYOUT.notice_max_width as f32, "{text}: {width}");
+    }
 }
 
 fn sample_icons() -> BTreeMap<AppId, Image> {

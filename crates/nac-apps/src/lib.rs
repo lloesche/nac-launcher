@@ -108,21 +108,21 @@ impl From<AppId> for String {
     }
 }
 
-/// Semantic version: `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-dev.<N>`.
-///
-/// Dev builds strictly increase with `N` and sort below the corresponding release
-/// (`0.2.0-dev.9 < 0.2.0-dev.10 < 0.2.0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Version of an app or the launcher: `MAJOR.MINOR.PATCH`, with a fourth number in development
+/// builds (`0.1.0.57`), which count up from the release that they follow
+/// (`0.1.0 < 0.1.0.9 < 0.1.0.10 < 0.1.1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AppVersion {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
-    pub dev: Option<u64>,
+    /// Number of a development build.
+    pub build: Option<u64>,
 }
 
 impl AppVersion {
-    /// Parses and validates `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-dev.<N>`.
+    /// Parses and validates `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH.BUILD`.
     pub fn parse(raw: &str) -> Result<Self, &'static str> {
         if raw.is_empty() {
             return Err("version is empty");
@@ -130,22 +130,15 @@ impl AppVersion {
         if raw.len() > MAX_VERSION_LEN {
             return Err("version is too long");
         }
-        let (core, dev) = match raw.split_once('-') {
-            Some((c, rest)) => {
-                let num =
-                    rest.strip_prefix("dev.").ok_or("version suffix must be '-dev.<number>'")?;
-                (c, Some(parse_numeric_part(num)?))
-            }
-            None => (raw, None),
-        };
-        let mut nums = core.split('.');
+        let mut nums = raw.split('.');
         let major = parse_numeric_part(nums.next().ok_or("version missing major")?)?;
         let minor = parse_numeric_part(nums.next().ok_or("version missing minor")?)?;
         let patch = parse_numeric_part(nums.next().ok_or("version missing patch")?)?;
+        let build = nums.next().map(parse_numeric_part).transpose()?;
         if nums.next().is_some() {
-            return Err("version core must have exactly three parts");
+            return Err("version must have three or four parts");
         }
-        Ok(Self { major, minor, patch, dev })
+        Ok(Self { major, minor, patch, build })
     }
 }
 
@@ -159,30 +152,11 @@ fn parse_numeric_part(part: &str) -> Result<u64, &'static str> {
     part.parse::<u64>().map_err(|_| "version number overflow")
 }
 
-impl Ord for AppVersion {
-    fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (self.dev, other.dev) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(&b),
-            })
-    }
-}
-
-impl PartialOrd for AppVersion {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 impl fmt::Display for AppVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
-        if let Some(n) = self.dev {
-            write!(f, "-dev.{n}")?;
+        if let Some(build) = self.build {
+            write!(f, ".{build}")?;
         }
         Ok(())
     }
@@ -1221,23 +1195,44 @@ mod tests {
     }
 
     #[test]
-    fn app_version_supports_semver_and_dev_number_only() {
+    fn app_version_has_three_numbers_and_a_fourth_in_development_builds() {
         let v = |s| AppVersion::parse(s).unwrap();
-        assert!(v("0.1.0") < v("0.2.0-dev.9"));
-        assert!(v("0.2.0-dev.9") < v("0.2.0-dev.10"));
-        assert!(v("0.2.0-dev.57") < v("0.2.0-dev.58"));
-        assert!(v("0.2.0-dev.58") < v("0.2.0"));
+        assert!(v("0.1.0") < v("0.1.0.9"));
+        assert!(v("0.1.0.9") < v("0.1.0.10"));
+        assert!(v("0.1.0.57") < v("0.1.1"));
         assert!(v("0.2.0") < v("0.10.0"));
         assert!(v("0.10.0") < v("1.0.0"));
-        assert_eq!(v("0.2.0-dev.57").to_string(), "0.2.0-dev.57");
+        assert_eq!(v("0.1.0").to_string(), "0.1.0");
+        assert_eq!(v("0.1.0.57").to_string(), "0.1.0.57");
 
-        assert!(AppVersion::parse("").is_err());
-        assert!(AppVersion::parse("0.2").is_err());
-        assert!(AppVersion::parse("0.2.0.1").is_err());
-        assert!(AppVersion::parse("01.2.0").is_err());
-        assert!(AppVersion::parse("0.2.0-alpha.1").is_err());
-        assert!(AppVersion::parse("0.2.0-dev.").is_err());
-        assert!(AppVersion::parse("0.2.0-dev.01").is_err());
+        for bad in [
+            "",
+            "0.2",
+            "0.2.0.",
+            "0.2.0.1.1",
+            "01.2.0",
+            "0.2.0.01",
+            "0.2.0-dev.57",
+            "0.2.0+abc",
+            "0.2.0.-1",
+        ] {
+            assert!(AppVersion::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_release_is_installed_over_a_later_development_build_and_back() {
+        let dir = temp_apps_dir("channels");
+        write_app_folder(&dir, "demo-0.1.0.57.app", "demo", "0.1.0.57");
+        for (next, previous) in [("0.1.0", "0.1.0.57"), ("0.1.0.58", "0.1.0")] {
+            let staged = write_app_folder(&dir, &format!("demo-{next}.stg"), "demo", next);
+            install_staged(&dir, &staged, &mut |_| {}).unwrap();
+            let (res, _) = scan(&dir);
+            assert_eq!(res.apps.len(), 1);
+            assert_eq!(res.apps[0].version.to_string(), next);
+            assert_eq!(res.backups[&res.apps[0].id].to_string(), previous);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

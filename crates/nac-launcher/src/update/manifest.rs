@@ -1,12 +1,14 @@
-//! The update manifest (`update.toml`) of a release: its packages and their SHA-256 checksums.
+//! The update manifest of a release: its packages and their SHA-256 checksums.
+//!
+//! A release carries it as `update.toml`. The project's site has a copy for each release channel.
 
 use std::fmt::Write as _;
 
 use nac_apps::{AppId, AppVersion};
 use serde::{Deserialize, Serialize};
 
-/// Where the newest tagged release's manifest is.
-pub const MANIFEST_URL: &str = "https://nacapps.opensourcery.eu/update.toml";
+/// Where the manifests of the release channels are (`<base>/<channel>.toml`).
+pub const MANIFEST_BASE: &str = "https://nacapps.opensourcery.eu";
 
 /// Base URL of the package files (`<base>/<release>/<file>`).
 pub const RELEASE_DOWNLOAD_BASE: &str =

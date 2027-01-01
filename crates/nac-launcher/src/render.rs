@@ -1,4 +1,4 @@
-//! Renders a [`Page`] (`07-grid` or `08-app-info`) onto a `nac-draw` [`Picture`].
+//! Renders a [`Page`] (the icon grid or `"App info"`) onto a `nac-draw` [`Picture`].
 //!
 //! All coordinates, palette colours, corner radii, and typography come from [`crate::layout`].
 //! Long user-provided app names and status messages are ellipsized using [`TextStyle::width`].
@@ -8,11 +8,13 @@ use std::collections::BTreeMap;
 use nac_draw::{Align, Canvas, Color, Image, Picture, Shape, TextStyle};
 
 use crate::layout::{
-    APP_INFO_LAYOUT, EMPTY_STATE_LAYOUT, GRID_LAYOUT, HeaderTone, InfoRevertView, InfoRowAction,
-    InfoRowStop, InfoRowView, LAYOUT, Page, PageContent, Screen, SwitchView, TileBadge, TileView,
-    palette,
+    APP_INFO_LAYOUT, AppInfoPageView, ChannelMenuView, EMPTY_STATE_LAYOUT, GRID_LAYOUT, HeaderTone,
+    InfoRevertView, InfoRowAction, InfoRowStop, InfoRowView, LAYOUT, Page, PageContent, Rect,
+    Screen, ScreenMetrics, StopSlot, SwitchSlot, SwitchView, TileBadge, TileView, palette,
 };
 use crate::manifest::AppId;
+use crate::settings::AutostartTrigger;
+use crate::update::channel::Channel;
 
 /// Records the `800×425` active launcher page into `picture`.
 pub fn draw_page(page: &Page, icons: &BTreeMap<AppId, Image>, picture: &mut Picture) {
@@ -26,16 +28,14 @@ pub fn draw_page(page: &Page, icons: &BTreeMap<AppId, Image>, picture: &mut Pict
         );
 
         // 2. Scrollable body.
-        let list_top = page.screen().metrics().header_height;
+        let ScreenMetrics { header_height: list_top, list_bottom, .. } = page.screen().metrics();
         match &page.content {
             PageContent::Grid(tiles) => {
                 if tiles.is_empty() {
                     draw_empty_state(canvas);
                 } else {
                     for tile in tiles {
-                        if tile.y + GRID_LAYOUT.row_height <= list_top
-                            || tile.y >= LAYOUT.list_bottom
-                        {
+                        if tile.y + GRID_LAYOUT.row_height <= list_top || tile.y >= list_bottom {
                             continue;
                         }
                         draw_tile(canvas, tile, icons.get(&tile.id));
@@ -43,16 +43,9 @@ pub fn draw_page(page: &Page, icons: &BTreeMap<AppId, Image>, picture: &mut Pict
                 }
             }
             PageContent::AppInfo(info) => {
-                if info.rows.is_empty() {
-                    draw_empty_state(canvas);
-                } else {
-                    for row in &info.rows {
-                        if row.y + APP_INFO_LAYOUT.row_height <= list_top
-                            || row.y >= LAYOUT.list_bottom
-                        {
-                            continue;
-                        }
-                        draw_info_row(canvas, row, info.busy);
+                for row in &info.rows {
+                    if row.y + APP_INFO_LAYOUT.row_height > list_top && row.y < list_bottom {
+                        draw_info_row(canvas, row);
                     }
                 }
             }
@@ -84,6 +77,13 @@ pub fn draw_page(page: &Page, icons: &BTreeMap<AppId, Image>, picture: &mut Pict
                 Color::rgb(palette::BLUE),
             );
         }
+
+        // 6. An open menu over the shaded page.
+        if let PageContent::AppInfo(AppInfoPageView { channel_menu: Some(menu), .. }) =
+            &page.content
+        {
+            draw_channel_menu(canvas, menu);
+        }
     });
 }
 
@@ -111,41 +111,26 @@ fn draw_header(canvas: &mut Canvas, page: &Page) {
             );
         }
         Screen::AppInfo => {
-            // On "App info", warnings appear centered in the footer (matching 08-app-info/safe),
-            // so the header always keeps its title and "On boot" / "On ignition" column headings.
+            // On "App info", warnings take the place of the row count in the footer, so the header
+            // always keeps its title and column headings.
+            let a = APP_INFO_LAYOUT;
             let title_style =
                 TextStyle::new(LAYOUT.header_title_font_size, Color::rgb(palette::BLUE))
                     .on_baseline();
             canvas.text(
                 "App info",
-                (LAYOUT.header_title_x as f32, APP_INFO_LAYOUT.header_title_baseline),
+                (LAYOUT.header_title_x as f32, a.heading_baseline),
                 &title_style,
             );
-            let col_style = TextStyle::new(
-                APP_INFO_LAYOUT.column_header_font_size,
-                Color::rgb(palette::PRIMARY),
-            )
-            .align(Align::Center)
-            .on_baseline();
-            let half = APP_INFO_LAYOUT.switch_half_width;
-            canvas.text(
-                "On boot",
-                (
-                    (APP_INFO_LAYOUT.boot_switch_x + half) as f32,
-                    APP_INFO_LAYOUT.column_header_baseline,
-                ),
-                &col_style,
-            );
-            canvas.text(
-                "On ignition",
-                (
-                    (APP_INFO_LAYOUT.ignition_switch_x + half) as f32,
-                    APP_INFO_LAYOUT.column_header_baseline,
-                ),
-                &col_style,
-            );
-            if let PageContent::AppInfo(info) = &page.content {
-                draw_check_updates_button(canvas, &info.check_label, info.check_enabled);
+            let style = TextStyle::new(a.heading_font_size, Color::rgb(palette::PRIMARY))
+                .align(Align::Center)
+                .on_baseline();
+            for (text, center_x) in [
+                ("Status", a.status.center_x()),
+                ("Release channel", a.channel.center_x()),
+                ("Version", a.version_center_x),
+            ] {
+                canvas.text(text, (center_x as f32, a.heading_baseline), &style);
             }
         }
     }
@@ -153,125 +138,108 @@ fn draw_header(canvas: &mut Canvas, page: &Page) {
 
 fn draw_check_updates_button(canvas: &mut Canvas, label: &str, enabled: bool) {
     let a = APP_INFO_LAYOUT;
-    canvas.fill(
-        Shape::rectangle(
-            (a.check_btn_x as f32, a.check_divider_y as f32),
-            (1.0, a.check_divider_height as f32),
-            0.0,
-        ),
-        Color::rgb(palette::RULE),
-    );
     let col = Color::rgb(if enabled { palette::BLUE } else { palette::SECONDARY });
-    draw_refresh_icon(canvas, a.check_icon_cx, a.check_icon_cy, col);
-    let style = TextStyle::new(a.check_text_font_size, col).align(Align::Center).on_baseline();
-    canvas.text(label, (a.check_text_center_x as f32, a.check_text_baseline), &style);
+    let (cx, cy) = a.check_icon_center;
+    draw_refresh_icon(canvas, cx, cy, col);
+    let style = TextStyle::new(LAYOUT.app_info_font_size, col).on_baseline();
+    canvas.text(label, (a.check_text_x as f32, a.footer_baseline as f32), &style);
 }
 
 fn draw_refresh_icon(canvas: &mut Canvas, cx: f32, cy: f32, col: Color) {
-    let r = 9.0;
-    // Upper and lower circular arcs with small arrowheads.
-    canvas.stroke(Shape::arc((cx, cy), r, 210.0, 120.0), 2.0, col);
-    canvas.stroke(Shape::arc((cx, cy), r, 30.0, 120.0), 2.0, col);
-    canvas.stroke(
-        Shape::line(&[(cx + 4.5, cy - 8.5), (cx + 8.5, cy - 4.5), (cx + 3.5, cy - 4.0)]),
-        2.0,
-        col,
-    );
-    canvas.stroke(
-        Shape::line(&[(cx - 4.5, cy + 8.5), (cx - 8.5, cy + 4.5), (cx - 3.5, cy + 4.0)]),
-        2.0,
-        col,
-    );
+    // Two arcs, each ending in an arrowhead; the lower one is the upper one turned half around.
+    for (from, side) in [(217.0, 1.0), (37.0, -1.0)] {
+        let at = |dx: f32, dy: f32| (cx + side * dx, cy + side * dy);
+        canvas.stroke(Shape::arc((cx, cy), 10.5, from, 128.0), 2.0, col);
+        canvas.stroke(Shape::line(&[at(10.0, -9.0), at(10.0, -2.0), at(3.0, -2.0)]), 2.0, col);
+    }
 }
 
 fn draw_footer(canvas: &mut Canvas, page: &Page) {
-    let footer_h = (LAYOUT.height - LAYOUT.list_bottom) as f32;
-    canvas.fill(
-        Shape::rectangle((0.0, LAYOUT.list_bottom as f32), (LAYOUT.width as f32, footer_h), 0.0),
+    let list_bottom = page.screen().metrics().list_bottom;
+    fill_rect(
+        canvas,
+        Rect { x: 0, y: list_bottom, width: LAYOUT.width, height: LAYOUT.height - list_bottom },
+        0.0,
         Color::rgb(palette::BACKGROUND),
     );
+    let rule = |x, y, width, height| Rect { x, y, width, height };
+    let row_count = page
+        .scrollbar
+        .map(|sb| format!("{}\u{2013}{} of {}", sb.first_visible, sb.last_visible, sb.total));
+    let calm = Color::rgb(palette::SECONDARY);
 
-    match page.screen() {
-        Screen::Grid => {
-            canvas.fill(
-                Shape::rectangle(
-                    (LAYOUT.footer_rule_x as f32, LAYOUT.list_bottom as f32),
-                    (LAYOUT.footer_rule_width as f32, 1.0),
-                    0.0,
-                ),
+    match &page.content {
+        PageContent::Grid(_) => {
+            let g = GRID_LAYOUT;
+            fill_rect(
+                canvas,
+                rule(LAYOUT.footer_rule_x, list_bottom, LAYOUT.footer_rule_width, 1),
+                0.0,
                 Color::rgb(palette::RULE),
             );
-            if let Some(sb) = page.scrollbar {
-                let count =
-                    format!("{}\u{2013}{} of {}", sb.first_visible, sb.last_visible, sb.total);
+            if let Some(count) = row_count {
                 let style =
-                    TextStyle::new(LAYOUT.page_count_font_size, Color::rgb(palette::SECONDARY))
-                        .align(Align::Center)
-                        .on_baseline();
+                    TextStyle::new(g.count_font_size, calm).align(Align::Center).on_baseline();
                 canvas.text(
                     &count,
-                    (LAYOUT.page_count_center_x as f32, LAYOUT.page_count_baseline as f32),
+                    (g.count_center_x as f32, LAYOUT.footer_baseline as f32),
                     &style,
                 );
             }
-
-            // Bottom-right "App info" button ([610, 365, 190, 60]): vertical divider, info icon,
-            // and "App info" label.
-            draw_footer_corner_button(canvas, "App info", draw_info_icon);
+            let divider =
+                rule(LAYOUT.app_info_start_x, g.corner_divider_y, 1, g.corner_divider_height);
+            draw_footer_corner_button(
+                canvas,
+                "App info",
+                divider,
+                LAYOUT.footer_baseline,
+                draw_info_icon,
+            );
         }
-        Screen::AppInfo => {
-            let footer_notice: Option<(&str, u32)> = if page.header_tone != HeaderTone::Normal {
-                Some((page.header_text.as_str(), page.header_tone.color()))
-            } else if let PageContent::AppInfo(info) = &page.content {
-                info.footer_notice.as_ref().map(|n| {
-                    (n.text.as_str(), if n.is_error { palette::AMBER } else { palette::SECONDARY })
-                })
+        PageContent::AppInfo(info) => {
+            let a = APP_INFO_LAYOUT;
+            fill_rect(
+                canvas,
+                rule(a.separator_x, list_bottom, a.separator_width, 1),
+                0.0,
+                Color::rgb(palette::SEPARATOR),
+            );
+            draw_check_updates_button(canvas, &info.check_label, info.check_enabled);
+            let notice = if page.header_tone != HeaderTone::Normal {
+                Some((page.header_text.clone(), Color::rgb(page.header_tone.color())))
+            } else if let Some(notice) = &info.footer_notice {
+                let color = if notice.is_error { Color::rgb(palette::AMBER) } else { calm };
+                Some((notice.text.clone(), color))
             } else {
-                None
+                row_count.map(|count| (count, calm))
             };
-            if let Some((text, color)) = footer_notice {
-                let style = TextStyle::new(LAYOUT.page_count_font_size, Color::rgb(color))
-                    .align(Align::Center)
-                    .on_baseline();
-                let msg = ellipsize(text, &style, 500.0);
-                canvas.text(&msg, (345.0, APP_INFO_LAYOUT.footer_baseline as f32), &style);
-            } else if let Some(sb) = page.scrollbar {
-                let count =
-                    format!("{}\u{2013}{} of {}", sb.first_visible, sb.last_visible, sb.total);
+            if let Some((text, color)) = notice {
                 let style =
-                    TextStyle::new(LAYOUT.page_count_font_size, Color::rgb(palette::SECONDARY))
-                        .align(Align::Center)
-                        .on_baseline();
-                canvas.text(
-                    &count,
-                    (LAYOUT.page_count_center_x as f32, APP_INFO_LAYOUT.footer_baseline as f32),
-                    &style,
-                );
+                    TextStyle::new(a.notice_font_size, color).align(Align::Center).on_baseline();
+                let text = ellipsize(&text, &style, a.notice_max_width as f32);
+                canvas.text(&text, (a.notice_center_x as f32, a.notice_baseline as f32), &style);
             }
-            // Visible way back to the grid in the same [610, 365, 190, 60] corner.
-            draw_footer_corner_button(canvas, "Apps", draw_grid_icon);
+            // Visible way back to the grid in the same corner.
+            let divider =
+                rule(LAYOUT.app_info_start_x, a.corner_divider_y, 1, a.corner_divider_height);
+            draw_footer_corner_button(canvas, "Apps", divider, a.footer_baseline, draw_grid_icon);
         }
     }
 }
 
-fn draw_footer_corner_button(canvas: &mut Canvas, label: &str, draw_icon: fn(&mut Canvas)) {
-    canvas.fill(
-        Shape::rectangle(
-            (LAYOUT.app_info_start_x as f32, LAYOUT.app_info_divider_y as f32),
-            (1.0, LAYOUT.app_info_divider_height as f32),
-            0.0,
-        ),
-        Color::rgb(palette::RULE),
-    );
+fn draw_footer_corner_button(
+    canvas: &mut Canvas,
+    label: &str,
+    divider: Rect,
+    baseline: i32,
+    draw_icon: fn(&mut Canvas),
+) {
+    fill_rect(canvas, divider, 0.0, Color::rgb(palette::RULE));
     draw_icon(canvas);
     let btn_style = TextStyle::new(LAYOUT.app_info_font_size, Color::rgb(palette::SECONDARY))
         .align(Align::Center)
         .on_baseline();
-    canvas.text(
-        label,
-        (LAYOUT.app_info_text_center_x as f32, LAYOUT.app_info_baseline as f32),
-        &btn_style,
-    );
+    canvas.text(label, (LAYOUT.app_info_text_center_x as f32, baseline as f32), &btn_style);
 }
 
 fn draw_info_icon(canvas: &mut Canvas) {
@@ -412,285 +380,303 @@ fn draw_tile_badge(canvas: &mut Canvas, tile_cx: f32, tile_y: i32, badge: TileBa
     }
 }
 
-fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView, busy: bool) {
-    let y = row.y as f32;
-    let max_w = APP_INFO_LAYOUT.text_max_width as f32;
+fn draw_info_row(canvas: &mut Canvas, row: &InfoRowView) {
+    let a = APP_INFO_LAYOUT;
+    let middle = (row.y + a.middle_baseline_offset) as f32;
 
-    let name_style =
-        TextStyle::new(APP_INFO_LAYOUT.name_font_size, Color::rgb(palette::PRIMARY)).on_baseline();
-    let name = ellipsize(&row.name, &name_style, max_w);
-    canvas.text(
-        &name,
-        (APP_INFO_LAYOUT.text_x as f32, y + APP_INFO_LAYOUT.name_baseline_offset as f32),
-        &name_style,
-    );
+    let has_controls =
+        row.stop != InfoRowStop::None || row.on_boot.is_some() || row.on_ignition.is_some();
+    let name_baseline =
+        if has_controls { (row.y + a.name_upper_baseline_offset) as f32 } else { middle };
+    let name_style = TextStyle::new(a.name_font_size, Color::rgb(palette::PRIMARY)).on_baseline();
+    let name = ellipsize(&row.name, &name_style, a.name_max_width as f32);
+    canvas.text(&name, (a.name_x as f32, name_baseline), &name_style);
 
-    let ver_style =
-        TextStyle::new(APP_INFO_LAYOUT.version_font_size, Color::rgb(palette::SECONDARY))
-            .on_baseline();
-    let ver = ellipsize(&row.version, &ver_style, APP_INFO_LAYOUT.version_max_width as f32);
-    canvas.text(
-        &ver,
-        (APP_INFO_LAYOUT.text_x as f32, y + APP_INFO_LAYOUT.version_baseline_offset as f32),
-        &ver_style,
-    );
-
-    draw_stop_control(canvas, y, row.stop);
-
-    if let Some(sw) = row.on_boot {
-        draw_switch_pair(canvas, y, APP_INFO_LAYOUT.boot_switch_x, sw);
-    }
-    if let Some(sw) = row.on_ignition {
-        draw_switch_pair(canvas, y, APP_INFO_LAYOUT.ignition_switch_x, sw);
+    draw_stop_control(canvas, row.y, row.stop, row.stop_slot());
+    for (trigger, view, slot) in row.switches() {
+        draw_switch(canvas, row.y, trigger, view, slot);
     }
 
-    // Subtle vertical divider separating switches from the right-hand update/revert columns.
-    canvas.fill(
-        Shape::rectangle(
-            (
-                APP_INFO_LAYOUT.action_divider_x as f32,
-                y + APP_INFO_LAYOUT.action_divider_y_offset as f32,
-            ),
-            (1.0, APP_INFO_LAYOUT.action_divider_height as f32),
-            0.0,
-        ),
-        Color::rgb(palette::RULE),
-    );
+    let divider =
+        Rect { x: a.divider_x, y: a.divider_y_offset, width: 1, height: a.divider_height };
+    fill_rect(canvas, divider.down(row.y), 0.0, Color::rgb(palette::RULE));
+    draw_row_status(canvas, row);
 
-    draw_info_row_actions(canvas, y, &row.action, row.action_enabled, row.revert.as_ref(), busy);
+    let tone = if row.channel_enabled() { ChannelTone::Closed } else { ChannelTone::Locked };
+    draw_channel_field(canvas, row.y, row.channel, tone);
 
-    let sep_y = (row.y + APP_INFO_LAYOUT.row_height - 1).min(APP_INFO_LAYOUT.separator_max_y);
-    canvas.fill(
-        Shape::rectangle(
-            (APP_INFO_LAYOUT.separator_x as f32, sep_y as f32),
-            (APP_INFO_LAYOUT.separator_width as f32, 1.0),
-            0.0,
-        ),
-        Color::rgb(palette::SEPARATOR),
-    );
+    let version_style = TextStyle::new(a.version_font_size, Color::rgb(palette::PRIMARY))
+        .align(Align::Center)
+        .on_baseline();
+    let version = ellipsize(&row.version, &version_style, a.version_max_width as f32);
+    canvas.text(&version, (a.version_center_x as f32, middle), &version_style);
+    if let Some(revert) = &row.revert {
+        draw_revert(canvas, row.y, revert);
+    }
+
+    let separator =
+        Rect { x: a.separator_x, y: row.y + a.row_height - 1, width: a.separator_width, height: 1 };
+    fill_rect(canvas, separator, 0.0, Color::rgb(palette::SEPARATOR));
 }
 
-fn draw_stop_control(canvas: &mut Canvas, row_y: f32, stop: InfoRowStop) {
+fn draw_stop_control(canvas: &mut Canvas, row_y: i32, stop: InfoRowStop, slot: StopSlot) {
     let a = APP_INFO_LAYOUT;
+    let button = Rect {
+        x: slot.x,
+        y: row_y + a.controls_top_offset,
+        width: slot.width,
+        height: a.controls_height,
+    };
+    let baseline = (row_y + a.stop_baseline_offset) as f32;
     match stop {
         InfoRowStop::None => {}
         InfoRowStop::Stop => {
-            canvas.fill(
-                Shape::rectangle(
-                    (a.stop_x as f32, row_y + a.stop_top_offset as f32),
-                    (a.stop_width as f32, a.stop_height as f32),
-                    a.stop_radius,
-                ),
-                Color::rgb(palette::STOP_BG),
-            );
             let cyan = Color::rgb(palette::BLUE);
-            canvas.fill(
-                Shape::rectangle(
-                    (a.stop_icon_x as f32, row_y + a.stop_icon_y_offset as f32),
-                    (a.stop_icon_size as f32, a.stop_icon_size as f32),
-                    a.stop_icon_radius,
-                ),
-                cyan,
-            );
-            let style =
-                TextStyle::new(a.stop_label_font_size, cyan).align(Align::Center).on_baseline();
-            canvas.text(
-                "Stop",
-                (a.stop_label_center_x as f32, row_y + a.stop_label_baseline_offset as f32),
-                &style,
-            );
+            fill_rect(canvas, button, a.stop_radius, Color::rgb(palette::STOP_BG));
+            let icon = Rect {
+                x: slot.icon_x,
+                y: row_y + a.stop_icon_top_offset,
+                width: a.stop_icon_size,
+                height: a.stop_icon_size,
+            };
+            fill_rect(canvas, icon, a.stop_icon_radius, cyan);
+            let style = TextStyle::new(a.stop_font_size, cyan).align(Align::Center).on_baseline();
+            canvas.text("Stop", (slot.label_center_x as f32, baseline), &style);
         }
         InfoRowStop::Stopping => {
-            let style = TextStyle::new(a.stopping_font_size, Color::rgb(palette::SECONDARY))
-                .align(Align::Center)
-                .on_baseline();
+            let label = "Stopping\u{2026}";
+            let style = |size| {
+                TextStyle::new(size, Color::rgb(palette::SECONDARY))
+                    .align(Align::Center)
+                    .on_baseline()
+            };
+            let natural = style(a.stopping_font_size).width(label);
+            let fit = (slot.width as f32 / natural).min(1.0);
             canvas.text(
-                "Stopping\u{2026}",
-                (a.stopping_center_x as f32, row_y + a.stopping_baseline_offset as f32),
-                &style,
+                label,
+                (button.center_x() as f32, baseline),
+                &style(a.stopping_font_size * fit),
             );
         }
     }
 }
 
-fn draw_info_row_actions(
+fn draw_switch(
     canvas: &mut Canvas,
-    row_y: f32,
-    action: &InfoRowAction,
-    action_enabled: bool,
-    revert: Option<&InfoRevertView>,
-    busy: bool,
+    row_y: i32,
+    trigger: AutostartTrigger,
+    view: SwitchView,
+    slot: SwitchSlot,
 ) {
     let a = APP_INFO_LAYOUT;
-    match action {
+    let label = match trigger {
+        AutostartTrigger::Boot => "On boot",
+        AutostartTrigger::Ignition => "On ignition",
+    };
+    let (enabled, label_color, track, knob) = match view {
+        SwitchView::Active { enabled: true } => {
+            (true, palette::PRIMARY, palette::BLUE, palette::BACKGROUND)
+        }
+        SwitchView::Active { enabled: false } => {
+            (false, palette::PRIMARY, palette::RULE, palette::SECONDARY)
+        }
+        // Safe mode: the saved choice stays visible in muted colours.
+        SwitchView::Disabled { enabled: true } => {
+            (true, palette::MUTED_LABEL, palette::MUTED_LINE, palette::BACKGROUND)
+        }
+        SwitchView::Disabled { enabled: false } => {
+            (false, palette::MUTED_LABEL, palette::RULE, palette::MUTED_LABEL)
+        }
+    };
+    let style = TextStyle::new(slot.label_font_size, Color::rgb(label_color))
+        .align(Align::Center)
+        .on_baseline();
+    let baseline = (row_y + a.switch_label_baseline_offset) as f32;
+    canvas.text(label, (slot.center_x as f32, baseline), &style);
+
+    let center_y = row_y + a.switch_center_offset;
+    let track_rect = Rect {
+        x: slot.center_x - a.switch_track_width / 2,
+        y: center_y - a.switch_track_height / 2,
+        width: a.switch_track_width,
+        height: a.switch_track_height,
+    };
+    fill_rect(canvas, track_rect, a.switch_track_height as f32 / 2.0, Color::rgb(track));
+    let dx = if enabled { a.switch_knob_dx } else { -a.switch_knob_dx };
+    canvas.fill(
+        Shape::circle(((slot.center_x + dx) as f32, center_y as f32), a.switch_knob_radius),
+        Color::rgb(knob),
+    );
+}
+
+/// Draws the `"Status"` cell. Its button is grey while another operation runs.
+fn draw_row_status(canvas: &mut Canvas, row: &InfoRowView) {
+    let a = APP_INFO_LAYOUT;
+    let cell = a.status.down(row.y);
+    let text = |canvas: &mut Canvas, text: &str, size: f32, baseline: i32, color: u32| {
+        let style = TextStyle::new(size, Color::rgb(color)).align(Align::Center).on_baseline();
+        let text = ellipsize(text, &style, cell.width as f32);
+        canvas.text(&text, (cell.center_x() as f32, (row.y + baseline) as f32), &style);
+    };
+    let button = Color::rgb(palette::HEADER_BG);
+    let (label_color, version_color) = if row.action_enabled {
+        (palette::BLUE, palette::PRIMARY)
+    } else {
+        (palette::SECONDARY, palette::SECONDARY)
+    };
+    match &row.action {
         InfoRowAction::Blank => {}
         InfoRowAction::UpToDate => {
-            let col = Color::rgb(if busy { palette::MUTED_LABEL } else { palette::SECONDARY });
-            let style = TextStyle::new(20.0, col).align(Align::Center).on_baseline();
-            canvas.text("Up to date", (a.action_center_x as f32, row_y + 58.0), &style);
+            let (size, baseline) = (a.status_font_size, a.middle_baseline_offset);
+            text(canvas, "Up to date", size, baseline, palette::SECONDARY);
         }
-        InfoRowAction::UpdateTo(ver) => {
-            draw_action_button_bg(canvas, row_y, action_enabled);
-            let alpha = if action_enabled { 1.0 } else { 0.45 };
-            let top_style = TextStyle::new(21.0, Color::rgb(palette::BLUE).alpha(alpha))
-                .align(Align::Center)
-                .on_baseline();
-            let ver_style = TextStyle::new(20.0, Color::rgb(palette::PRIMARY).alpha(alpha))
-                .align(Align::Center)
-                .on_baseline();
-            canvas.text("Update to", (a.action_center_x as f32, row_y + 45.0), &top_style);
-            let trimmed = ellipsize(ver, &ver_style, (a.action_width - 12) as f32);
-            canvas.text(&trimmed, (a.action_center_x as f32, row_y + 72.0), &ver_style);
+        InfoRowAction::Update(version) => {
+            fill_rect(canvas, cell, a.cell_radius, button);
+            let (size, baseline) = (a.action_font_size, a.action_baseline_offset);
+            text(canvas, "Update", size, baseline, label_color);
+            let (size, baseline) = (a.action_version_font_size, a.action_version_baseline_offset);
+            text(canvas, version, size, baseline, version_color);
         }
         InfoRowAction::Install => {
-            draw_action_button_bg(canvas, row_y, action_enabled);
-            let alpha = if action_enabled { 1.0 } else { 0.45 };
-            let style = TextStyle::new(22.0, Color::rgb(palette::BLUE).alpha(alpha))
-                .align(Align::Center)
-                .on_baseline();
-            canvas.text("Install", (a.action_center_x as f32, row_y + 59.0), &style);
+            fill_rect(canvas, cell, a.cell_radius, button);
+            text(canvas, "Install", a.action_font_size, a.middle_baseline_offset, label_color);
         }
-        InfoRowAction::Progress { label, percent } => {
-            let lbl_style =
-                TextStyle::new(20.0, Color::rgb(palette::BLUE)).align(Align::Left).on_baseline();
-            let base_y = row_y + a.progress_label_baseline_offset as f32;
-            canvas.text(label, (a.progress_x as f32, base_y), &lbl_style);
-            if let Some(pct) = *percent {
-                let pct_style = TextStyle::new(20.0, Color::rgb(palette::PRIMARY))
-                    .align(Align::Right)
-                    .on_baseline();
-                canvas.text(
-                    &format!("{}%", pct.min(100)),
-                    (a.progress_pct_x as f32, base_y),
-                    &pct_style,
-                );
-
-                let bar_y = row_y + a.progress_bar_y_offset as f32;
-                let bar_w = a.progress_width as f32;
-                let bar_h = a.progress_bar_height as f32;
-                canvas.fill(
-                    Shape::rectangle(
-                        (a.progress_x as f32, bar_y),
-                        (bar_w, bar_h),
-                        a.progress_bar_radius,
-                    ),
-                    Color::rgb(palette::RULE),
-                );
-                let fill_w = (bar_w * (pct.min(100) as f32) / 100.0).max(0.0);
-                if fill_w > 0.0 {
-                    canvas.fill(
-                        Shape::rectangle(
-                            (a.progress_x as f32, bar_y),
-                            (fill_w, bar_h),
-                            a.progress_bar_radius,
-                        ),
-                        Color::rgb(palette::BLUE),
-                    );
-                }
+        InfoRowAction::Progress { label, percent: None } => {
+            let size = a.progress_label_font_size;
+            text(canvas, label, size, a.middle_baseline_offset, palette::BLUE);
+        }
+        InfoRowAction::Progress { label, percent: Some(percent) } => {
+            let percent = i32::from(*percent).min(100);
+            let (size, baseline) = (a.progress_label_font_size, a.action_baseline_offset);
+            text(canvas, label, size, baseline, palette::BLUE);
+            let (size, baseline) = (a.action_version_font_size, a.progress_percent_baseline_offset);
+            text(canvas, &format!("{percent}%"), size, baseline, palette::PRIMARY);
+            let track = a.progress_bar.down(row.y);
+            let done = Rect { width: track.width * percent / 100, ..track };
+            let radius = track.height as f32 / 2.0;
+            fill_rect(canvas, track, radius, Color::rgb(palette::RULE));
+            if done.width > 0 {
+                fill_rect(canvas, done, radius, Color::rgb(palette::BLUE));
             }
-            return;
         }
-    }
-
-    if let Some(rev) = revert {
-        let col = if rev.enabled {
-            Color::rgb(palette::SECONDARY)
-        } else {
-            Color::rgb(palette::MUTED_LABEL)
-        };
-        draw_revert_icon(
-            canvas,
-            a.revert_center_x as f32,
-            row_y + a.revert_icon_y_offset as f32,
-            col,
-        );
-        let style = TextStyle::new(20.0, col).align(Align::Center).on_baseline();
-        let trimmed = ellipsize(&rev.version, &style, (a.revert_width - 8) as f32);
-        canvas.text(
-            &trimmed,
-            (a.revert_center_x as f32, row_y + a.revert_version_baseline_offset as f32),
-            &style,
-        );
     }
 }
 
-fn draw_action_button_bg(canvas: &mut Canvas, row_y: f32, enabled: bool) {
+/// How a release channel field looks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelTone {
+    Closed,
+    /// Its menu is open.
+    Open,
+    /// The row's app is being exchanged.
+    Locked,
+}
+
+fn draw_channel_field(canvas: &mut Canvas, row_y: i32, channel: Channel, tone: ChannelTone) {
     let a = APP_INFO_LAYOUT;
-    let bg = Color::rgb(palette::HEADER_BG).alpha(if enabled { 1.0 } else { 0.5 });
+    let (background, text_color) = match tone {
+        ChannelTone::Closed => (palette::HEADER_BG, palette::PRIMARY),
+        ChannelTone::Open => (palette::OPEN_BG, palette::PRIMARY),
+        ChannelTone::Locked => (palette::LOCKED_BG, palette::SECONDARY),
+    };
+    fill_rect(canvas, a.channel.down(row_y), a.channel_radius, Color::rgb(background));
+    let style = TextStyle::new(a.channel_font_size, Color::rgb(text_color)).on_baseline();
+    canvas.text(
+        channel.label(),
+        (a.channel_text_x as f32, (row_y + a.middle_baseline_offset) as f32),
+        &style,
+    );
+    // The arrow points to where the menu goes: down to open, up to close.
+    let dy = match tone {
+        ChannelTone::Closed => 3.5,
+        ChannelTone::Open => -3.5,
+        ChannelTone::Locked => return,
+    };
+    let cx = a.channel_arrow_center_x as f32;
+    let cy = (row_y + a.channel_arrow_center_offset) as f32;
+    canvas.stroke(
+        Shape::line(&[(cx - 7.0, cy - dy), (cx, cy + dy), (cx + 7.0, cy - dy)]),
+        2.5,
+        Color::rgb(palette::BLUE),
+    );
+}
+
+/// Shades the page and draws the field and the menu of the row that is being changed.
+fn draw_channel_menu(canvas: &mut Canvas, menu: &ChannelMenuView) {
+    let a = APP_INFO_LAYOUT;
+    let page = Rect { x: 0, y: 0, width: LAYOUT.width, height: LAYOUT.height };
+    let shade = Color::rgb(palette::MENU_SHADE);
+    fill_rect(canvas, page, 0.0, shade.alpha(a.menu_shade_alpha));
+    draw_channel_field(canvas, menu.row_y, menu.current, ChannelTone::Open);
+
+    let frame = menu.frame();
+    let border = a.menu_border;
+    let margin_radius = a.menu_radius + a.menu_margin as f32;
+    let margin_color = Color::rgb(palette::MENU_MARGIN);
+    fill_rect(canvas, frame.grown(a.menu_margin), margin_radius, margin_color);
+    fill_rect(canvas, frame, a.menu_radius, Color::rgb(palette::BLUE));
+    let inner_radius = a.menu_radius - border as f32;
+    fill_rect(canvas, frame.grown(-border), inner_radius, Color::rgb(palette::MENU_BG));
+
+    for (channel, top) in menu.items() {
+        if top > frame.y {
+            let rule = Rect {
+                x: frame.x + a.menu_rule_inset,
+                y: top,
+                width: frame.width - 2 * a.menu_rule_inset,
+                height: 1,
+            };
+            fill_rect(canvas, rule, 0.0, Color::rgb(palette::MENU_RULE));
+        }
+        let is_current = channel == menu.current;
+        let color = Color::rgb(if is_current { palette::BLUE } else { palette::PRIMARY });
+        let style = TextStyle::new(a.channel_font_size, color).on_baseline();
+        let baseline = (top + a.menu_baseline_offset) as f32;
+        canvas.text(channel.label(), (a.channel_text_x as f32, baseline), &style);
+        if is_current {
+            let cx = a.menu_check_center_x as f32;
+            let cy = (top + a.menu_item_height / 2) as f32;
+            canvas.stroke(
+                Shape::line(&[(cx - 9.0, cy), (cx - 3.0, cy + 6.0), (cx + 9.0, cy - 7.0)]),
+                2.5,
+                color,
+            );
+        }
+    }
+}
+
+fn draw_revert(canvas: &mut Canvas, row_y: i32, revert: &InfoRevertView) {
+    let a = APP_INFO_LAYOUT;
+    let cell = a.revert.down(row_y);
+    let col = Color::rgb(if revert.enabled { palette::SECONDARY } else { palette::MUTED_LABEL });
+    let cx = cell.center_x() as f32;
+    draw_revert_icon(canvas, cx, (row_y + a.revert_icon_center_offset) as f32, col);
+    let style = TextStyle::new(a.revert_version_font_size, col).align(Align::Center).on_baseline();
+    let version = ellipsize(&revert.version, &style, cell.width as f32);
+    canvas.text(&version, (cx, (row_y + a.revert_version_baseline_offset) as f32), &style);
+}
+
+fn fill_rect(canvas: &mut Canvas, rect: Rect, corner: f32, color: Color) {
     canvas.fill(
         Shape::rectangle(
-            (a.action_x as f32, row_y + a.action_top_offset as f32),
-            (a.action_width as f32, a.action_height as f32),
-            a.action_radius,
+            (rect.x as f32, rect.y as f32),
+            (rect.width as f32, rect.height as f32),
+            corner,
         ),
-        bg,
+        color,
     );
 }
 
 fn draw_revert_icon(canvas: &mut Canvas, cx: f32, cy: f32, col: Color) {
-    // Curved undo arrow matching 08-app-info.
+    let (bend_x, r) = (cx + 6.0, 7.0);
+    let left = cx - 11.0;
+    canvas.stroke(Shape::line(&[(left, cy - r), (bend_x, cy - r)]), 2.5, col);
+    canvas.stroke(Shape::arc((bend_x, cy), r, 270.0, 180.0), 2.5, col);
+    canvas.stroke(Shape::line(&[(bend_x, cy + r), (cx - 3.0, cy + r)]), 2.5, col);
     canvas.stroke(
-        Shape::line(&[
-            (cx - 8.0, cy - 3.0),
-            (cx + 3.0, cy - 3.0),
-            (cx + 7.5, cy - 0.5),
-            (cx + 8.0, cy + 3.0),
-            (cx + 6.0, cy + 6.5),
-            (cx + 2.0, cy + 8.0),
-            (cx - 4.0, cy + 8.0),
-        ]),
-        2.0,
+        Shape::line(&[(left + 7.0, cy - 2.0 * r), (left, cy - r), (left + 7.0, cy)]),
+        2.5,
         col,
-    );
-    canvas.stroke(
-        Shape::line(&[(cx - 3.5, cy - 8.0), (cx - 8.5, cy - 3.0), (cx - 3.5, cy + 2.0)]),
-        2.0,
-        col,
-    );
-}
-
-fn draw_switch_pair(canvas: &mut Canvas, row_y: f32, switch_x: i32, switch: SwitchView) {
-    let half = APP_INFO_LAYOUT.switch_half_width;
-    let on_start_x = switch_x + half;
-    let label_y = row_y + APP_INFO_LAYOUT.switch_label_baseline_offset as f32;
-    let line_y = row_y + APP_INFO_LAYOUT.switch_underline_y_offset as f32;
-    let w = half as f32;
-    let active_h = APP_INFO_LAYOUT.switch_active_height as f32;
-    let inactive_h = APP_INFO_LAYOUT.switch_inactive_height as f32;
-
-    let (enabled, muted) = match switch {
-        SwitchView::Active { enabled } => (enabled, false),
-        SwitchView::Disabled { enabled } => (enabled, true),
-    };
-    let (active_label, inactive_label, active_line, inactive_line) = if muted {
-        (palette::PRIMARY, palette::MUTED_LABEL, palette::MUTED_LABEL, palette::MUTED_LINE)
-    } else {
-        (palette::PRIMARY, palette::SECONDARY, palette::BLUE, palette::BLUE)
-    };
-    let (off_label_col, on_label_col, off_line_col, on_line_col, off_h, on_h) = if enabled {
-        (inactive_label, active_label, inactive_line, active_line, inactive_h, active_h)
-    } else {
-        (active_label, inactive_label, active_line, inactive_line, active_h, inactive_h)
-    };
-
-    let off_style =
-        TextStyle::new(APP_INFO_LAYOUT.switch_label_font_size, Color::rgb(off_label_col))
-            .align(Align::Center)
-            .on_baseline();
-    canvas.text("OFF", ((switch_x + half / 2) as f32, label_y), &off_style);
-
-    let on_style = TextStyle::new(APP_INFO_LAYOUT.switch_label_font_size, Color::rgb(on_label_col))
-        .align(Align::Center)
-        .on_baseline();
-    canvas.text("ON", ((on_start_x + half / 2) as f32, label_y), &on_style);
-
-    canvas.fill(
-        Shape::rectangle((switch_x as f32, line_y), (w, off_h), 0.0),
-        Color::rgb(off_line_col),
-    );
-    canvas.fill(
-        Shape::rectangle((on_start_x as f32, line_y), (w, on_h), 0.0),
-        Color::rgb(on_line_col),
     );
 }
 

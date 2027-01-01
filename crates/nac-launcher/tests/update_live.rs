@@ -6,13 +6,13 @@
 //! production builds) and the `test_update_server` example binary.
 //!
 //! Verifies:
-//! 1. `nac-update@check.service` fetches `update.toml` over TLS.
-//! 2. `nac-update@app-demo.service` stops the running `nac-app-demo.service` (0.1.0), installs
+//! 1. `nac-update@check.service` fetches `stable.toml` and `development.toml` over TLS.
+//! 2. `nac-update@app-stable-demo.service` stops the running `nac-app-demo.service` (0.1.0), installs
 //!    `demo-0.2.0.app` with `demo-0.1.0.bak`, rewrites its unit file, and restarts it (0.2.0).
 //! 3. With the server stopped (offline), `nac-update@revert-demo.service` stops 0.2.0, swaps back
 //!    to `demo-0.1.0.app`, and restarts 0.1.0.
 //! 4. A truncated `.nacb` download fails cleanly without touching the live app or leaving `.stg`.
-//! 5. A package with another checksum than in `update.toml` is not installed.
+//! 5. A package with another checksum than in `stable.toml` is not installed.
 //! 6. `SIGKILL` of the worker mid-download leaves a non-terminal status while releasing the lock,
 //!    and a subsequent `nac-update@check.service` recovers cleanly.
 //!
@@ -123,7 +123,7 @@ fn live_app_update_revert_and_failure_modes_on_unit() {
     let cert_der = tls_cert.der().to_vec();
     let key_der = tls_key.serialize_der();
 
-    // 2. Build valid demo-0.2.0.nacb (with a real ARM32 ELF `demo` binary) and update.toml.
+    // 2. Build valid demo-0.2.0.nacb (with a real ARM32 ELF `demo` binary) and stable.toml.
     let app_toml_v2 = b"id = \"demo\"\nversion = \"0.2.0\"\nname = \"Demo\"\nprogram = \"demo\"\nkind = \"task\"\non_boot = true\non_ignition = false\n";
     let demo_v2_nacb = encode_nacb(&[
         ("app.toml", 0o644, app_toml_v2),
@@ -212,11 +212,11 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
         .expect("upload key.der");
     unit.put_bytes(
         manifest.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
-    .expect("upload update.toml");
+    .expect("upload stable.toml");
     unit.put_bytes(
         &demo_v2_nacb,
         "/tmp/update-srv/releases/download/v0.2.0/demo-0.2.0.nacb",
@@ -226,7 +226,7 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     .expect("upload demo-0.2.0.nacb");
 
     let override_toml = format!(
-        "manifest_url = \"https://127.0.0.1:{SERVER_PORT}/update.toml\"\n\
+        "manifest_base = \"https://127.0.0.1:{SERVER_PORT}\"\n\
          release_download_base = \"https://127.0.0.1:{SERVER_PORT}/releases/download\"\n\
          ca_der_path = \"/tmp/update-cert.der\"\n"
     );
@@ -255,12 +255,12 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     let st = read_unit_status(&unit);
     assert_eq!(st.phase, UpdatePhase::Done, "check failed: {st:?}");
     let cached = unit
-        .exec("test -f /run/nac-launcher/update-manifest.toml", Duration::from_secs(10))
+        .exec("test -f /run/nac-launcher/update-stable.toml", Duration::from_secs(10))
         .expect("check cached manifest");
-    assert_eq!(cached.exit_code, 0, "cached update-manifest.toml missing");
+    assert_eq!(cached.exit_code, 0, "cached update-stable.toml missing");
 
     // --- Scenario 2: Update running app 0.1.0 -> 0.2.0 ---
-    run_update_unit(&unit, "app-demo");
+    run_update_unit(&unit, "app-stable-demo");
     let st = read_unit_status(&unit);
     assert_eq!(st.phase, UpdatePhase::Done, "app update failed: {st:?}");
     let v2_running = unit
@@ -326,7 +326,7 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
 
     // --- Scenario 4: Broken (truncated) download ---
     let _ = unit.exec("touch /tmp/update-srv/.truncate", Duration::from_secs(10));
-    run_update_unit(&unit, "app-demo");
+    run_update_unit(&unit, "app-stable-demo");
     let st = read_unit_status(&unit);
     assert_eq!(st.phase, UpdatePhase::Error, "truncated download must fail: {st:?}");
     assert!(
@@ -345,30 +345,30 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     let wrong_sum = manifest.replace(&v2_sha, &"00".repeat(32));
     unit.put_bytes(
         wrong_sum.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
-    .expect("upload update.toml with a wrong checksum");
+    .expect("upload stable.toml with a wrong checksum");
     run_update_unit(&unit, "check");
-    run_update_unit(&unit, "app-demo");
+    run_update_unit(&unit, "app-stable-demo");
     let st = read_unit_status(&unit);
     assert_eq!(st.phase, UpdatePhase::Error, "wrong checksum must fail: {st:?}");
-    assert_eq!(st.message, "Download checksum mismatch; nothing was changed.");
+    assert_eq!(st.message, "Wrong checksum");
 
     // --- Scenario 6: Worker killed (SIGKILL) in the middle ---
     unit.put_bytes(
         manifest.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
-    .expect("restore valid update.toml");
+    .expect("restore valid stable.toml");
     let _ = unit.exec("touch /tmp/update-srv/.stall", Duration::from_secs(10));
     let _ = unit.exec(
         "rm -f /run/nac-launcher/update-status.toml; \
-         systemctl reset-failed nac-update@app-demo.service 2>/dev/null || true; \
-         systemctl start --no-block nac-update@app-demo.service",
+         systemctl reset-failed nac-update@app-stable-demo.service 2>/dev/null || true; \
+         systemctl start --no-block nac-update@app-stable-demo.service",
         Duration::from_secs(15),
     );
 
@@ -385,11 +385,11 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     .expect("wait for worker to enter downloading phase");
 
     // Kill the worker hard with SIGKILL.
-    let _ =
-        unit.exec("systemctl kill -s KILL nac-update@app-demo.service", Duration::from_secs(15));
+    let _ = unit
+        .exec("systemctl kill -s KILL nac-update@app-stable-demo.service", Duration::from_secs(15));
     unit.wait_until(Duration::from_secs(20), Duration::from_millis(500), |u| {
         let out = u.exec(
-            "systemctl is-active nac-update@app-demo.service || true",
+            "systemctl is-active nac-update@app-stable-demo.service || true",
             Duration::from_secs(5),
         )?;
         let state = out.stdout.trim();
@@ -412,17 +412,13 @@ printf '[on_boot]\ndemo = true\n' >/mnt/mmc_ovip_rw/settings/launcher.toml"#,
     let st_after = read_unit_status(&unit);
     assert_eq!(st_after.phase, UpdatePhase::Done, "recovery after SIGKILL failed: {st_after:?}");
 
-    // --- Scenario 7: Real Let's Encrypt TLS check against https://nacapps.opensourcery.eu/update.toml ---
+    // --- Scenario 7: Real Let's Encrypt TLS check against https://nacapps.opensourcery.eu/stable.toml ---
     // Remove the local test override so the worker uses the compiled-in URL and webpki-roots.
     let _ = unit.exec("rm -f /run/nac-launcher/test-update.toml", Duration::from_secs(10));
     run_update_unit(&unit, "check");
     let st_live = read_unit_status(&unit);
     eprintln!("[live] nacapps.opensourcery.eu check status: {st_live:?}");
     assert_eq!(st_live.phase, UpdatePhase::Done, "live TLS check failed: {st_live:?}");
-    assert_eq!(
-        st_live.message, "No updates published yet.",
-        "expected 404 'No updates published yet.' from nacapps.opensourcery.eu: {st_live:?}"
-    );
 }
 
 /// Minimal 167-byte ARM32 ELF that prints `nac-launcher 0.0.0-bad\n` and exits 0 on `--version`
@@ -526,14 +522,14 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     .expect("upload pkg_v2");
     unit.put_bytes(
         manifest_v2.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
     .expect("upload manifest_v2");
 
     let override_toml = format!(
-        "manifest_url = \"https://127.0.0.1:{SERVER_PORT}/update.toml\"\n\
+        "manifest_base = \"https://127.0.0.1:{SERVER_PORT}\"\n\
          release_download_base = \"https://127.0.0.1:{SERVER_PORT}/releases/download\"\n\
          ca_der_path = \"/tmp/update-cert.der\"\n"
     );
@@ -560,7 +556,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     run_update_unit(&unit, "check");
     assert_eq!(read_unit_status(&unit).phase, UpdatePhase::Done);
 
-    run_update_unit_timeout(&unit, "launcher", Duration::from_secs(200));
+    run_update_unit_timeout(&unit, "launcher-stable", Duration::from_secs(200));
     let st_v2 = read_unit_status(&unit);
     assert_eq!(st_v2.phase, UpdatePhase::Done, "good launcher update failed: {st_v2:?}");
     let v2_md5 = unit
@@ -591,7 +587,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     .expect("upload pkg_bad");
     unit.put_bytes(
         manifest_bad.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
@@ -600,11 +596,11 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     run_update_unit(&unit, "check");
     assert_eq!(read_unit_status(&unit).phase, UpdatePhase::Done);
 
-    run_update_unit_timeout(&unit, "launcher", Duration::from_secs(200));
+    run_update_unit_timeout(&unit, "launcher-stable", Duration::from_secs(200));
     let st_bad = read_unit_status(&unit);
     assert_eq!(st_bad.phase, UpdatePhase::Error, "broken launcher update must fail: {st_bad:?}");
     assert_eq!(
-        st_bad.message, "Update failed; the version above runs.",
+        st_bad.message, "Update failed",
         "expected short rollback message, got: {:?}",
         st_bad.message
     );
@@ -629,7 +625,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     .expect("upload pkg_v3");
     unit.put_bytes(
         manifest_v3.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
@@ -641,8 +637,8 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     let start_v3 = unit
         .exec(
             "rm -f /run/nac-launcher/update-status.toml; \
-             systemctl reset-failed nac-update@launcher.service 2>/dev/null || true; \
-             systemctl start --no-block nac-update@launcher.service",
+             systemctl reset-failed nac-update@launcher-stable.service 2>/dev/null || true; \
+             systemctl start --no-block nac-update@launcher-stable.service",
             Duration::from_secs(30),
         )
         .expect("start v3 update");
@@ -743,7 +739,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     .expect("upload pkg_v4");
     unit.put_bytes(
         manifest_v4.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
@@ -752,8 +748,8 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     let start_v4 = unit
         .exec(
             "rm -f /run/nac-launcher/update-status.toml; \
-             systemctl reset-failed nac-update@launcher.service 2>/dev/null || true; \
-             systemctl start --no-block nac-update@launcher.service",
+             systemctl reset-failed nac-update@launcher-stable.service 2>/dev/null || true; \
+             systemctl start --no-block nac-update@launcher-stable.service",
             Duration::from_secs(30),
         )
         .expect("start v4");
@@ -769,7 +765,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     .expect("wait for v4 swap");
     // Kill ONLY the worker process; setup must survive (KillMode=process) and finish confirming v4.
     let _ = unit.exec(
-        "systemctl kill -s SIGKILL --kill-who=main nac-update@launcher.service",
+        "systemctl kill -s SIGKILL --kill-who=main nac-update@launcher-stable.service",
         Duration::from_secs(15),
     );
     unit.wait_until(Duration::from_secs(120), Duration::from_secs(2), |u| {
@@ -809,7 +805,7 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     .expect("upload pkg_v5");
     unit.put_bytes(
         manifest_v5.as_bytes(),
-        "/tmp/update-srv/update.toml",
+        "/tmp/update-srv/stable.toml",
         0o644,
         Duration::from_secs(60),
     )
@@ -818,8 +814,8 @@ fn live_launcher_self_update_rollback_and_power_cut() {
     let start_v5 = unit
         .exec(
             "rm -f /run/nac-launcher/update-status.toml; \
-             systemctl reset-failed nac-update@launcher.service 2>/dev/null || true; \
-             systemctl start --no-block nac-update@launcher.service",
+             systemctl reset-failed nac-update@launcher-stable.service 2>/dev/null || true; \
+             systemctl start --no-block nac-update@launcher-stable.service",
             Duration::from_secs(30),
         )
         .expect("start v5");

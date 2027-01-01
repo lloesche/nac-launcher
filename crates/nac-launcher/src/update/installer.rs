@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use nac_apps::nacb::{extract_entry, is_bundled_app, unpack_stream};
 use nac_apps::{AppId, AppManifest, AppVersion};
 
+use crate::notice;
 use crate::units::{RUNTIME_DIR, unit_name, write_unit_file};
 use crate::update::manifest::{AppPackage, LauncherPackage};
 use crate::update::worker::PackageInstaller;
@@ -61,9 +62,11 @@ pub fn parse_setup_done_line(stdout: &str) -> Option<(bool, String)> {
     })
 }
 
-/// What the page says after a failed launcher update. It is always true: whichever launcher shows it
-/// is the one that runs, and its version stands in the row. The reason is in the log.
-const LAUNCHER_UPDATE_FAILED: &str = "Update failed; the version above runs.";
+/// Logs the reason of a failure and returns `notice`, which is all that the page has room for.
+fn failed(notice: &str, reason: &str) -> String {
+    nac_app::runtime::log(format_args!("nac-launcher: {notice}: {reason}"));
+    notice.to_owned()
+}
 
 /// Executes `<setup_path> install-launcher <nacb_bytes.len()>`, streaming `nacb_bytes` on stdin,
 /// logging stdout lines, and waiting up to `timeout` without ever killing the child or blocking on
@@ -176,10 +179,10 @@ impl ServiceControl for Systemctl {
             &["show", "-p", "ActiveState", unit],
             Duration::from_secs(5),
         )
-        .ok_or_else(|| "Could not read app state before updating.".to_owned())?;
+        .ok_or_else(|| notice::APP_STATE_UNKNOWN.to_owned())?;
         let state = out.trim().strip_prefix("ActiveState=").unwrap_or(out.trim());
         if state.is_empty() {
-            return Err("Could not read app state before updating.".to_owned());
+            return Err(notice::APP_STATE_UNKNOWN.to_owned());
         }
         Ok(matches!(state, "active" | "activating" | "reloading"))
     }
@@ -188,7 +191,7 @@ impl ServiceControl for Systemctl {
         if run_cmd_bounded("systemctl", &["stop", unit], Duration::from_secs(10)) {
             Ok(())
         } else {
-            Err("Could not stop the running app before updating.".to_owned())
+            Err(notice::APP_DIDNT_STOP.to_owned())
         }
     }
 
@@ -251,10 +254,15 @@ impl<S: ServiceControl> UnitInstaller<S> {
             self.services.start(&unit);
         }
     }
-}
 
-impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
-    fn install_launcher(
+    /// Returns whether an app folder of `id` is live, which makes its installation an update.
+    fn is_installed(&self, id: &AppId) -> bool {
+        nac_apps::scan_apps_readonly(&self.apps_dir, &mut |_| {})
+            .is_some_and(|scan| scan.apps.iter().any(|app| &app.id == id))
+    }
+
+    /// Hands the package to the `nac-launcher-setup` inside of it.
+    fn run_launcher_setup(
         &mut self,
         pkg: &LauncherPackage,
         nacb_bytes: Vec<u8>,
@@ -285,23 +293,33 @@ impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
         drop(setup_bytes);
 
         match self.services.run_install_launcher(&setup_path, nacb_bytes)? {
-            SetupResult::StillWorking => Ok("Launcher update is still working.".to_owned()),
+            SetupResult::StillWorking => Ok(notice::STILL_UPDATING.to_owned()),
             SetupResult::Exited { exit_ok, stdout } => match parse_setup_done_line(&stdout) {
-                Some((true, _)) if exit_ok => Ok(format!("Updated to {}.", pkg.version)),
+                Some((true, _)) if exit_ok => Ok(notice::updated_to(pkg.version)),
                 done => {
                     let detail = done.map_or_else(|| "no result line".to_owned(), |(_, msg)| msg);
-                    nac_app::runtime::log(format_args!(
-                        "nac-launcher: launcher update failed (exit ok={exit_ok}): {detail}"
-                    ));
-                    Err(LAUNCHER_UPDATE_FAILED.to_owned())
+                    Err(format!("{detail} (exit ok={exit_ok})"))
                 }
             },
         }
     }
+}
+
+impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
+    fn install_launcher(
+        &mut self,
+        pkg: &LauncherPackage,
+        nacb_bytes: Vec<u8>,
+    ) -> Result<String, String> {
+        self.run_launcher_setup(pkg, nacb_bytes)
+            .map_err(|reason| failed(notice::UPDATE_FAILED, &reason))
+    }
 
     fn install_app(&mut self, pkg: &AppPackage, nacb_bytes: &[u8]) -> Result<String, String> {
         let stage_dir = self.apps_dir.join(format!("{}-{}.stg", pkg.id, pkg.version));
-        unpack_app_package(nacb_bytes, &stage_dir)?;
+        let failure =
+            if self.is_installed(&pkg.id) { notice::UPDATE_FAILED } else { notice::INSTALL_FAILED };
+        unpack_app_package(nacb_bytes, &stage_dir).map_err(|reason| failed(failure, &reason))?;
         let was_running = match self.stop_before_swap(&pkg.id) {
             Ok(r) => r,
             Err(err) => {
@@ -319,11 +337,11 @@ impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
                 if was_running {
                     self.services.start(&unit_name(&pkg.id));
                 }
-                return Err(err);
+                return Err(failed(failure, &err));
             }
         };
         self.sync_unit_and_restart(&installed, was_running);
-        Ok(format!("Updated to {}", installed.version))
+        Ok(notice::updated_to(installed.version))
     }
 
     fn revert_app(&mut self, id: &AppId) -> Result<String, String> {
@@ -334,11 +352,11 @@ impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
                 if was_running {
                     self.services.start(&unit_name(id));
                 }
-                return Err(err);
+                return Err(failed(notice::REVERT_FAILED, &err));
             }
         };
         self.sync_unit_and_restart(&reverted, was_running);
-        Ok(format!("Reverted to {}", reverted.version))
+        Ok(notice::reverted_to(reverted.version))
     }
 }
 
@@ -469,14 +487,14 @@ mod tests {
         fn is_starting_or_running(&mut self, unit: &str) -> Result<bool, String> {
             self.log.push(format!("check:{unit}"));
             if self.fail_check {
-                return Err("Could not read app state before updating.".to_owned());
+                return Err("App state unknown".to_owned());
             }
             Ok(self.running)
         }
         fn stop(&mut self, unit: &str) -> Result<(), String> {
             self.log.push(format!("stop:{unit}"));
             if self.fail_stop {
-                return Err("Could not stop the running app before updating.".to_owned());
+                return Err("App didn't stop".to_owned());
             }
             self.running = false;
             Ok(())
@@ -569,6 +587,13 @@ mod tests {
             ]
         );
 
+        // What goes wrong with the files is said in two words.
+        let broken = &v2_nacb[..v2_nacb.len() - 1];
+        assert_eq!(inst.install_app(&pkg, broken).unwrap_err(), "Update failed");
+        let other = AppPackage { id: AppId::parse("other").unwrap(), ..pkg };
+        assert_eq!(inst.install_app(&other, broken).unwrap_err(), "Install failed");
+        assert_eq!(inst.revert_app(&other.id).unwrap_err(), "Revert failed");
+
         // Even when not running, stop is still called before revert, and start is skipped.
         inst.services.running = false;
         inst.services.log.clear();
@@ -612,7 +637,7 @@ mod tests {
 
         // Missing nac-launcher-setup fails before spawning.
         let err = inst.install_launcher(&pkg, missing_setup_nacb).unwrap_err();
-        assert!(err.contains("missing nac-launcher-setup"), "{err}");
+        assert_eq!(err, "Update failed");
         assert!(inst.services.log.is_empty());
 
         // Loose wm=01 prefix is rejected by parse_setup_done_line.
@@ -620,8 +645,7 @@ mod tests {
 
         // DONE ok + exit 0 -> short notice and staged setup file cleaned up on drop.
         let ok_msg = inst.install_launcher(&pkg, good_nacb.clone()).unwrap();
-        assert_eq!(ok_msg, "Updated to 0.2.0.");
-        assert!(ok_msg.len() <= 45);
+        assert_eq!(ok_msg, "Updated to 0.2.0");
         assert!(fs::read_dir(&run_dir).unwrap().next().is_none());
 
         // Whatever setup reports as failed, and also no result at all, is a failure in the same words.
@@ -633,15 +657,13 @@ mod tests {
             inst.services.setup_reply =
                 Some(SetupResult::Exited { exit_ok: true, stdout: stdout.to_owned() });
             let err = inst.install_launcher(&pkg, good_nacb.clone()).unwrap_err();
-            assert_eq!(err, LAUNCHER_UPDATE_FAILED);
+            assert_eq!(err, "Update failed");
         }
-        assert!(LAUNCHER_UPDATE_FAILED.len() <= 45);
 
         // StillWorking (setup exceeded worker wait budget) -> short notice, setup NOT killed.
         inst.services.setup_reply = Some(SetupResult::StillWorking);
         let still = inst.install_launcher(&pkg, good_nacb).unwrap();
-        assert_eq!(still, "Launcher update is still working.");
-        assert!(still.len() <= 45);
+        assert_eq!(still, "Still updating");
 
         let _ = fs::remove_dir_all(&root);
     }

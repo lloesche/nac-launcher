@@ -5,6 +5,9 @@
 # Usage:
 #   release/bundle.sh [output_dir]
 #   release/bundle.sh license-specs
+#
+# With NAC_BUILD_NUMBER set, the apps in the bundle carry it as the fourth number of their version, as
+# the launcher does. The tracked app.toml files stay as they are.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,6 +31,17 @@ BUNDLED_APPS=(
 parse_toml_field() {
   local file="$1" key="$2"
   sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p" "$file" | head -n 1
+}
+
+# Copies an app.toml into the bundle with the version of this build.
+place_app_toml() {
+  local src="$1" dst="$2" version
+  version="$(parse_toml_field "$src" version)${NAC_BUILD_NUMBER:+.$NAC_BUILD_NUMBER}"
+  sed "s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"[^\"]*\"/\1\"$version\"/" "$src" >"$dst"
+  if [ "$(parse_toml_field "$dst" version)" != "$version" ]; then
+    echo "error: could not set version $version in $dst" >&2
+    exit 1
+  fi
 }
 
 # Tasks are static. What shows pictures draws with the unit's OpenGL library, which takes a program
@@ -80,7 +94,7 @@ for id in "${BUNDLED_APPS[@]}"; do
   "$CARGO" build --release --locked -p "$id" --target "$target"
   app_dst="$WORK/apps/$id"
   mkdir -p "$app_dst"
-  cp -f "$toml" "$app_dst/app.toml"
+  place_app_toml "$toml" "$app_dst/app.toml"
   if [ -f "$app_src/icon.png" ]; then
     cp -f "$app_src/icon.png" "$app_dst/icon.png"
   fi

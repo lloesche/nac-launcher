@@ -1,14 +1,16 @@
 name: Pages
 
-# Publishes `site/` together with the `update.toml` from the newest tagged release.
+# Publishes `site/` together with the update manifests of the release channels:
+# - `stable.toml`, the `update.toml` of the newest tagged release. It is left out until there is one.
+# - `development.toml`, the `update.toml` of the pre-release `latest`.
 #
 # - Runs when `site/` or this workflow changes on `main`.
-# - Runs via `workflow_run` on `main` after a successful `Release` workflow run for a tag (so the
-#   `github-pages` environment's `main`-only rule is satisfied without running on a tag ref).
+# - Runs via `workflow_run` on `main` after a successful `Release` workflow run on `main` or for a tag
+#   (so the `github-pages` environment's `main`-only rule is satisfied without running on a tag ref).
 # - Can be started manually via `workflow_dispatch`.
 #
-# If no non-prerelease tagged release exists yet, `site/` is published alone. Any API or download
-# error ends the job so a live page with `update.toml` is never replaced by one without it.
+# Any API or download error ends the job so a live page with the manifests is never replaced by one
+# without them.
 on:
   push:
     branches: [main]
@@ -33,7 +35,8 @@ jobs:
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
-       startsWith(github.event.workflow_run.head_branch, 'v'))
+       (github.event.workflow_run.head_branch == 'main' ||
+        startsWith(github.event.workflow_run.head_branch, 'v')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -43,7 +46,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - name: Assemble site and copy update.toml from latest tagged release
+      - name: Assemble site and copy the manifest of each release channel
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -55,8 +58,9 @@ jobs:
           tag=$(gh release list --exclude-drafts --exclude-pre-releases \
             --json tagName,isLatest --jq '[.[] | select(.isLatest)][0].tagName // empty')
           if [ -n "$tag" ]; then
-            gh release download "$tag" --pattern update.toml --dir _site --clobber
+            gh release download "$tag" --pattern update.toml --output _site/stable.toml
           fi
+          gh release download latest --pattern update.toml --output _site/development.toml
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site

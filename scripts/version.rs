@@ -1,14 +1,18 @@
 // Shared build-script helper included by `crates/nac-launcher/build.rs` and
 // `crates/nac-launcher-install/build.rs` to compute `NAC_VERSION` from the workspace version,
-// `NAC_RELEASE_TAG`, and git HEAD.
+// `NAC_RELEASE_TAG` or `NAC_BUILD_NUMBER` (the fourth number of a development build), and git HEAD.
 
 fn emit_version() {
     println!("cargo::rerun-if-env-changed=NAC_RELEASE_TAG");
+    println!("cargo::rerun-if-env-changed=NAC_BUILD_NUMBER");
     watch_git_head();
     let pkg_ver = env!("CARGO_PKG_VERSION");
-    let tag = std::env::var("NAC_RELEASE_TAG").ok().filter(|v| !v.is_empty());
+    let setting = |name| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let tag = setting("NAC_RELEASE_TAG");
+    let build = setting("NAC_BUILD_NUMBER");
     let version = match tag {
         Some(t) => {
+            assert!(build.is_none(), "a tagged release has no NAC_BUILD_NUMBER");
             let expected = format!("v{pkg_ver}");
             assert!(
                 t == expected,
@@ -17,10 +21,17 @@ fn emit_version() {
             );
             pkg_ver.to_owned()
         }
-        None => match short_git_sha() {
-            Some(sha) => format!("{pkg_ver}+{sha}"),
-            None => pkg_ver.to_owned(),
-        },
+        None => {
+            let mut version = pkg_ver.to_owned();
+            if let Some(build) = build {
+                let number: u64 = build.parse().expect("NAC_BUILD_NUMBER is a number");
+                version.push_str(&format!(".{number}"));
+            }
+            if let Some(sha) = short_git_sha() {
+                version.push_str(&format!("+{sha}"));
+            }
+            version
+        }
     };
     println!("cargo::rustc-env=NAC_VERSION={version}");
 }

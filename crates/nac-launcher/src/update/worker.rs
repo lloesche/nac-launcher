@@ -15,12 +15,15 @@ use nac_apps::nacb::is_bundled_app;
 use nac_apps::{AppId, AppVersion};
 use nac_http::{Client, Config as HttpConfig, Error as HttpError, RedirectPolicy, Request};
 
+use crate::notice;
 use crate::units::RUNTIME_DIR;
+use crate::update::channel::Channel;
 use crate::update::installer::APPS_DIR;
 use crate::update::manifest::{
-    AppPackage, LauncherPackage, MANIFEST_URL, MAX_DOWNLOAD_BYTES, RELEASE_DOWNLOAD_BASE,
+    AppPackage, LauncherPackage, MANIFEST_BASE, MAX_DOWNLOAD_BYTES, RELEASE_DOWNLOAD_BASE,
     UpdateManifest, verify_sha256,
 };
+use crate::update::running_launcher_version;
 use crate::update::status::{
     UpdateLock, UpdateOp, UpdatePhase, UpdateStatus, read_cached_manifest, write_cached_manifest,
     write_status,
@@ -40,7 +43,8 @@ const PROGRESS_STEP_PCT: u8 = 5;
 pub struct WorkerConfig {
     pub runtime_dir: PathBuf,
     pub apps_dir: PathBuf,
-    pub manifest_url: String,
+    /// Where the manifests are (`<base>/<channel>.toml`).
+    pub manifest_base: String,
     pub release_download_base: String,
     pub launcher_version: AppVersion,
     pub http: HttpConfig,
@@ -48,15 +52,12 @@ pub struct WorkerConfig {
 
 impl Default for WorkerConfig {
     fn default() -> Self {
-        let launcher_version =
-            AppVersion::parse(env!("CARGO_PKG_VERSION").split('+').next().unwrap_or("0.1.0"))
-                .unwrap_or(AppVersion { major: 0, minor: 1, patch: 0, dev: None });
         Self {
             runtime_dir: PathBuf::from(RUNTIME_DIR),
             apps_dir: PathBuf::from(APPS_DIR),
-            manifest_url: MANIFEST_URL.to_owned(),
+            manifest_base: MANIFEST_BASE.to_owned(),
             release_download_base: RELEASE_DOWNLOAD_BASE.to_owned(),
-            launcher_version,
+            launcher_version: running_launcher_version(),
             http: default_http_config(),
         }
     }
@@ -119,8 +120,12 @@ pub fn run_worker(
 
     let res = match op {
         UpdateOp::Check => run_check(cfg, &cancel, &mut reporter),
-        UpdateOp::Launcher => run_launcher_update(cfg, &cancel, &mut reporter, installer),
-        UpdateOp::App(ref id) => run_app_update(cfg, id, &cancel, &mut reporter, installer),
+        UpdateOp::Launcher(channel) => {
+            run_launcher_update(cfg, channel, &cancel, &mut reporter, installer)
+        }
+        UpdateOp::App { ref id, channel } => {
+            run_app_update(cfg, id, channel, &cancel, &mut reporter, installer)
+        }
         UpdateOp::Revert(ref id) => run_revert(cfg, id, &mut reporter, installer),
     };
 
@@ -149,6 +154,9 @@ impl StatusReporter<'_> {
     }
 }
 
+/// Fetches the manifests of all channels. One that can't be had doesn't hold up the others: its
+/// channel is left without a manifest, and the first failure is the result of the check. That
+/// nothing has been published in a channel yet is no failure.
 fn run_check(
     cfg: &WorkerConfig,
     cancel: &Arc<AtomicBool>,
@@ -156,42 +164,56 @@ fn run_check(
 ) -> Result<String, String> {
     reporter.report(UpdatePhase::Checking, None, "");
     let client = Client::new(cfg.http.clone()).map_err(describe_http_error)?;
-    let req = Request::get(&cfg.manifest_url)
-        .total_timeout(MANIFEST_TOTAL_TIMEOUT)
-        .cancel(Arc::clone(cancel));
-    let resp = client.send(req).map_err(describe_http_error)?;
-    if resp.status() == 404 {
-        return Ok("No updates published yet.".to_owned());
+    let mut failure = None;
+    for channel in Channel::ALL {
+        let manifest = fetch_manifest(cfg, &client, channel, cancel).unwrap_or_else(|err| {
+            failure.get_or_insert(err);
+            None
+        });
+        if write_cached_manifest(&cfg.runtime_dir, channel, manifest.as_ref()).is_err() {
+            failure.get_or_insert_with(|| notice::UPDATES_NOT_SAVED.to_owned());
+        }
     }
-    if resp.status() != 200 {
-        return Err(format!("Update server returned status {}.", resp.status()));
+    failure.map_or(Ok(String::new()), Err)
+}
+
+/// Returns `None` if nothing has been published in `channel` yet.
+fn fetch_manifest(
+    cfg: &WorkerConfig,
+    client: &Client,
+    channel: Channel,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Option<UpdateManifest>, String> {
+    let url = format!("{}/{channel}.toml", cfg.manifest_base.trim_end_matches('/'));
+    let req = Request::get(&url).total_timeout(MANIFEST_TOTAL_TIMEOUT).cancel(Arc::clone(cancel));
+    let resp = client.send(req).map_err(describe_http_error)?;
+    match resp.status() {
+        200 => {}
+        404 => return Ok(None),
+        status => return Err(notice::server_error(status)),
     }
     let bytes = resp.into_bytes().map_err(describe_http_error)?;
-
-    let manifest = UpdateManifest::parse(&bytes)
-        .ok_or_else(|| "Update file is invalid; nothing was changed.".to_owned())?;
-    write_cached_manifest(&cfg.runtime_dir, &manifest)
-        .map_err(|_| "Could not store update information in RAM.".to_owned())?;
-    Ok(String::new())
+    UpdateManifest::parse(&bytes).map(Some).ok_or_else(|| notice::INVALID_UPDATE_LIST.to_owned())
 }
 
 fn run_launcher_update(
     cfg: &WorkerConfig,
+    channel: Channel,
     cancel: &Arc<AtomicBool>,
     reporter: &mut StatusReporter<'_>,
     installer: &mut dyn PackageInstaller,
 ) -> Result<String, String> {
-    let manifest = read_cached_manifest(&cfg.runtime_dir)
-        .ok_or_else(|| "Check for updates first.".to_owned())?;
+    let manifest = read_cached_manifest(&cfg.runtime_dir, channel)
+        .ok_or_else(|| notice::CHECK_FIRST.to_owned())?;
     let pkg = &manifest.launcher;
-    if pkg.version <= cfg.launcher_version {
-        return Err("Launcher is already up to date.".to_owned());
+    if pkg.version == cfg.launcher_version {
+        return Err(notice::UP_TO_DATE.to_owned());
     }
 
     let url = manifest.package_url_with_base(&cfg.release_download_base, &pkg.file);
     let bytes = download_verified_package(&cfg.http, &url, &pkg.sha256, cancel, reporter)?;
     if cancel.load(Ordering::Relaxed) {
-        return Err("Update cancelled.".to_owned());
+        return Err(notice::UPDATE_CANCELLED.to_owned());
     }
 
     reporter.report(UpdatePhase::Installing, None, "");
@@ -207,10 +229,10 @@ fn verify_live_app_for_update(
         && let Some(live) = scan.apps.into_iter().find(|a| &a.id == id)
     {
         if !is_bundled_app(&live.dir, id) {
-            return Err("App is not managed by this launcher.".to_owned());
+            return Err(notice::NOT_MANAGED.to_owned());
         }
-        if target <= live.version {
-            return Err("App is already up to date.".to_owned());
+        if target == live.version {
+            return Err(notice::UP_TO_DATE.to_owned());
         }
     }
     Ok(())
@@ -219,13 +241,14 @@ fn verify_live_app_for_update(
 fn run_app_update(
     cfg: &WorkerConfig,
     id: &AppId,
+    channel: Channel,
     cancel: &Arc<AtomicBool>,
     reporter: &mut StatusReporter<'_>,
     installer: &mut dyn PackageInstaller,
 ) -> Result<String, String> {
-    let manifest = read_cached_manifest(&cfg.runtime_dir)
-        .ok_or_else(|| "Check for updates first.".to_owned())?;
-    let pkg = manifest.app(id).ok_or_else(|| format!("App '{id}' is not in the update list."))?;
+    let manifest = read_cached_manifest(&cfg.runtime_dir, channel)
+        .ok_or_else(|| notice::CHECK_FIRST.to_owned())?;
+    let pkg = manifest.app(id).ok_or_else(|| notice::NOT_IN_LIST.to_owned())?;
 
     // Check before spending mobile data, and re-check right before the exchange below.
     verify_live_app_for_update(&cfg.apps_dir, id, pkg.version)?;
@@ -233,7 +256,7 @@ fn run_app_update(
     let url = manifest.package_url_with_base(&cfg.release_download_base, &pkg.file);
     let bytes = download_verified_package(&cfg.http, &url, &pkg.sha256, cancel, reporter)?;
     if cancel.load(Ordering::Relaxed) {
-        return Err("Update cancelled.".to_owned());
+        return Err(notice::UPDATE_CANCELLED.to_owned());
     }
 
     // Re-check live app ownership and version right before touching eMMC.
@@ -250,14 +273,14 @@ fn run_revert(
     installer: &mut dyn PackageInstaller,
 ) -> Result<String, String> {
     let scan = nac_apps::scan_apps_readonly(&cfg.apps_dir, &mut |_| {})
-        .ok_or_else(|| "Could not read installed apps.".to_owned())?;
+        .ok_or_else(|| notice::APPS_UNREADABLE.to_owned())?;
     let live = scan
         .apps
         .into_iter()
         .find(|a| &a.id == id)
-        .ok_or_else(|| format!("App '{id}' is not installed."))?;
+        .ok_or_else(|| notice::NOT_INSTALLED.to_owned())?;
     if !is_bundled_app(&live.dir, id) {
-        return Err("App is not managed by this launcher.".to_owned());
+        return Err(notice::NOT_MANAGED.to_owned());
     }
     reporter.report(UpdatePhase::Reverting, None, "");
     installer.revert_app(id)
@@ -275,8 +298,11 @@ fn download_verified_package(
     let client = Client::new(http_cfg.clone()).map_err(describe_http_error)?;
     let req = Request::get(url).total_timeout(http_cfg.total_timeout).cancel(Arc::clone(cancel));
     let mut resp = client.send(req).map_err(describe_http_error)?;
-    if resp.status() != 200 {
-        return Err(format!("Update server returned status {}.", resp.status()));
+    match resp.status() {
+        200 => {}
+        // The release has been replaced since the check, as `latest` is after every change.
+        404 => return Err(notice::CHECK_AGAIN.to_owned()),
+        status => return Err(notice::server_error(status)),
     }
 
     let total = resp.header("content-length").and_then(|v| v.parse::<u64>().ok());
@@ -286,7 +312,7 @@ fn download_verified_package(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Update cancelled.".to_owned());
+            return Err(notice::UPDATE_CANCELLED.to_owned());
         }
         match resp.read(&mut buf) {
             Ok(0) => break,
@@ -307,7 +333,7 @@ fn download_verified_package(
 
     reporter.report(UpdatePhase::Verifying, None, "");
     if !verify_sha256(&out, expected_sha256) {
-        return Err("Download checksum mismatch; nothing was changed.".to_owned());
+        return Err(notice::WRONG_CHECKSUM.to_owned());
     }
 
     Ok(out)
@@ -315,61 +341,45 @@ fn download_verified_package(
 
 fn classify_stream_io_error(err: &io::Error, cancel: &AtomicBool) -> String {
     if cancel.load(Ordering::Relaxed) {
-        return "Update cancelled.".to_owned();
+        return notice::UPDATE_CANCELLED.to_owned();
     }
     let text = err.to_string();
     if text.contains("exceeds limit") {
-        return "Download larger than expected.".to_owned();
+        return notice::DOWNLOAD_TOO_LARGE.to_owned();
     }
     if err.kind() == io::ErrorKind::TimedOut {
-        return "Download timed out.".to_owned();
+        return notice::DOWNLOAD_TIMED_OUT.to_owned();
     }
-    "Download interrupted.".to_owned()
+    notice::DOWNLOAD_INTERRUPTED.to_owned()
 }
 
-/// Parses arguments following `--update` (`check`, `launcher`, `app <id>`, `revert <id>`, or the
-/// systemd template-instance forms `app-<id>` and `revert-<id>`).
+/// Parses the argument following `--update`, an [`UpdateOp::instance`].
 pub fn parse_update_args(args: &[String]) -> Result<UpdateOp, String> {
-    match args {
-        [cmd] if cmd == "check" => Ok(UpdateOp::Check),
-        [cmd] if cmd == "launcher" => Ok(UpdateOp::Launcher),
-        [cmd] if cmd.starts_with("app-") => {
-            AppId::parse(&cmd[4..]).map(UpdateOp::App).map_err(|e| format!("invalid app id: {e}"))
-        }
-        [cmd] if cmd.starts_with("revert-") => AppId::parse(&cmd[7..])
-            .map(UpdateOp::Revert)
-            .map_err(|e| format!("invalid app id: {e}")),
-        [cmd, raw_id] if cmd == "app" => {
-            AppId::parse(raw_id).map(UpdateOp::App).map_err(|e| format!("invalid app id: {e}"))
-        }
-        [cmd, raw_id] if cmd == "revert" => {
-            AppId::parse(raw_id).map(UpdateOp::Revert).map_err(|e| format!("invalid app id: {e}"))
-        }
-        _ => {
-            Err("usage: nac-launcher --update <check | launcher | app <id> | revert <id>>"
-                .to_owned())
-        }
-    }
+    let op = match args {
+        [instance] => UpdateOp::from_instance(instance),
+        _ => None,
+    };
+    op.ok_or_else(|| {
+        "usage: nac-launcher --update <check | launcher-<channel> | app-<channel>-<id> | \
+         revert-<id>>, with the channels `stable` and `development`"
+            .to_owned()
+    })
 }
 
-/// Maps a [`nac_http::Error`] to a single plain sentence for the App info footer.
+/// Maps a [`nac_http::Error`] to a few plain words for the App info footer.
 pub fn describe_http_error(err: HttpError) -> String {
     match err {
-        HttpError::ClockNotSet { .. } => {
-            "Car clock is not set yet; try again in a moment.".to_owned()
-        }
-        HttpError::DnsTimeout { .. } => "Could not look up update server.".to_owned(),
-        HttpError::DnsFailed { .. } => "No internet connection.".to_owned(),
-        HttpError::ConnectTimeout { .. } => "Could not reach update server.".to_owned(),
-        HttpError::RedirectBlocked { .. } => {
-            "Wi-Fi network requires sign-in or redirected unexpectedly.".to_owned()
-        }
-        HttpError::TooManyRedirects { .. } => "Unexpected redirect from update server.".to_owned(),
-        HttpError::ResponseTooLarge { .. } => "Download larger than expected.".to_owned(),
-        HttpError::Tls(_) => "Secure connection to update server failed.".to_owned(),
-        HttpError::Cancelled => "Update cancelled.".to_owned(),
+        HttpError::ClockNotSet { .. } => notice::CLOCK_NOT_SET.to_owned(),
+        HttpError::DnsTimeout { .. } => notice::SERVER_NOT_FOUND.to_owned(),
+        HttpError::DnsFailed { .. } => notice::NO_INTERNET.to_owned(),
+        HttpError::ConnectTimeout { .. } => notice::SERVER_NOT_REACHED.to_owned(),
+        HttpError::RedirectBlocked { .. } => notice::WIFI_SIGN_IN.to_owned(),
+        HttpError::TooManyRedirects { .. } => notice::UNEXPECTED_REDIRECT.to_owned(),
+        HttpError::ResponseTooLarge { .. } => notice::DOWNLOAD_TOO_LARGE.to_owned(),
+        HttpError::Tls(_) => notice::NO_SECURE_CONNECTION.to_owned(),
+        HttpError::Cancelled => notice::UPDATE_CANCELLED.to_owned(),
         HttpError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut => {
-            "Download timed out.".to_owned()
+            notice::DOWNLOAD_TIMED_OUT.to_owned()
         }
         HttpError::Io(ref e)
             if matches!(
@@ -379,11 +389,9 @@ pub fn describe_http_error(err: HttpError) -> String {
                     | io::ErrorKind::NetworkUnreachable
             ) =>
         {
-            "No internet connection.".to_owned()
+            notice::NO_INTERNET.to_owned()
         }
-        HttpError::Io(_) => "Download interrupted.".to_owned(),
-        HttpError::Protocol(_) | HttpError::InvalidUrl(_) => {
-            "Unexpected reply from update server.".to_owned()
-        }
+        HttpError::Io(_) => notice::DOWNLOAD_INTERRUPTED.to_owned(),
+        HttpError::Protocol(_) | HttpError::InvalidUrl(_) => notice::UNEXPECTED_REPLY.to_owned(),
     }
 }

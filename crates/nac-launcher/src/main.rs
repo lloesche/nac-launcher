@@ -119,7 +119,7 @@ fn apply_test_update_override(
 
     #[derive(Deserialize)]
     struct TestOverride {
-        manifest_url: String,
+        manifest_base: String,
         release_download_base: String,
         ca_der_path: String,
     }
@@ -135,7 +135,7 @@ fn apply_test_update_override(
     let ca_der = std::fs::read(&parsed.ca_der_path)
         .map_err(|err| format!("read CA {}: {err}", parsed.ca_der_path))?;
 
-    cfg.manifest_url = parsed.manifest_url;
+    cfg.manifest_base = parsed.manifest_base;
     cfg.release_download_base = parsed.release_download_base;
     cfg.http = cfg
         .http
@@ -175,7 +175,7 @@ mod unix_main {
     };
     use nac_launcher::update::installer::{APPS_DIR, scan_update_inventory};
     use nac_launcher::update::status::{
-        UpdateLock, read_cached_manifest, read_status, remove_status,
+        UpdateLock, read_cached_manifests, read_status, remove_status,
     };
     use nac_launcher::update::write_update_template_unit;
 
@@ -265,7 +265,7 @@ mod unix_main {
                             self.bus.stop_app(&id, now);
                         }
                         Action::SaveMemory => save_memory(self.state_path, launcher.memory()),
-                        Action::SaveSwitches => {
+                        Action::SaveSettings => {
                             let updated = launcher.settings().clone();
                             self.settings_store.change(|s| *s = updated);
                         }
@@ -310,10 +310,10 @@ mod unix_main {
                                 follow_up.extend(launcher.handle(Event::UpdateStartFailed, uptime));
                             }
                         }
-                        Action::ReloadUpdateManifest => {
-                            let manifest = read_cached_manifest(self.runtime_dir);
+                        Action::ReloadUpdateManifests => {
+                            let manifests = read_cached_manifests(self.runtime_dir);
                             follow_up.extend(
-                                launcher.handle(Event::UpdateManifestLoaded(manifest), uptime),
+                                launcher.handle(Event::UpdateManifestsLoaded(manifests), uptime),
                             );
                         }
                         Action::ReloadApps => {
@@ -419,9 +419,8 @@ mod unix_main {
         launcher.set_unit_errors(unit_errors);
         launcher.set_update_inventory(backups, bundled_ids);
         let uptime_now = boot_offset + start_instant.elapsed();
-        if let Some(manifest) = read_cached_manifest(&runtime_dir) {
-            let _ = launcher.handle(Event::UpdateManifestLoaded(Some(manifest)), uptime_now);
-        }
+        let manifests = read_cached_manifests(&runtime_dir);
+        let _ = launcher.handle(Event::UpdateManifestsLoaded(manifests), uptime_now);
         for act in launcher.record_start(uptime_now) {
             if matches!(act, Action::SaveMemory) {
                 save_memory(&state_path, launcher.memory());
