@@ -370,6 +370,11 @@ fn pictures_come_once_two_at_a_time_and_from_memory_after() {
         assert_eq!(call.path(), "/photo/:/transcode");
         assert!(call.target.contains("width=16&height=16&"));
         seen.fetch_max(loading.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        // The first request waits for a second one, and all leave a third one time to come.
+        let start = Instant::now();
+        while seen.load(Ordering::SeqCst) < 2 && start.elapsed() < PATIENCE / 2 {
+            thread::sleep(Duration::from_millis(2));
+        }
         thread::sleep(Duration::from_millis(30));
         loading.fetch_sub(1, Ordering::SeqCst);
         match call.target.rsplit_once("url=").unwrap().1 {

@@ -394,7 +394,7 @@ pub fn x_to_ms(x: f32, duration_ms: u64) -> u64 {
 /// Self-contained playback host shared by `DriveIn` and the live touchscreen probe.
 ///
 /// Owns the [`crate::player::Player`], active [`PlaybackUi`], and latest [`SafetyGate`].
-#[cfg(feature = "test-decoder")]
+#[cfg(feature = "video-playback")]
 #[derive(Default)]
 pub struct PlaybackHost {
     player: Option<crate::player::Player>,
@@ -404,7 +404,7 @@ pub struct PlaybackHost {
     pending_open: Option<(crate::player::stream::PlayItem, PlaybackInfo, u64)>,
 }
 
-#[cfg(feature = "test-decoder")]
+#[cfg(feature = "video-playback")]
 impl PlaybackHost {
     pub fn new() -> Self {
         Self::default()
@@ -597,18 +597,21 @@ impl PlaybackHost {
         self.player.as_mut()?.take_sound_request()
     }
 
+    pub fn metrics(&self) -> Option<crate::player::PlaybackMetrics> {
+        self.player.as_ref().map(crate::player::Player::metrics)
+    }
+
     pub fn on_stop(&mut self) {
         if let Some(player) = &mut self.player {
             player.shutdown(std::time::Instant::now() + Duration::from_millis(2500));
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn screen(&self) -> Option<PlaybackScreen> {
+    pub fn screen(&self) -> Option<PlaybackScreen> {
         self.ui.as_ref().map(PlaybackUi::screen)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-decoder"))]
     pub(crate) fn set_player(&mut self, player: crate::player::Player) {
         self.player = Some(player);
     }

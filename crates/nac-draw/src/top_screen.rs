@@ -1364,8 +1364,10 @@ mod tests {
             color_space: crate::Nv12ColorSpace::Bt601,
         };
         assert!(ts.draw(Some(mk_vid(1)), |_| {}));
-        assert!(wait_until(PATIENCE, || st.presented_ids.lock().unwrap().len() == 1));
-        assert_eq!(ts.take_timing(), Some(SubmitTiming { upload_us: 100, submit_us: 200 }));
+        // The worker hands the timing over only at the end of its round.
+        let timing = SubmitTiming { upload_us: 100, submit_us: 200 };
+        assert!(wait_until(PATIENCE, || ts.take_timing() == Some(timing)));
+        assert_eq!(*st.presented_ids.lock().unwrap(), vec![Some(1)]);
 
         // Simulate compositor restart: poll_events fails -> session dropped & reopened.
         st.poll_fail_once.store(true, Ordering::Release);

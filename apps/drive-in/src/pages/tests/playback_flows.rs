@@ -17,6 +17,7 @@ use rustls::{RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use super::super::Page;
 use super::super::playback::PlaybackScreen;
 use super::{STEP, Unit};
+use crate::player::playback::tests::{PATIENCE, RealTimeSink, TONE_48K_TS, fast_timing};
 use crate::player::playback::{RenewedRoute, TokenRefresher};
 use crate::player::state::PlaybackError;
 use crate::player::stream::PlexTarget;
@@ -68,8 +69,14 @@ fn encode_pts(pts_90k: u64) -> [u8; 5] {
     ]
 }
 
-/// Builds a valid MPEG-TS segment with real 48 kHz AAC (from `TONE_48K_TS`) and H.264 IDR frames.
-fn tiny_ts() -> Vec<u8> {
+/// Segments of a film of more than a minute, which no test sees the end of.
+const LONG_FILM: usize = 400;
+/// One AAC frame (1024 samples at 48 kHz) in 90 kHz ticks.
+const AAC_TICKS: u64 = 1_920;
+
+/// Builds the MPEG-TS segment `index` of a film, with 8 real 48 kHz AAC frames (from `TONE_48K_TS`)
+/// and 4 H.264 IDR frames, one for every second AAC frame.
+fn tiny_ts(index: u64) -> Vec<u8> {
     let mut out = Vec::new();
     let pat: [u8; 17] =
         [0x00, 0x00, 0xb0, 0x0d, 0x00, 0x01, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00, 0, 0, 0, 0];
@@ -82,29 +89,29 @@ fn tiny_ts() -> Vec<u8> {
 
     let mut demux = nac_video::demux::TsDemuxer::new();
     let mut pkts = Vec::new();
-    demux.push(crate::player::playback::tests::TONE_48K_TS, &mut pkts);
+    demux.push(TONE_48K_TS, &mut pkts);
     demux.finish(&mut pkts);
     let aac: Vec<_> =
         pkts.into_iter().filter(|p| p.kind == nac_video::demux::StreamKind::AudioAac).collect();
 
     let mut vcc = 0u8;
     let mut acc = 0u8;
-    for i in 0u64..8 {
-        let pts = 126_000 + i * 3_600;
-        let mut vpes = vec![0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05];
-        vpes.extend_from_slice(&encode_pts(pts));
-        vpes.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00]);
-        out.extend_from_slice(&ts_pkt(0x0101, true, vcc, &vpes));
-        vcc = vcc.wrapping_add(1);
+    for (i, a) in (0u64..8).zip(&aac) {
+        let pts = 126_000 + (index * 8 + i) * AAC_TICKS;
+        if i % 2 == 0 {
+            let mut vpes = vec![0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05];
+            vpes.extend_from_slice(&encode_pts(pts));
+            vpes.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xa0, 0x00]);
+            out.extend_from_slice(&ts_pkt(0x0101, true, vcc, &vpes));
+            vcc = vcc.wrapping_add(1);
+        }
 
-        if let Some(a) = aac.get(i as usize) {
-            let mut apes = vec![0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x80, 0x80, 0x05];
-            apes.extend_from_slice(&encode_pts(a.pts_us.unwrap_or(0) * 9 / 100));
-            apes.extend_from_slice(&a.data);
-            for (ci, chunk) in apes.chunks(184).enumerate() {
-                out.extend_from_slice(&ts_pkt(0x0102, ci == 0, acc, chunk));
-                acc = acc.wrapping_add(1);
-            }
+        let mut apes = vec![0x00, 0x00, 0x01, 0xc0, 0x00, 0x00, 0x80, 0x80, 0x05];
+        apes.extend_from_slice(&encode_pts(pts));
+        apes.extend_from_slice(&a.data);
+        for (ci, chunk) in apes.chunks(184).enumerate() {
+            out.extend_from_slice(&ts_pkt(0x0102, ci == 0, acc, chunk));
+            acc = acc.wrapping_add(1);
         }
     }
     out
@@ -149,7 +156,6 @@ impl MiniPlex {
         listener.set_nonblocking(true).unwrap();
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
-        let ts = Arc::new(tiny_ts());
 
         let handle = thread::spawn(move || {
             while !done_bg.load(Ordering::Acquire) {
@@ -193,8 +199,8 @@ impl MiniPlex {
                     }
                     m.push_str("#EXT-X-ENDLIST\n");
                     m.into_bytes()
-                } else if path.ends_with(".ts") {
-                    (*ts).clone()
+                } else if let Some(name) = path.strip_suffix(".ts") {
+                    tiny_ts(name.rsplit('/').next().unwrap().parse().unwrap())
                 } else {
                     Vec::new()
                 };
@@ -239,15 +245,16 @@ fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefreshe
     let mut unit = Unit::at_home();
     let player = crate::player::Player::with_factories(
         srv.http_cfg.clone(),
-        crate::player::playback::tests::fast_timing(),
+        fast_timing(),
         Arc::new(|rate, _| {
-            Ok(Box::new(crate::player::playback::tests::RealTimeSink::new(
+            Ok(Box::new(RealTimeSink::with_speed(
                 rate,
                 Arc::new(std::sync::Mutex::new(Vec::new())),
                 Arc::new(AtomicBool::new(false)),
+                1,
             )))
         }),
-        Arc::new(|| Some(Box::new(crate::player::pattern::PatternDecoder::new()))),
+        Arc::new(|_| Ok(Some(Box::new(crate::player::pattern::PatternDecoder::new())))),
     );
     unit.app.playback.set_player(player);
     unit.line.borrow_mut().play_target = Some(PlayTarget {
@@ -268,8 +275,8 @@ fn unit_with_server(srv: &MiniPlex, token: &str, refresher: Option<TokenRefreshe
     (unit, car)
 }
 
-fn wait_until(unit: &mut Unit, car: &Car, timeout: Duration, pred: impl Fn(&Unit) -> bool) -> bool {
-    let deadline = Instant::now() + timeout;
+fn wait_until(unit: &mut Unit, car: &Car, pred: impl Fn(&Unit) -> bool) -> bool {
+    let deadline = Instant::now() + PATIENCE;
     while Instant::now() < deadline {
         step_parked(unit, car);
         if pred(unit) {
@@ -282,7 +289,7 @@ fn wait_until(unit: &mut Unit, car: &Car, timeout: Duration, pred: impl Fn(&Unit
 
 #[test]
 fn drive_in_open_and_back_refreshes_library() {
-    let srv = MiniPlex::start(10, None);
+    let srv = MiniPlex::start(LONG_FILM, None);
     let (mut unit, car) = unit_with_server(&srv, "tok", None);
 
     // Tap first film in the Library grid.
@@ -290,7 +297,7 @@ fn drive_in_open_and_back_refreshes_library() {
     assert!(unit.app.playback.is_active(), "tapping a film must open playback");
 
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(5), |u| {
+        wait_until(&mut unit, &car, |u| {
             matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
         }),
         "film should reach playing Controls, got {:?}",
@@ -327,7 +334,7 @@ fn drive_in_end_of_film_returns_to_library() {
     assert!(unit.app.playback.is_active());
 
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(8), |u| !u.app.playback.is_active()),
+        wait_until(&mut unit, &car, |u| !u.app.playback.is_active()),
         "short 1-segment film must reach EOF and return to library, screen={:?}",
         unit.app.playback.screen()
     );
@@ -350,19 +357,19 @@ fn drive_in_end_of_film_returns_to_library() {
 
 #[test]
 fn drive_in_covered_window_pauses_picture_and_resumes_when_uncovered() {
-    let srv = MiniPlex::start(20, None);
+    let srv = MiniPlex::start(LONG_FILM, None);
     let (mut unit, car) = unit_with_server(&srv, "tok", None);
 
     unit.tap(500, 200);
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(5), |u| u.app.video_frame().is_some()),
+        wait_until(&mut unit, &car, |u| u.app.video_frame().is_some()),
         "playing film must produce a video frame"
     );
 
     // Covering the window turns picture off while keeping playback active.
     unit.window = Window::Covered;
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(2), |u| u.app.video_frame().is_none()),
+        wait_until(&mut unit, &car, |u| u.app.video_frame().is_none()),
         "covered window must stop returning video frames"
     );
     assert!(unit.app.playback.is_active(), "covered window must keep playback active");
@@ -370,15 +377,17 @@ fn drive_in_covered_window_pauses_picture_and_resumes_when_uncovered() {
     // Uncovering restores picture.
     unit.window = Window::Open;
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(5), |u| u.app.video_frame().is_some()),
-        "uncovering window must restore video frames"
+        wait_until(&mut unit, &car, |u| u.app.video_frame().is_some()),
+        "uncovering window must restore video frames (active={}, screen={:?})",
+        unit.app.playback.is_active(),
+        unit.app.playback.screen()
     );
     unit.app.on_stop();
 }
 
 #[test]
 fn drive_in_401_renews_token_without_unlinking() {
-    let srv = MiniPlex::start(10, Some("fresh-token"));
+    let srv = MiniPlex::start(LONG_FILM, Some("fresh-token"));
     let refresh_calls = Arc::new(AtomicUsize::new(0));
     let refresh_calls_bg = Arc::clone(&refresh_calls);
     let base_url = srv.base_url.clone();
@@ -391,7 +400,7 @@ fn drive_in_401_renews_token_without_unlinking() {
     unit.tap(500, 200);
 
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(5), |u| {
+        wait_until(&mut unit, &car, |u| {
             matches!(u.app.playback.screen(), Some(PlaybackScreen::Controls { loading: false, .. }))
         }),
         "401 with working refresher must renew token and play, got {:?}",
@@ -404,13 +413,13 @@ fn drive_in_401_renews_token_without_unlinking() {
 
 #[test]
 fn drive_in_401_without_renewal_shows_error_and_stays_linked() {
-    let srv = MiniPlex::start(10, Some("other-token"));
+    let srv = MiniPlex::start(LONG_FILM, Some("other-token"));
     let refresher: TokenRefresher = Arc::new(|_cancel| None);
     let (mut unit, car) = unit_with_server(&srv, "stale-token", Some(refresher));
     unit.tap(500, 200);
 
     assert!(
-        wait_until(&mut unit, &car, Duration::from_secs(5), |u| {
+        wait_until(&mut unit, &car, |u| {
             matches!(
                 u.app.playback.screen(),
                 Some(PlaybackScreen::Error { error: PlaybackError::ServerRefused })

@@ -9,7 +9,7 @@ fn main() -> ExitCode {
         target_arch = "arm",
         target_os = "linux",
         target_env = "gnu",
-        feature = "test-decoder"
+        feature = "video-playback"
     ))]
     {
         nac_app::gles_window(pages::DriveIn::new())
@@ -18,7 +18,7 @@ fn main() -> ExitCode {
         target_arch = "arm",
         target_os = "linux",
         target_env = "gnu",
-        feature = "test-decoder"
+        feature = "video-playback"
     )))]
     {
         nac_app::window(pages::DriveIn::new())

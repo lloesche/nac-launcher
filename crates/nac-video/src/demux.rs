@@ -291,6 +291,63 @@ fn parse_pes_timestamp(b: &[u8]) -> Option<u64> {
     Some((p32_30 << 30) | (p29_22 << 22) | (p21_15 << 15) | (p14_7 << 7) | p6_0)
 }
 
+/// The first H.264 SPS NAL unit (type 7) in `annex_b`, without its start code and the zeros that may
+/// follow it, so that two of them can be compared.
+#[cfg(feature = "vpu")]
+pub(crate) fn annexb_sps(annex_b: &[u8]) -> Option<&[u8]> {
+    let (_, nal) = scan_annexb_nals(annex_b).find(|(nal_type, _)| *nal_type == 7)?;
+    let start = nal.iter().position(|b| *b != 0)? + 1;
+    let end = nal.iter().rposition(|b| *b != 0)? + 1;
+    nal.get(start..end)
+}
+
+/// Extracts all H.264 SPS (type 7) and PPS (type 8) NAL units (with their start codes) from
+/// `annex_b`, returning `Some(bytes)` only when at least one SPS is present.
+pub fn extract_annexb_sps_pps(annex_b: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut has_sps = false;
+    for (nal_type, slice) in scan_annexb_nals(annex_b) {
+        if nal_type == 7 || nal_type == 8 {
+            if nal_type == 7 {
+                has_sps = true;
+            }
+            out.extend_from_slice(slice);
+        }
+    }
+    has_sps.then_some(out)
+}
+
+fn scan_annexb_nals(data: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut i = from;
+        while i + 3 <= data.len() {
+            if data[i] == 0 && data[i + 1] == 0 {
+                if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                    return Some((i, 4));
+                }
+                if data[i + 2] == 1 {
+                    return Some((i, 3));
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let mut next_sc = find_start_code(data, 0);
+    std::iter::from_fn(move || {
+        while let Some((pos, sc)) = next_sc {
+            let after = find_start_code(data, pos + sc);
+            next_sc = after;
+            let end = after.map_or(data.len(), |(p, _)| p);
+            if let Some(&nal_hdr) = data.get(pos + sc) {
+                return Some((nal_hdr & 0x1f, &data[pos..end]));
+            }
+        }
+        None
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +467,24 @@ mod tests {
         let t1 = u.unwrap_us(near_max);
         let t2 = u.unwrap_us(90_000);
         assert_eq!(t2 - t1, 2_000_000);
+    }
+
+    #[test]
+    fn annexb_sps_pps_extraction_handles_3_and_4_byte_start_codes() {
+        let idr_only = [0x00, 0x00, 0x00, 0x01, 0x65, 0xaa, 0xbb];
+        assert!(extract_annexb_sps_pps(&idr_only).is_none());
+
+        let with_params = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, // SPS (4-byte SC)
+            0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, // PPS (3-byte SC)
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, // IDR
+        ];
+        let extracted = extract_annexb_sps_pps(&with_params).expect("SPS+PPS");
+        assert_eq!(
+            extracted,
+            vec![
+                0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c
+            ]
+        );
     }
 }

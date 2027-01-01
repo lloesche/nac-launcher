@@ -4,3 +4,5 @@
 pub mod audio;
 pub mod decoder;
 pub mod demux;
+#[cfg(feature = "vpu")]
+pub mod vpu;

@@ -5,7 +5,7 @@
 //! can exercise every touch interaction: start, hide, pause, resume, tap-seek, drag-seek, real
 //! CAN brake release (`parked-only`), brake re-engage (`resume` on black), and Back.
 
-#[cfg(all(unix, feature = "test-decoder"))]
+#[cfg(all(unix, feature = "video-playback"))]
 fn main() -> std::process::ExitCode {
     use std::env;
     use std::fs;
@@ -34,8 +34,17 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    let hls_dir = std::path::PathBuf::from(
+        env::var("NAC_PIC_HLS_DIR").unwrap_or_else(|_| "/tmp/player-page".into()),
+    );
+    let has_hls_playlist = hls_dir.join("index.m3u8").is_file();
     let ts_path = env::var("NAC_PIC_TS").unwrap_or_else(|_| "/tmp/player-page/film.ts".into());
-    let ts_bytes = Arc::new(fs::read(&ts_path).expect("read NAC_PIC_TS"));
+    let ts_bytes = if has_hls_playlist {
+        Arc::new(Vec::new())
+    } else {
+        Arc::new(fs::read(&ts_path).expect("read NAC_PIC_TS"))
+    };
+    let duration_ms: u64 = if has_hls_playlist { 65_000 } else { 1_800_000 };
 
     let ca_key = KeyPair::generate().unwrap();
     let mut ca = CertificateParams::default();
@@ -68,6 +77,7 @@ fn main() -> std::process::ExitCode {
     let srv_done = Arc::new(AtomicBool::new(false));
     let srv_done_bg = Arc::clone(&srv_done);
     let ts_bg = Arc::clone(&ts_bytes);
+    let hls_dir_bg = hls_dir.clone();
 
     let _srv = thread::spawn(move || {
         while !srv_done_bg.load(Ordering::Acquire) {
@@ -83,19 +93,29 @@ fn main() -> std::process::ExitCode {
             let Ok(n) = sock.read(&mut buf) else { continue };
             let req = String::from_utf8_lossy(&buf[..n]);
             let path = req.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("/");
-            let body: Vec<u8> = if path.starts_with("/video/:/transcode/universal/decision") {
+            let path_no_q = path.split('?').next().unwrap_or(path);
+            let body: Vec<u8> = if path_no_q.starts_with("/video/:/transcode/universal/decision") {
                 br#"{"MediaContainer":{"generalDecisionCode":1000}}"#.to_vec()
-            } else if path.starts_with("/video/:/transcode/universal/start.m3u8") {
+            } else if path_no_q.starts_with("/video/:/transcode/universal/start.m3u8") {
                 b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1328000\nbase/index.m3u8\n".to_vec()
-            } else if path.ends_with("/index.m3u8") {
-                let mut m = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:60\n");
-                for i in 0..30 {
-                    m.push_str(&format!("#EXTINF:60.0,\n{i:05}.ts\n"));
+            } else if path_no_q.ends_with("/index.m3u8") {
+                if has_hls_playlist {
+                    fs::read(hls_dir_bg.join("index.m3u8")).unwrap_or_default()
+                } else {
+                    let mut m = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:60\n");
+                    for i in 0..30 {
+                        m.push_str(&format!("#EXTINF:60.0,\n{i:05}.ts\n"));
+                    }
+                    m.push_str("#EXT-X-ENDLIST\n");
+                    m.into_bytes()
                 }
-                m.push_str("#EXT-X-ENDLIST\n");
-                m.into_bytes()
-            } else if path.ends_with(".ts") {
-                (*ts_bg).clone()
+            } else if path_no_q.ends_with(".ts") {
+                if has_hls_playlist {
+                    let file = path_no_q.rsplit('/').next().unwrap_or("");
+                    fs::read(hls_dir_bg.join(file)).unwrap_or_default()
+                } else {
+                    (*ts_bg).clone()
+                }
             } else {
                 Vec::new()
             };
@@ -113,13 +133,37 @@ fn main() -> std::process::ExitCode {
         playback: PlaybackHost,
         http_cfg: Config,
         base_url: String,
+        duration_ms: u64,
         srv_done: Arc<AtomicBool>,
+        last_metrics: std::time::Instant,
+        presented: u64,
+    }
+
+    impl PageProbeApp {
+        fn log_metrics(&self, tag: &str) {
+            if let Some(m) = self.playback.metrics() {
+                eprintln!(
+                    "VPU_METRICS[{tag}] shown={} dropped={} presented={} av_avg_ms={:.2} av_max_ms={:.2} screen={:?}",
+                    m.frames_shown,
+                    m.frames_dropped,
+                    self.presented,
+                    m.av_diff_avg_ms,
+                    m.av_diff_max_ms,
+                    self.playback.screen(),
+                );
+            }
+        }
     }
 
     impl WindowApp for PageProbeApp {
         fn update(&mut self, car: &Car, window: Window, elapsed: Duration) -> WindowAction {
             let ended = self.playback.update(car, window, elapsed);
+            if self.playback.is_active() && self.last_metrics.elapsed() >= Duration::from_secs(5) {
+                self.last_metrics = std::time::Instant::now();
+                self.log_metrics("tick");
+            }
             if ended {
+                self.log_metrics("end");
                 eprintln!("PAGE_ENDED");
             }
             WindowAction::Keep
@@ -137,6 +181,10 @@ fn main() -> std::process::ExitCode {
 
         fn video_frame(&self) -> Option<Nv12Frame> {
             self.playback.video_frame()
+        }
+
+        fn on_submit_timing(&mut self, _timing: nac_app::SubmitTiming) {
+            self.presented = self.presented.saturating_add(1);
         }
 
         fn touch(&mut self, touch: Touch) {
@@ -160,7 +208,7 @@ fn main() -> std::process::ExitCode {
                 let info = PlaybackInfo {
                     title: "Amber Relay".into(),
                     subtitle: Some("S2 E2 · The Last Frequency".into()),
-                    duration_ms: 1_800_000,
+                    duration_ms: self.duration_ms,
                 };
                 self.playback.open(
                     self.http_cfg.clone(),
@@ -172,7 +220,7 @@ fn main() -> std::process::ExitCode {
                     PlayItem {
                         rating_key: "42".into(),
                         key: "/library/metadata/42".into(),
-                        duration_ms: 1_800_000,
+                        duration_ms: self.duration_ms,
                     },
                     info,
                     0,
@@ -191,6 +239,7 @@ fn main() -> std::process::ExitCode {
         }
 
         fn on_stop(&mut self) {
+            self.log_metrics("stop");
             self.playback.on_stop();
             self.srv_done.store(true, Ordering::Release);
         }
@@ -202,7 +251,10 @@ fn main() -> std::process::ExitCode {
         playback: PlaybackHost::new(),
         http_cfg: cfg,
         base_url: format!("https://127.0.0.1:{port}"),
+        duration_ms,
         srv_done,
+        last_metrics: std::time::Instant::now(),
+        presented: 0,
     };
 
     #[cfg(all(target_arch = "arm", target_os = "linux", target_env = "gnu"))]
@@ -215,7 +267,7 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-#[cfg(not(all(unix, feature = "test-decoder")))]
+#[cfg(not(all(unix, feature = "video-playback")))]
 fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }

@@ -9,6 +9,10 @@ use nac_draw::Nv12Frame;
 pub enum DecoderError {
     Decode(String),
     Unsupported(String),
+    /// Video hardware is already held by another process (e.g. CarPlay or unit media player).
+    Busy(String),
+    /// Hardware decoder library is missing or failed to initialize.
+    Unavailable(String),
 }
 
 impl fmt::Display for DecoderError {
@@ -16,6 +20,8 @@ impl fmt::Display for DecoderError {
         match self {
             Self::Decode(msg) => write!(f, "video decode failed: {msg}"),
             Self::Unsupported(msg) => write!(f, "video stream unsupported: {msg}"),
+            Self::Busy(msg) => write!(f, "video hardware busy: {msg}"),
+            Self::Unavailable(msg) => write!(f, "video decoder unavailable: {msg}"),
         }
     }
 }
@@ -33,8 +39,8 @@ pub struct DecodedFrame {
 pub trait VideoDecoder: Send {
     /// Feeds one H.264 Annex-B access unit and returns zero or more decoded frames.
     ///
-    /// Stream parameter sets (SPS/PPS) either arrive again at every keyframe (`is_keyframe == true`)
-    /// or must be retained by the decoder across [`VideoDecoder::reset`].
+    /// The caller sees to it that every keyframe (`is_keyframe == true`) comes with the stream's
+    /// parameter sets (SPS/PPS).
     fn decode(
         &mut self,
         access_unit: &[u8],

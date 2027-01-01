@@ -428,7 +428,7 @@ fn a_single_season_opens_without_its_series() {
     assert_eq!(unit.sent(), [Request::Episodes { season: "season 1".into() }]);
 }
 
-#[cfg(not(feature = "test-decoder"))]
+#[cfg(not(feature = "video-playback"))]
 #[test]
 fn a_film_only_says_that_it_cannot_be_played() {
     let mut unit = many_films();
@@ -440,7 +440,7 @@ fn a_film_only_says_that_it_cannot_be_played() {
     assert!(unit.picture() == before);
 }
 
-#[cfg(feature = "test-decoder")]
+#[cfg(feature = "video-playback")]
 #[test]
 fn a_film_without_a_route_opens_connection_error() {
     let mut unit = many_films();

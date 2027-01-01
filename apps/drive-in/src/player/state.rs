@@ -46,6 +46,7 @@ pub enum PlaybackError {
     Connection,
     ServerRefused,
     Audio,
+    VideoBusy,
     Other,
 }
 
@@ -55,6 +56,7 @@ impl PlaybackError {
             Self::Connection => "Connection lost.",
             Self::ServerRefused => "The server couldn't play this film on this device.",
             Self::Audio => "Couldn't switch sound to this film.",
+            Self::VideoBusy => "Video is in use by another source.",
             Self::Other => "Couldn't play this film.",
         }
     }

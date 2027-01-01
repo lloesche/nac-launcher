@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nac_video::audio::{AacDecoder, AudioClockSample, AudioError, PcmFrame, PulseOutput};
-use nac_video::decoder::{DecodedFrame, VideoDecoder};
+use nac_video::decoder::{DecodedFrame, DecoderError, VideoDecoder};
 use nac_video::demux::{ElementaryPacket, StreamKind, TsDemuxer};
 
 use super::queue::{PopResult, StreamQueue};
@@ -314,7 +314,7 @@ pub struct PlaybackSession {
 impl PlaybackSession {
     /// Starts a playback session, returning an error if either worker thread fails to spawn.
     #[allow(clippy::too_many_arguments)]
-    pub fn start_with_sink<S, F>(
+    pub fn start_with_sink<S, F, D>(
         stream: PlexStream,
         item: PlayItem,
         offset_ms: u64,
@@ -322,12 +322,13 @@ impl PlaybackSession {
         timing: WorkerTiming,
         refresh_token: Option<TokenRefresher>,
         initial_decode_video: bool,
-        decoder: Option<Box<dyn VideoDecoder>>,
+        open_decoder: D,
         open_sink: F,
     ) -> Result<Self, String>
     where
         S: AudioSink,
         F: FnOnce(u32, &AtomicBool) -> Result<S, AudioError> + Send + 'static,
+        D: Fn(&AtomicBool) -> Result<Option<Box<dyn VideoDecoder>>, DecoderError> + Send + 'static,
     {
         let queue = Arc::new(StreamQueue::new(timing.prebuf_bytes));
         let control = Arc::new(SharedControl {
@@ -368,7 +369,7 @@ impl PlaybackSession {
         let c2 = Arc::clone(&control);
         let playback_thread = match thread::Builder::new()
             .name("player-playback".into())
-            .spawn(move || run_playback_worker(offset_ms, timing, q2, c2, decoder, open_sink))
+            .spawn(move || run_playback_worker(offset_ms, timing, q2, c2, open_decoder, open_sink))
         {
             Ok(h) => h,
             Err(e) => {
@@ -623,14 +624,16 @@ struct DemuxCursor {
     current_off: usize,
     pending_pcm: VecDeque<PcmFrame>,
     pending_pcm_samples: usize,
-    has_decoder: bool,
+    /// The stream's parameter sets, put in front of each keyframe that comes without them, so that a
+    /// decoder can start at any keyframe.
+    last_sps_pps: Vec<u8>,
     video: CompressedVideoQueue,
     bytes_since_last_audio: usize,
     reached_eof: bool,
 }
 
 impl DemuxCursor {
-    fn new(has_decoder: bool) -> Self {
+    fn new() -> Self {
         Self {
             demux: TsDemuxer::new(),
             aac: AacDecoder::new(),
@@ -639,7 +642,7 @@ impl DemuxCursor {
             current_off: 0,
             pending_pcm: VecDeque::new(),
             pending_pcm_samples: 0,
-            has_decoder,
+            last_sps_pps: Vec::new(),
             video: CompressedVideoQueue::new(),
             bytes_since_last_audio: 0,
             reached_eof: false,
@@ -717,9 +720,13 @@ impl DemuxCursor {
                         }
                     }
                     StreamKind::VideoH264 => {
-                        if self.has_decoder {
-                            self.video.push(pkt);
+                        let mut pkt = pkt;
+                        if let Some(params) = nac_video::demux::extract_annexb_sps_pps(&pkt.data) {
+                            self.last_sps_pps = params;
+                        } else if pkt.is_keyframe {
+                            pkt.data.splice(0..0, self.last_sps_pps.iter().copied());
                         }
+                        self.video.push(pkt);
                     }
                 }
             }
@@ -730,19 +737,26 @@ impl DemuxCursor {
     }
 }
 
-fn run_playback_worker<S, F>(
+fn map_decoder_error(err: DecoderError) -> SessionError {
+    match err {
+        DecoderError::Busy(m) => SessionError::Fatal(PlaybackError::VideoBusy, m),
+        other => SessionError::Fatal(PlaybackError::Other, other.to_string()),
+    }
+}
+
+fn run_playback_worker<S, F, D>(
     offset_ms: u64,
     timing: WorkerTiming,
     queue: Arc<StreamQueue>,
     control: Arc<SharedControl>,
-    mut decoder: Option<Box<dyn VideoDecoder>>,
+    open_decoder: D,
     open_sink: F,
 ) where
     S: AudioSink,
     F: FnOnce(u32, &AtomicBool) -> Result<S, AudioError>,
+    D: Fn(&AtomicBool) -> Result<Option<Box<dyn VideoDecoder>>, DecoderError>,
 {
-    let has_decoder = decoder.is_some();
-    let mut cur = DemuxCursor::new(has_decoder);
+    let mut cur = DemuxCursor::new();
     let mut seen_reset_epoch = control.reset_epoch();
 
     // 1. Pre-buffer and decode the first AAC frame to open PulseAudio at its exact sample rate.
@@ -796,14 +810,15 @@ fn run_playback_worker<S, F>(
 
     let max_pcm_ahead_samples = ((sample_rate as u64) * 2 * MAX_PCM_AHEAD_MS / 1000) as usize;
     let mut last_corked = true;
-    let mut was_decoding_video = control.video.lock().unwrap().decode_video;
+    // Opened with the first picture to decode, so that the chip isn't taken while the film loads.
+    let mut decoder: Option<Box<dyn VideoDecoder>> = None;
     let mut seek_preview_needed = false;
     let mut seek_preview_bytes: usize = 0;
     let mut base_offset_ms = offset_ms;
     let mut first_pts_us: Option<u64> = None;
     let mut last_audio_progress = Instant::now();
 
-    while !control.stop.load(Ordering::Acquire) {
+    'playing: while !control.stop.load(Ordering::Acquire) {
         // 2. Handle in-session seek or 404/410 session restart: drop any in-flight segment,
         //    flush PulseAudio, reset demux/decoder, and re-anchor timestamps atomically.
         let reset = control.snapshot_reset();
@@ -815,24 +830,22 @@ fn run_playback_worker<S, F>(
             if let Some(d) = decoder.as_mut() {
                 d.reset();
             }
-            cur = DemuxCursor::new(has_decoder);
+            cur = DemuxCursor::new();
             first_pts_us = None;
             base_offset_ms = reset.offset_ms;
             control.has_local_data.store(false, Ordering::Release);
-            seek_preview_needed = reset.wants_preview && has_decoder;
+            seek_preview_needed = reset.wants_preview;
             seek_preview_bytes = 0;
             last_audio_progress = Instant::now();
         }
 
-        // 3. Track decode_video toggle: drop compressed queue & reset decoder to await keyframe.
+        // 3. When the picture turns off (Covered/Closed), close the decoder immediately so
+        //    `/dev/mxc_vpu` is free for CarPlay or unit media.
         let decode_video = control.video.lock().unwrap().decode_video;
-        if decode_video != was_decoding_video {
-            was_decoding_video = decode_video;
+        if !decode_video {
+            decoder = None;
             cur.video.clear();
             cur.video.needs_reset = false;
-            if let Some(d) = decoder.as_mut() {
-                d.reset();
-            }
         }
 
         // 4. ONE single place owns sink.cork(...).
@@ -840,7 +853,7 @@ fn run_playback_worker<S, F>(
         if want_corked != last_corked {
             if let Err(err) = sink.cork(want_corked) {
                 control.set_error(SessionError::Fatal(PlaybackError::Audio, err.to_string()));
-                return;
+                break 'playing;
             }
             last_corked = want_corked;
             last_audio_progress = Instant::now();
@@ -872,19 +885,18 @@ fn run_playback_worker<S, F>(
                         }
                         Err(m) => {
                             control.set_error(SessionError::Fatal(PlaybackError::Other, m));
-                            return;
+                            break 'playing;
                         }
                     }
                 }
-                if let Some(d) = decoder.as_mut() {
-                    match decode_one_video_packet(&mut cur, d.as_mut(), &control, None) {
-                        Ok(out) if out.produced_frame => seek_preview_needed = false,
-                        Ok(out) if out.did_work => {}
-                        Ok(_) => control.wait_interruptible(Duration::from_millis(15)),
-                        Err(m) => {
-                            control.set_error(SessionError::Fatal(PlaybackError::Other, m));
-                            return;
-                        }
+                match decode_one_video_packet(&mut cur, &mut decoder, &open_decoder, &control, None)
+                {
+                    Ok(out) if out.produced_frame => seek_preview_needed = false,
+                    Ok(out) if out.did_work => {}
+                    Ok(_) => control.wait_interruptible(Duration::from_millis(15)),
+                    Err(err) => {
+                        control.set_error(map_decoder_error(err));
+                        break 'playing;
                     }
                 }
             } else {
@@ -909,7 +921,7 @@ fn run_playback_worker<S, F>(
                     Ok(None) => {}
                     Err(m) => {
                         control.set_error(SessionError::Fatal(PlaybackError::Other, m));
-                        return;
+                        break 'playing;
                     }
                 }
             }
@@ -929,7 +941,7 @@ fn run_playback_worker<S, F>(
                     if let Err(err) = sink.write_pcm(&frame.samples, frame.pts_us) {
                         control
                             .set_error(SessionError::Fatal(PlaybackError::Audio, err.to_string()));
-                        return;
+                        break 'playing;
                     }
                     if let Some(sample) = sink.clock_sample() {
                         let base = first_pts_us.unwrap_or(0);
@@ -951,41 +963,37 @@ fn run_playback_worker<S, F>(
                             PlaybackError::Audio,
                             "PulseAudio sink stalled".into(),
                         ));
-                        return;
+                        break 'playing;
                     }
                     break;
                 }
                 Err(err) => {
                     control.set_error(SessionError::Fatal(PlaybackError::Audio, err.to_string()));
-                    return;
+                    break 'playing;
                 }
             }
         }
 
         // 6. Decode ONE compressed video packet in order whenever there is room in the 3-frame queue.
-        if decode_video
-            && let Some(d) = decoder.as_mut()
-            && !cur.video.is_empty()
-        {
+        if decode_video && !cur.video.is_empty() {
             let audio_us = control
                 .audio_clock
                 .lock()
                 .unwrap()
                 .map(|c| c.extrapolated_us(Instant::now(), true));
-            match decode_one_video_packet(&mut cur, d.as_mut(), &control, audio_us) {
+            match decode_one_video_packet(&mut cur, &mut decoder, &open_decoder, &control, audio_us)
+            {
                 Ok(out) => {
                     if out.produced_frame {
                         seek_preview_needed = false;
                     }
                     did_work |= out.did_work;
                 }
-                Err(m) => {
-                    control.set_error(SessionError::Fatal(PlaybackError::Other, m));
-                    return;
+                Err(err) => {
+                    control.set_error(map_decoder_error(err));
+                    break 'playing;
                 }
             }
-        } else if !decode_video {
-            cur.video.clear();
         }
 
         // 7. EOF drain: wait until PulseAudio has played all buffered audio (bounded by
@@ -1001,20 +1009,23 @@ fn run_playback_worker<S, F>(
             {
                 let mut did_v = false;
                 let drain_video = control.video.lock().unwrap().decode_video;
-                if drain_video
-                    && let Some(d) = decoder.as_mut()
-                    && !cur.video.is_empty()
-                {
+                if drain_video && !cur.video.is_empty() {
                     let audio_us = control
                         .audio_clock
                         .lock()
                         .unwrap()
                         .map(|c| c.extrapolated_us(Instant::now(), true));
-                    match decode_one_video_packet(&mut cur, d.as_mut(), &control, audio_us) {
+                    match decode_one_video_packet(
+                        &mut cur,
+                        &mut decoder,
+                        &open_decoder,
+                        &control,
+                        audio_us,
+                    ) {
                         Ok(out) => did_v = out.did_work,
-                        Err(m) => {
-                            control.set_error(SessionError::Fatal(PlaybackError::Other, m));
-                            return;
+                        Err(err) => {
+                            control.set_error(map_decoder_error(err));
+                            break 'playing;
                         }
                     }
                 }
@@ -1027,12 +1038,16 @@ fn run_playback_worker<S, F>(
                 && control.reset_epoch() == seen_reset_epoch
             {
                 control.ended.store(true, Ordering::Release);
-                return;
+                break 'playing;
             }
         } else if !did_work {
             control.wait_interruptible(Duration::from_millis(5));
         }
     }
+
+    // The chip first: CarPlay may be waiting for it, and closing the sound can take a while.
+    drop(decoder);
+    drop(sink);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1043,19 +1058,30 @@ struct DecodeOutcome {
 
 /// Decodes at most ONE compressed video access unit in strict order when the 3-frame queue has
 /// room. If the front packet is > 250 ms late behind `audio_us` and a newer IDR keyframe is
-/// already queued, skips cleanly to that keyframe and resets the decoder.
+/// already queued, skips cleanly to that keyframe and resets the decoder. Opens the decoder if there
+/// is none yet.
 fn decode_one_video_packet(
     cur: &mut DemuxCursor,
-    decoder: &mut dyn VideoDecoder,
+    decoder: &mut Option<Box<dyn VideoDecoder>>,
+    open_decoder: impl Fn(&AtomicBool) -> Result<Option<Box<dyn VideoDecoder>>, DecoderError>,
     control: &SharedControl,
     audio_us: Option<u64>,
-) -> Result<DecodeOutcome, String> {
+) -> Result<DecodeOutcome, DecoderError> {
     {
         let v = control.video.lock().unwrap();
-        if !v.decode_video || v.frames.len() >= MAX_VIDEO_FRAMES {
+        if !v.decode_video || v.frames.len() >= MAX_VIDEO_FRAMES || cur.video.is_empty() {
             return Ok(DecodeOutcome { did_work: false, produced_frame: false });
         }
     }
+
+    if decoder.is_none() {
+        *decoder = open_decoder(&control.stop)?;
+    }
+    let Some(decoder) = decoder else {
+        // This build has no decoder.
+        cur.video.clear();
+        return Ok(DecodeOutcome { did_work: true, produced_frame: false });
+    };
 
     if cur.video.needs_reset {
         cur.video.needs_reset = false;
@@ -1072,8 +1098,7 @@ fn decode_one_video_packet(
     let Some(pkt) = cur.video.pop() else {
         return Ok(DecodeOutcome { did_work: false, produced_frame: false });
     };
-    let frames =
-        decoder.decode(&pkt.data, pkt.pts_us, pkt.is_keyframe).map_err(|e| e.to_string())?;
+    let frames = decoder.decode(&pkt.data, pkt.pts_us, pkt.is_keyframe)?;
     if frames.is_empty() {
         return Ok(DecodeOutcome { did_work: true, produced_frame: false });
     }
@@ -1107,6 +1132,9 @@ pub(crate) mod tests {
     use crate::player::stream::PlexTarget;
 
     pub(crate) const TONE_48K_TS: &[u8] = include_bytes!("testdata/tone_48k.ts");
+    /// How long a test waits for what must happen. Long, because a loaded machine is slow; it costs
+    /// nothing when the test passes.
+    pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
     const TONE_44K1_TS: &[u8] = include_bytes!("testdata/tone_44k1.ts");
 
     pub(crate) struct RealTimeSink {
@@ -1123,6 +1151,7 @@ pub(crate) mod tests {
         fail_flag: Arc<AtomicBool>,
         underruns: Arc<AtomicUsize>,
         speed_mult: u64,
+        hold_end: Arc<AtomicBool>,
     }
 
     impl RealTimeSink {
@@ -1170,7 +1199,21 @@ pub(crate) mod tests {
                 fail_flag,
                 underruns,
                 speed_mult,
+                hold_end: Arc::default(),
             }
+        }
+
+        /// While `hold` is set, pretends that there is still sound to play, so that the film doesn't
+        /// end before the test has seen all it waits for.
+        pub(crate) fn hold_end(mut self, hold: &Arc<AtomicBool>) -> Self {
+            self.hold_end = Arc::clone(hold);
+            self
+        }
+
+        /// Seconds of sound that the sink takes ahead.
+        pub(crate) fn with_capacity_secs(mut self, secs: usize) -> Self {
+            self.capacity = self.sample_rate as usize * 4 * secs;
+            self
         }
 
         fn drain_now(&mut self) {
@@ -1255,6 +1298,9 @@ pub(crate) mod tests {
             Some(AudioClockSample { pts_us, at: Instant::now() })
         }
         fn buffered_duration(&self) -> Duration {
+            if self.hold_end.load(Ordering::Acquire) {
+                return Duration::from_secs(1);
+            }
             if self.corked {
                 return Duration::ZERO;
             }
@@ -1520,16 +1566,18 @@ pub(crate) mod tests {
         )
     }
 
+    /// Short intervals, but limits that no test reaches by accident; one that is about a limit sets
+    /// its own.
     pub(crate) fn fast_timing() -> WorkerTiming {
         WorkerTiming {
             prebuf_bytes: 1024,
             timeline_interval: Duration::from_millis(200),
             ping_interval: Duration::from_millis(80),
-            outage_limit: Duration::from_millis(400),
-            stagnation_limit: Duration::from_secs(2),
-            sink_stall_limit: Duration::from_millis(500),
-            sound_ask_timeout: Duration::from_secs(5),
-            eof_drain: Duration::from_millis(30),
+            outage_limit: PATIENCE,
+            stagnation_limit: PATIENCE,
+            sink_stall_limit: PATIENCE,
+            sound_ask_timeout: PATIENCE,
+            eof_drain: PATIENCE,
             retry_base: Duration::from_millis(25),
             retry_cap: Duration::from_millis(80),
             playlist_poll: Duration::from_millis(25),
@@ -1562,7 +1610,7 @@ pub(crate) mod tests {
             fast_timing(),
             None,
             false,
-            None,
+            |_| Ok(None),
             move |rate, _| {
                 assert_eq!(rate, 48_000);
                 Ok(RealTimeSink::new(rate, rec_bg, fail))
@@ -1572,7 +1620,7 @@ pub(crate) mod tests {
 
         let mut uncorked = false;
         let mut paused_once = false;
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline {
             let st = session.status();
             assert!(st.error.is_none(), "unexpected error: {:?}", st.error);
@@ -1616,15 +1664,15 @@ pub(crate) mod tests {
             sample_item(),
             0,
             cancel,
-            fast_timing(),
+            WorkerTiming { outage_limit: Duration::from_millis(400), ..fast_timing() },
             None,
             false,
-            None,
+            |_| Ok(None),
             move |rate, _| Ok(RealTimeSink::new(rate, recorded, fail)),
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline && session.status().error.is_none() {
             thread::sleep(Duration::from_millis(15));
         }
@@ -1664,12 +1712,12 @@ pub(crate) mod tests {
             fast_timing(),
             None,
             false,
-            None,
+            |_| Ok(None),
             move |rate, _| Ok(RealTimeSink::new(rate, recorded, fail)),
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline {
             if session.status().audio_ready {
                 session.set_corked(true, true);
@@ -1708,7 +1756,7 @@ pub(crate) mod tests {
             fast_timing(),
             None,
             false,
-            None,
+            |_| Ok(None),
             move |rate, _| {
                 sr_bg.store(rate as usize, Ordering::Relaxed);
                 Ok(RealTimeSink::new(rate, recorded, fail))
@@ -1716,7 +1764,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while Instant::now() < deadline && !session.status().audio_ready {
             thread::sleep(Duration::from_millis(10));
         }

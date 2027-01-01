@@ -18,9 +18,9 @@ mod load;
 mod look;
 mod pictures;
 mod pins;
-#[cfg(any(test, feature = "test-decoder"))]
+#[cfg(any(test, feature = "video-playback"))]
 pub mod playback;
-#[cfg(any(test, feature = "test-decoder"))]
+#[cfg(any(test, feature = "video-playback"))]
 pub mod playback_draw;
 mod rows;
 mod scroll;
@@ -56,11 +56,11 @@ const EVENTS_PER_STEP: usize = 64;
 const BACK: Rect = Rect::new(0.0, 0.0, 72.0, HEADER_HEIGHT);
 const NOTICE_TIME: Duration = Duration::from_millis(2500);
 
-#[cfg(not(feature = "test-decoder"))]
+#[cfg(not(feature = "video-playback"))]
 #[derive(Default)]
 struct PlaybackHost;
 
-#[cfg(not(feature = "test-decoder"))]
+#[cfg(not(feature = "video-playback"))]
 impl PlaybackHost {
     fn new() -> Self {
         Self
@@ -91,7 +91,7 @@ impl PlaybackHost {
     fn on_stop(&mut self) {}
 }
 
-#[cfg(feature = "test-decoder")]
+#[cfg(feature = "video-playback")]
 use playback::PlaybackHost;
 
 /// What the pages use of [`Service`], so that tests can do without a network.
@@ -101,7 +101,7 @@ pub trait Backend {
     fn saved(&self) -> &Saved;
     fn pin(&mut self, server: SavedServer, libraries: Vec<String>);
     fn rest(&self);
-    #[cfg(feature = "test-decoder")]
+    #[cfg(feature = "video-playback")]
     fn play_target(&self) -> Option<crate::plex::PlayTarget> {
         None
     }
@@ -128,7 +128,7 @@ impl Backend for Service {
         Service::rest(self);
     }
 
-    #[cfg(feature = "test-decoder")]
+    #[cfg(feature = "video-playback")]
     fn play_target(&self) -> Option<crate::plex::PlayTarget> {
         Service::play_target(self)
     }

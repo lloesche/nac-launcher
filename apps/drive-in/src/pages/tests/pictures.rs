@@ -1,7 +1,7 @@
 //! The main states of all pages, compared with the pictures in `tests/pages`.
 
 use std::path::Path;
-#[cfg(not(feature = "test-decoder"))]
+#[cfg(not(feature = "video-playback"))]
 use std::time::Duration;
 
 use nac_app::{Touch, WindowApp};
@@ -131,12 +131,12 @@ fn series() {
     unit.settle();
     check(&unit, "series");
     unit.tap(500, 200);
-    #[cfg(not(feature = "test-decoder"))]
+    #[cfg(not(feature = "video-playback"))]
     {
         check(&unit, "notice");
         unit.steps(Duration::from_secs(3));
     }
-    #[cfg(feature = "test-decoder")]
+    #[cfg(feature = "video-playback")]
     {
         assert_eq!(
             unit.app.playback.screen(),

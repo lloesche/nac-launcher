@@ -9,8 +9,12 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Internal umbrella feature enabled by any compiled video decoder (`test-decoder` or `vpu-decoder`).
+video-playback = []
 # Test-only pattern video decoder for emulator verification; MUST NOT be enabled in release bundles.
-test-decoder = []
+test-decoder = ["video-playback"]
+# Real i.MX6 libvpu.so.4 hardware video decoder; opt-in until real-car verification passes.
+vpu-decoder = ["video-playback", "nac-video/vpu"]
 
 [dependencies]
 nac-app = { path = "../../crates/nac-app" }
