@@ -329,8 +329,7 @@ fn build_manifest(app_bytes: &[u8], launcher_bytes: &[u8]) -> Vec<u8> {
          [launcher]\nversion = \"0.2.0\"\nfile = \"nac-launcher-0.2.0.nacb\"\n\
          sha256 = \"{}\"\n\n\
          [[apps]]\nid = \"van-diesel\"\nname = \"Van Diesel\"\nversion = \"0.2.0\"\n\
-         file = \"van-diesel-0.2.0.nacb\"\nsha256 = \"{}\"\n\
-         min_launcher_version = \"0.1.0\"\n",
+         file = \"van-diesel-0.2.0.nacb\"\nsha256 = \"{}\"\n",
         sha256_hex(launcher_bytes),
         sha256_hex(app_bytes),
     )
@@ -721,7 +720,6 @@ fn end_to_end_check_install_and_offline_revert_on_real_apps_dir() {
         systemd_dir,
         runtime_dir: runtime_dir.clone(),
         launcher_bin: "/mnt/mmc_ovip_rw/launcher/nac-launcher".to_owned(),
-        require_arm_elf: false,
         services: FakeServices { running: true },
     };
 
@@ -814,25 +812,20 @@ fn launcher_reads_the_release_packers_manifest_and_packages() {
     let bundle = root.join("bundle");
     fs::create_dir_all(bundle.join("launcher/glibc")).unwrap();
     fs::create_dir_all(bundle.join("apps/demo")).unwrap();
-    let mut elf = vec![0u8; 64];
-    elf[0..6].copy_from_slice(b"\x7fELF\x01\x01");
-    elf[18..20].copy_from_slice(&[40, 0]);
-    fs::write(bundle.join("launcher/nac-launcher"), &elf).unwrap();
-    fs::write(bundle.join("launcher/glibc/ld-linux.so.3"), &elf).unwrap();
+    fs::write(bundle.join("launcher/nac-launcher"), b"launcher").unwrap();
+    fs::write(bundle.join("launcher/glibc/ld-linux.so.3"), b"ld").unwrap();
     fs::write(
         bundle.join("apps/demo/app.toml"),
         "id = \"demo\"\nversion = \"0.2.0\"\nname = \"Demo\"\nprogram = \"demo\"\nkind = \"task\"\n",
     )
     .unwrap();
-    fs::write(bundle.join("apps/demo/demo"), &elf).unwrap();
+    fs::write(bundle.join("apps/demo/demo"), b"demo").unwrap();
     let setup = root.join("nac-launcher-setup");
-    fs::write(&setup, &elf).unwrap();
+    fs::write(&setup, b"setup").unwrap();
     let out = root.join("out");
 
-    nac_launcher_setup::packages::build_release_packages(
-        "0.2.0", "latest", &bundle, &setup, &out, None,
-    )
-    .unwrap();
+    nac_launcher_setup::packages::build_release_packages("0.2.0", "latest", &bundle, &setup, &out)
+        .unwrap();
     let manifest = UpdateManifest::parse(&fs::read(out.join("update.toml")).unwrap()).unwrap();
     assert_eq!(
         manifest.package_url_with_base(RELEASE_DOWNLOAD_BASE, &manifest.apps[0].file),

@@ -226,9 +226,6 @@ fn run_app_update(
     let manifest = read_cached_manifest(&cfg.runtime_dir)
         .ok_or_else(|| "Check for updates first.".to_owned())?;
     let pkg = manifest.app(id).ok_or_else(|| format!("App '{id}' is not in the update list."))?;
-    if cfg.launcher_version < pkg.min_launcher_version {
-        return Err(format!("Update the launcher to {} first.", pkg.min_launcher_version));
-    }
 
     // Check before spending mobile data, and re-check right before the exchange below.
     verify_live_app_for_update(&cfg.apps_dir, id, pkg.version)?;

@@ -228,7 +228,6 @@ fn sample_update_manifest() -> UpdateManifest {
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "van-diesel-0.2.0.nacb".to_owned(),
                 sha256: hash.clone(),
-                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
             AppPackage {
                 id: AppId::parse("light-foot").unwrap(),
@@ -236,7 +235,6 @@ fn sample_update_manifest() -> UpdateManifest {
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "light-foot-0.2.0.nacb".to_owned(),
                 sha256: hash.clone(),
-                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
             AppPackage {
                 id: AppId::parse("road-notes").unwrap(),
@@ -244,7 +242,6 @@ fn sample_update_manifest() -> UpdateManifest {
                 version: AppVersion::parse("0.1.0").unwrap(),
                 file: "road-notes-0.1.0.nacb".to_owned(),
                 sha256: hash,
-                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
         ],
     }
@@ -362,7 +359,6 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "light-foot-0.2.0.nacb".to_owned(),
                 sha256: hash.clone(),
-                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
             AppPackage {
                 id: AppId::parse("drive-in").unwrap(),
@@ -370,7 +366,6 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
                 version: AppVersion::parse("0.1.0").unwrap(),
                 file: "drive-in-0.1.0.nacb".to_owned(),
                 sha256: hash.clone(),
-                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
             AppPackage {
                 id: AppId::parse("start-stop-stopper").unwrap(),
@@ -378,7 +373,6 @@ fn stop_test_launcher(stopper_state: ActiveState) -> Launcher {
                 version: AppVersion::parse("0.2.0").unwrap(),
                 file: "start-stop-stopper-0.2.0.nacb".to_owned(),
                 sha256: hash,
-                min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
             },
         ],
     };

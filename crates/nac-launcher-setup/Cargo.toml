@@ -16,7 +16,7 @@ libc = "0.2"
 [target.'cfg(not(target_arch = "arm"))'.dependencies]
 serde = { version = "1", default-features = false, features = ["derive", "std"] }
 sha2 = { version = "0.10", default-features = false, features = ["std"] }
-toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+toml = { version = "0.8", default-features = false, features = ["display"] }
 
 [lints]
 workspace = true

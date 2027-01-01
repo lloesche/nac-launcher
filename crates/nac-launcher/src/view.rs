@@ -216,11 +216,7 @@ fn installed_app_info_row(input: &PageInput<'_>, app: &AppManifest, y: i32) -> I
     } else {
         let (action, enabled) = if let Some(pkg) = upd.manifest.and_then(|m| m.app(&app.id)) {
             if pkg.version > app.version {
-                if upd.launcher_version < pkg.min_launcher_version {
-                    (InfoRowAction::NeedsLauncher(pkg.min_launcher_version.to_string()), false)
-                } else {
-                    (InfoRowAction::UpdateTo(pkg.version.to_string()), !upd.busy)
-                }
+                (InfoRowAction::UpdateTo(pkg.version.to_string()), !upd.busy)
             } else {
                 (InfoRowAction::UpToDate, false)
             }
@@ -268,8 +264,6 @@ fn uninstalled_app_info_row(upd: &UpdateViewInput<'_>, pkg: &AppPackage, y: i32)
     let op_app = UpdateOp::App(pkg.id.clone());
     let (action, action_enabled) = if let Some(prog) = active_progress(upd, &op_app) {
         (prog, false)
-    } else if upd.launcher_version < pkg.min_launcher_version {
-        (InfoRowAction::NeedsLauncher(pkg.min_launcher_version.to_string()), false)
     } else {
         (InfoRowAction::Install, !upd.busy)
     };

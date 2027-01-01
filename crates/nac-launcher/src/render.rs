@@ -550,13 +550,6 @@ fn draw_info_row_actions(
                 .on_baseline();
             canvas.text("Install", (a.action_center_x as f32, row_y + 59.0), &style);
         }
-        InfoRowAction::NeedsLauncher(min_ver) => {
-            let col = Color::rgb(if busy { palette::MUTED_LABEL } else { palette::AMBER });
-            let style = TextStyle::new(18.0, col).align(Align::Center).on_baseline();
-            canvas.text("Needs launcher", (a.action_center_x as f32, row_y + 45.0), &style);
-            let trimmed = ellipsize(min_ver, &style, (a.action_width - 8) as f32);
-            canvas.text(&trimmed, (a.action_center_x as f32, row_y + 70.0), &style);
-        }
         InfoRowAction::Progress { label, percent } => {
             let lbl_style =
                 TextStyle::new(20.0, Color::rgb(palette::BLUE)).align(Align::Left).on_baseline();

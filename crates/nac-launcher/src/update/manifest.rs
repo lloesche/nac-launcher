@@ -51,7 +51,6 @@ pub struct AppPackage {
     pub version: AppVersion,
     pub file: String,
     pub sha256: String,
-    pub min_launcher_version: AppVersion,
 }
 
 impl UpdateManifest {
@@ -90,7 +89,6 @@ mod tests {
             "version = \"0.2.0\"\n",
             "file = \"van-diesel-0.2.0.nacb\"\n",
             "sha256 = \"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\"\n",
-            "min_launcher_version = \"0.1.0\"\n",
         );
         let m = UpdateManifest::parse(raw.as_bytes()).unwrap();
         assert_eq!(

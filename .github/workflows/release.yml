@@ -88,29 +88,12 @@ jobs:
       - name: Build per-app and launcher update packages
         env:
           RELEASE_TAG: ${{ steps.name.outputs.release_tag }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           version=$(bash release/pack.sh version)
-          mkdir -p prev-release packages-out
-          # Only a tagged release is compared with the one before: on `main` an app may change
-          # without a new version number.
-          prev_tag=
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            # Fail immediately on any GitHub API error so unchanged-app checks are never skipped.
-            prev_tag=$(gh release list --exclude-drafts --exclude-pre-releases \
-              --json tagName,isLatest --jq '[.[] | select(.isLatest)][0].tagName // empty')
-          fi
-          if [ -n "$prev_tag" ]; then
-            assets=$(gh release view "$prev_tag" --json assets --jq '.assets[].name')
-            if printf '%s\n' "$assets" | grep -Fxq update.toml; then
-              gh release download "$prev_tag" --pattern update.toml --dir prev-release --clobber
-            fi
-          fi
+          mkdir -p packages-out
           cargo run --release --locked -p nac-launcher-setup --example pack_packages -- \
-            "$version" "${RELEASE_TAG:-latest}" arm-out/bundle arm-out/nac-launcher-setup packages-out \
-            --prev-dir prev-release
+            "$version" "${RELEASE_TAG:-latest}" arm-out/bundle arm-out/nac-launcher-setup packages-out
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: update-packages
@@ -240,8 +223,6 @@ jobs:
     # Runs nothing from the repository.
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -258,9 +239,6 @@ jobs:
         with:
           name: glibc-sources
           path: sources
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: out/nac-launcher-*
       - name: Upload hash-named sources archive if needed
         if: env.HAS_SOURCES == 'true'
         run: |
@@ -318,8 +296,6 @@ jobs:
     # Runs nothing from the repository.
     permissions:
       contents: write
-      id-token: write
-      attestations: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -345,12 +321,6 @@ jobs:
           cd out
           sha256sum -- * >SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            out/nac-launcher-*.zip
-            out/nac-launcher-*.tar.gz
-            out/*.nacb
       - name: Publish tagged release
         run: |
           cat >notes.md <<'END'

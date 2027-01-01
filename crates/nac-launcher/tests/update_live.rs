@@ -137,8 +137,7 @@ fn live_app_update_revert_and_failure_modes_on_unit() {
          [launcher]\nversion = \"0.2.0\"\nfile = \"nac-launcher-0.2.0.nacb\"\n\
          sha256 = \"{}\"\n\n\
          [[apps]]\nid = \"demo\"\nname = \"Demo\"\nversion = \"0.2.0\"\n\
-         file = \"demo-0.2.0.nacb\"\nsha256 = \"{v2_sha}\"\n\
-         min_launcher_version = \"0.1.0\"\n",
+         file = \"demo-0.2.0.nacb\"\nsha256 = \"{v2_sha}\"\n",
         "00".repeat(32),
     );
     UpdateManifest::parse(manifest.as_bytes()).expect("host self-check of the manifest");

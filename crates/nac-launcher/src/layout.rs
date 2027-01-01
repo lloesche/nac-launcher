@@ -620,8 +620,6 @@ pub enum InfoRowAction {
     UpdateTo(String),
     /// Actionable install button for an uninstalled bundled app.
     Install,
-    /// Inactive status when the update requires a newer launcher version.
-    NeedsLauncher(String),
     /// Active operation progress replacing both the primary and revert cells.
     Progress { label: String, percent: Option<u8> },
 }

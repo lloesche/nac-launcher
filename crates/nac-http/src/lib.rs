@@ -93,8 +93,8 @@ pub enum RedirectPolicy {
     /// Follow HTTPS redirects only to the original request host or one of the listed hosts
     /// (ASCII case-insensitive).
     AllowHosts(Vec<String>),
-    /// Follow redirects to any HTTPS host (intended for signed/hashed downloads whose CDN host may
-    /// change).
+    /// Follow redirects to any HTTPS host (intended for downloads compared with a checksum, whose CDN
+    /// host may change).
     AllowAnyHttps,
 }
 

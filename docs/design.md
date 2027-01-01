@@ -321,8 +321,8 @@ launcher that was started again goes on exactly like one that has just been star
    it automatically.
    - `"Check for updates"` at the top right fetches `https://nacapps.opensourcery.eu/update.toml`
      over HTTPS. Nothing touches the network until tapped; before a check, status cells stay blank.
-   - Bundled apps offer `"Update to <ver>"`, `"Install"`, `"Up to date"`, or an inactive
-     `"Needs launcher <min>"`. Unmanaged apps show their version and switches only.
+   - Bundled apps offer `"Update to <ver>"`, `"Install"`, or `"Up to date"`. Unmanaged apps show
+     their version and switches only.
    - Any bundled app with a local `.bak` folder shows its revert button immediately — offline and
      before any check.
    - All network and folder-swap work runs outside the launcher's main loop in a systemd template

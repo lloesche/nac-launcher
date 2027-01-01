@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use nac_apps::nacb::{extract_entry, is_arm32_elf, is_bundled_app, unpack_stream};
+use nac_apps::nacb::{extract_entry, is_bundled_app, unpack_stream};
 use nac_apps::{AppId, AppManifest, AppVersion};
 
 use crate::units::{RUNTIME_DIR, unit_name, write_unit_file};
@@ -215,7 +215,6 @@ pub struct UnitInstaller<S: ServiceControl = Systemctl> {
     pub systemd_dir: PathBuf,
     pub runtime_dir: PathBuf,
     pub launcher_bin: String,
-    pub require_arm_elf: bool,
     pub services: S,
 }
 
@@ -227,7 +226,6 @@ impl UnitInstaller<Systemctl> {
             systemd_dir: PathBuf::from(crate::units::SYSTEMD_RUN_DIR),
             runtime_dir: PathBuf::from(RUNTIME_DIR),
             launcher_bin,
-            require_arm_elf: cfg!(target_arch = "arm"),
             services: Systemctl,
         }
     }
@@ -263,9 +261,6 @@ impl<S: ServiceControl> PackageInstaller for UnitInstaller<S> {
     ) -> Result<String, String> {
         let setup_bytes = extract_entry(&nacb_bytes, "nac-launcher-setup")?
             .ok_or_else(|| "Launcher update package is missing nac-launcher-setup.".to_owned())?;
-        if self.require_arm_elf && !is_arm32_elf(&setup_bytes) {
-            return Err("Launcher updater binary is not a valid ARM executable.".to_owned());
-        }
 
         fs::create_dir_all(&self.runtime_dir)
             .map_err(|e| format!("Could not prepare runtime folder [{e}]."))?;
@@ -537,7 +532,6 @@ mod tests {
             systemd_dir,
             runtime_dir: root.join("run"),
             launcher_bin: "/mnt/mmc_ovip_rw/launcher/nac-launcher".to_owned(),
-            require_arm_elf: false,
             services: FakeServices { running: true, ..FakeServices::default() },
         };
         let id = AppId::parse("van-diesel").unwrap();
@@ -547,7 +541,6 @@ mod tests {
             version: AppVersion::parse("0.2.0").unwrap(),
             file: "van-diesel-0.2.0.nacb".to_owned(),
             sha256: "0".repeat(64),
-            min_launcher_version: AppVersion::parse("0.1.0").unwrap(),
         };
 
         // Failed state check or failed stop aborts before touching the live folder or leaking .stg.
@@ -597,9 +590,6 @@ mod tests {
     fn install_launcher_parses_done_line_and_rejects_missing_setup_or_missing_done() {
         let root = temp_root("install-launcher");
         let run_dir = root.join("run");
-        let mut elf = vec![0u8; 64];
-        elf[..6].copy_from_slice(b"\x7fELF\x01\x01");
-        elf[18..20].copy_from_slice(&[40, 0]);
 
         let pkg = LauncherPackage {
             version: AppVersion::parse("0.2.0").unwrap(),
@@ -607,32 +597,22 @@ mod tests {
             sha256: "0".repeat(64),
         };
         let good_nacb = encode_nacb(&[
-            ("nac-launcher-setup", 0o755, &elf),
-            ("launcher/nac-launcher", 0o755, &elf),
+            ("nac-launcher-setup", 0o755, b"setup"),
+            ("launcher/nac-launcher", 0o755, b"launcher"),
         ]);
-        let missing_setup_nacb = encode_nacb(&[("launcher/nac-launcher", 0o755, &elf)]);
+        let missing_setup_nacb = encode_nacb(&[("launcher/nac-launcher", 0o755, b"launcher")]);
 
         let mut inst = UnitInstaller {
             apps_dir: root.join("apps"),
             systemd_dir: root.join("systemd"),
             runtime_dir: run_dir.clone(),
             launcher_bin: "/mnt/mmc_ovip_rw/launcher/nac-launcher".to_owned(),
-            require_arm_elf: true,
             services: FakeServices::default(),
         };
 
         // Missing nac-launcher-setup fails before spawning.
         let err = inst.install_launcher(&pkg, missing_setup_nacb).unwrap_err();
         assert!(err.contains("missing nac-launcher-setup"), "{err}");
-        assert!(inst.services.log.is_empty());
-
-        // Non-ARM32 nac-launcher-setup is rejected before staging/spawning.
-        let bad_elf_nacb = encode_nacb(&[
-            ("nac-launcher-setup", 0o755, b"not-an-arm-elf"),
-            ("launcher/nac-launcher", 0o755, &elf),
-        ]);
-        let err_elf = inst.install_launcher(&pkg, bad_elf_nacb).unwrap_err();
-        assert!(err_elf.contains("valid ARM executable"), "{err_elf}");
         assert!(inst.services.log.is_empty());
 
         // Loose wm=01 prefix is rejected by parse_setup_done_line.
