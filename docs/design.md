@@ -163,6 +163,10 @@ service remembers at least five seconds after ignition on, or after connecting i
 car repeats its state all the time, so by then the memory is current. Until then the value is unknown;
 so it is while the ignition is off, without a connection, and where the car itself marks it as invalid.
 
+The cluster's view is the exception: what the service remembers counts at once, or the navigation's map
+would cover the app for five seconds at every start. An old view does no harm until the change comes,
+and after the five seconds it is read again, in case that was lost.
+
 The ignition is signal 334 (0 off, 1 on, 2 starting). 1 and 2 count at once, as the service never invents
 them. 0 counts when it is reported as a change, or when it is still 0 five seconds after connecting: a
 car that is on would have sent its state by then.
@@ -250,14 +254,15 @@ the view is a matter of chance, so the navigation's pop-up could stay away, too.
 The library therefore repeats the app's call, `SetMapViewMode` on the system bus, with the view that
 the cluster has at that moment. The navigation then asks again and gets the right answer. If that is
 no, the window manager tells us again that we may draw, and the library draws the picture anew, over
-the navigation's last one, even if it hasn't changed. The library makes the call 0.3 seconds after
-the last change of the cluster's view, or of ours: the app's picture was shown or hidden, or the
-screen was given back. So it hardly ever carries a view that the cluster has just left, and if it
-does, that change brings the next call. While the cluster shows nothing of the
-unit, there is no call. An app that ends makes its last call at once if its connection is ready. One
-that crashed can't, so the launcher makes the call seven seconds after an app with the top screen
-has gone; before that, the window manager still keeps the screen for it. Nothing waits for these
-calls, and if one fails, the next change brings the next one.
+the navigation's last one, even if it hasn't changed. The navigation can still draw one more map after
+that, so while an app is visible, the library draws an unchanged picture again once a second. The
+library makes the call 0.3 seconds after the last change of the cluster's view, or of ours: the
+app's picture was shown or hidden, or the screen was given back. So it hardly ever carries a view
+that the cluster has just left, and if it does, that change brings the next call. While the cluster
+shows nothing of the unit, there is no call. An app that ends makes its last call at once if its
+connection is ready. One that crashed can't, so the launcher makes the call seven seconds after an
+app with the top screen has gone; before that, the window manager still keeps the screen for it.
+Nothing waits for these calls, and if one fails, the next change brings the next one.
 
 A call to the window manager can take six seconds if it doesn't answer, and drawing takes time, too. So a
 thread of its own owns the window manager, OpenGL and the renderer. The loop hands it the wanted view

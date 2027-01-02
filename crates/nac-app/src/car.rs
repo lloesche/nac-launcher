@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::Health;
-use crate::signal::{self, IGNITION, Signal, SignalKey, SignalValue};
+use crate::signal::{self, CLUSTER_DISPLAY_MODE_ID, IGNITION, Signal, SignalKey, SignalValue};
 
 /// Minimum time after connecting, ignition on, or a press before a read counts as current.
 pub(crate) const NEW_READ_DELAY: Duration = Duration::from_secs(5);
@@ -55,6 +55,7 @@ struct Arrival {
 /// - Other signals are `None` (unknown) when disconnected, while ignition is unknown or off,
 ///   during the first 5 seconds after ignition on / connect / button press unless pushed as a
 ///   change since then, or when marked invalid by the car.
+/// - The cluster's view counts at once from any source, and is read again after these 5 seconds.
 #[derive(Debug)]
 pub struct Car {
     connected_since: Option<Instant>,
@@ -62,6 +63,8 @@ pub struct Car {
     min_fresh_at: HashMap<i32, Instant>,
     entries: HashMap<SignalKey, SignalValue>,
     arrivals: HashMap<SignalKey, VecDeque<Arrival>>,
+    /// The cluster's view was read too early to be certainly the present one.
+    view_unconfirmed: bool,
     step_now: Instant,
     /// Bit mask of signals requested by the app via [`Car::get`] or [`Car::arrivals`] so the
     /// runtime can subscribe lazily on first use.
@@ -80,6 +83,7 @@ impl Car {
             min_fresh_at: HashMap::new(),
             entries: HashMap::new(),
             arrivals: HashMap::new(),
+            view_unconfirmed: false,
             step_now: Instant::now(),
             requested_mask: AtomicU32::new(0),
             fast_poll: false,
@@ -266,6 +270,7 @@ impl Car {
         self.ignition = state;
         self.entries.clear();
         self.arrivals.clear();
+        self.view_unconfirmed = false;
         self.min_fresh_at.clear();
     }
 
@@ -364,7 +369,15 @@ impl Car {
         };
         let immediate_inhibit =
             signal::is_active_high_inhibit(id) && value == SignalValue::Bool(true);
-        if !immediate_inhibit && !is_new(source, now, floor) {
+        let new = is_new(source, now, floor);
+        if id == CLUSTER_DISPLAY_MODE_ID {
+            // An old view does no harm until the change comes, but without one the navigation's
+            // map would cover the app for five seconds at every start.
+            if !new && self.entries.contains_key(&key) && !self.view_unconfirmed {
+                return;
+            }
+            self.view_unconfirmed = !new;
+        } else if !immediate_inhibit && !new {
             return;
         }
 
@@ -372,10 +385,13 @@ impl Car {
     }
 
     pub(crate) fn next_poll_read_at(&self, signal_id: i32) -> Option<Instant> {
-        if self.entries.contains_key(&SignalKey::Sensor(signal_id)) {
-            return None;
+        let since = self.fresh_since(signal_id)?;
+        let is_view = signal_id == CLUSTER_DISPLAY_MODE_ID;
+        match self.entries.contains_key(&SignalKey::Sensor(signal_id)) {
+            false if is_view => Some(since),
+            true if !(is_view && self.view_unconfirmed) => None,
+            _ => Some(since + NEW_READ_DELAY),
         }
-        Some(self.fresh_since(signal_id)? + NEW_READ_DELAY)
     }
 }
 
@@ -604,6 +620,44 @@ mod tests {
         assert_eq!(car.get(STOP_START), None);
         car.apply_signal(stt_id, &[0], ValueSource::Read, t_rec + Duration::from_secs(5));
         assert_eq!(car.get(STOP_START), Some(StopStart::On));
+    }
+
+    #[test]
+    fn the_remembered_view_counts_at_once_until_a_change_or_a_later_read_corrects_it() {
+        use crate::signal::{CLUSTER_DISPLAY_MODE, IGNITION_ID, STOP_START_ID};
+
+        let t0 = Instant::now();
+        let early = t0 + Duration::from_millis(100);
+        let mut car = Car::new();
+        car.on_connected(t0);
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[1], ValueSource::Read, t0);
+        assert_eq!(car.get(CLUSTER_DISPLAY_MODE), None, "ignition unknown");
+
+        car.apply_signal(IGNITION_ID, &[1], ValueSource::Read, t0);
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[1], ValueSource::Read, early);
+        car.apply_signal(STOP_START_ID, &[0], ValueSource::Read, early);
+        assert_eq!(car.get(CLUSTER_DISPLAY_MODE), Some(1));
+        assert_eq!(car.get(STOP_START), None, "all others wait");
+
+        // Without a change, it is read again once the memory is current.
+        let due = t0 + NEW_READ_DELAY;
+        assert_eq!(car.next_poll_read_at(CLUSTER_DISPLAY_MODE_ID), Some(due));
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[3], ValueSource::Read, due);
+        assert_eq!(car.get(CLUSTER_DISPLAY_MODE), Some(3));
+        assert_eq!(car.next_poll_read_at(CLUSTER_DISPLAY_MODE_ID), None);
+
+        // After the next ignition on, a memory from before counts until the change comes.
+        let on = t0 + Duration::from_secs(60);
+        car.apply_signal(IGNITION_ID, &[0], ValueSource::Push, on - Duration::from_secs(30));
+        assert_eq!(car.get(CLUSTER_DISPLAY_MODE), None);
+        car.apply_signal(IGNITION_ID, &[1], ValueSource::Push, on);
+        assert_eq!(car.next_poll_read_at(CLUSTER_DISPLAY_MODE_ID), Some(on), "read at once");
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[3], ValueSource::Read, on);
+        assert_eq!(car.get(CLUSTER_DISPLAY_MODE), Some(3));
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[2], ValueSource::Push, on);
+        assert_eq!(car.next_poll_read_at(CLUSTER_DISPLAY_MODE_ID), None);
+        car.apply_signal(CLUSTER_DISPLAY_MODE_ID, &[3], ValueSource::Read, on);
+        assert_eq!(car.get(CLUSTER_DISPLAY_MODE), Some(2), "a late answer changes nothing");
     }
 
     #[test]

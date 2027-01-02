@@ -53,6 +53,9 @@ pub(crate) struct WorkerTimings {
     reopen_backoff_max: Duration,
     apply_backoff_min: Duration,
     apply_backoff_max: Duration,
+    /// After this time, an unchanged picture is presented again, in case somebody else has drawn
+    /// over it. `None` where a compositor keeps the pictures apart.
+    repeat_after: Option<Duration>,
 }
 
 #[cfg_attr(not(any(test, all(target_os = "linux", feature = "top-screen"))), allow(dead_code))]
@@ -64,6 +67,7 @@ impl WorkerTimings {
         reopen_backoff_max: Duration::from_secs(30),
         apply_backoff_min: Duration::from_millis(100),
         apply_backoff_max: Duration::from_secs(2),
+        repeat_after: Some(Duration::from_secs(1)),
     };
 }
 
@@ -464,7 +468,8 @@ impl TopScreen {
     /// `true` if handed over.
     ///
     /// Showing the same frame again costs next to nothing, so a caller simply repeats it at every
-    /// step: a paused picture then comes back by itself after a pop-up or a change of the view.
+    /// step: a paused picture then comes back by itself after a pop-up, a change of the view, or a
+    /// late frame of the navigation.
     pub fn draw_video(&mut self, mut frame: Nv12Frame) -> bool {
         let Some((width, height)) = self.canvas_size() else {
             return false;
@@ -536,8 +541,11 @@ impl TouchScreen {
     #[cfg(all(target_os = "linux", feature = "top-screen"))]
     pub fn start(surface_name: impl Into<String>, width: i32, height: i32) -> Self {
         let name = surface_name.into();
-        let timings =
-            WorkerTimings { poll_interval: Duration::from_millis(16), ..WorkerTimings::DEFAULT };
+        let timings = WorkerTimings {
+            poll_interval: Duration::from_millis(16),
+            repeat_after: None,
+            ..WorkerTimings::DEFAULT
+        };
         Self::start_with(
             (width.max(1) as u32, height.max(1) as u32),
             move || crate::wayland_egl::WaylandEglBackend::open(&name, width, height),
@@ -697,6 +705,7 @@ where
     let mut latest_video: Option<Nv12Frame> = None;
     let mut shown_canvas: Option<Canvas> = None;
     let mut shown_video_id: Option<u64> = None;
+    let mut shown_at = Instant::now();
     let mut last_video_clear_gen: u64 = 0;
     let mut touch_buf: Vec<ScreenTouch> = Vec::new();
     let mut last_timing: Option<SubmitTiming> = None;
@@ -888,7 +897,12 @@ where
                     && wanted_size == Some(canvas.pixel_size())
                 {
                     let cur_vid_id = latest_video.as_ref().map(|v| v.id);
-                    if shown_canvas.as_ref() == Some(canvas) && shown_video_id == cur_vid_id {
+                    let unchanged =
+                        shown_canvas.as_ref() == Some(canvas) && shown_video_id == cur_vid_id;
+                    // The navigation can draw one more map after it was told to stop. The apps
+                    // hand their picture over at every step, so it is here when its time comes.
+                    let repeat = timings.repeat_after.is_some_and(|t| shown_at.elapsed() >= t);
+                    if unchanged && !repeat {
                         recycle(latest_canvas.take());
                         latest_video = None;
                     } else {
@@ -901,6 +915,7 @@ where
                                 degraded = None;
                                 last_timing = Some(timing);
                                 shown_video_id = cur_vid_id;
+                                shown_at = Instant::now();
                                 latest_video = None;
                                 let presented = latest_canvas.take();
                                 recycle(std::mem::replace(&mut shown_canvas, presented));
@@ -1432,6 +1447,10 @@ mod tests {
     }
 
     fn start_mock(ctl: &Arc<MockControl>) -> TopScreen {
+        start_mock_repeating(ctl, None)
+    }
+
+    fn start_mock_repeating(ctl: &Arc<MockControl>, repeat_after: Option<Duration>) -> TopScreen {
         let ctl = Arc::clone(ctl);
         TopScreen::start_with(
             move || {
@@ -1440,7 +1459,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(ctl.open_delay_ms.load(Ordering::Acquire)));
                 Ok(MockBackend { ctl: Arc::clone(&ctl) })
             },
-            WorkerTimings::DEFAULT,
+            WorkerTimings { repeat_after, ..WorkerTimings::DEFAULT },
         )
     }
 
@@ -1546,6 +1565,32 @@ mod tests {
         show_until(TopView::Hidden, &[full, half]);
         show_until(TopView::Full, &[full, half, full]);
         assert_eq!(ctl.open_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn an_unchanged_picture_is_presented_again_after_a_while() {
+        const AGAIN: Duration = Duration::from_millis(200);
+        let dashboard = |screen: &mut TopScreen| {
+            screen.draw(|c| c.fill(Shape::circle((50.0, 50.0), 20.0), WHITE));
+        };
+        let paused_film = |screen: &mut TopScreen| {
+            screen.draw_video(film(1));
+        };
+        for hand_over in [&dashboard as &dyn Fn(&mut TopScreen), &paused_film] {
+            let ctl = MockControl::new();
+            let mut screen = start_mock_repeating(&ctl, Some(AGAIN));
+            let presented = || ctl.present_calls.load(Ordering::Acquire);
+            screen.set_view(TopView::Full);
+
+            // The same picture all the time, as an app hands it over at every step.
+            let start = Instant::now();
+            while presented() < 3 && start.elapsed() < PATIENCE {
+                hand_over(&mut screen);
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(presented() >= 3);
+            assert!(start.elapsed() >= 2 * AGAIN, "not at every step");
+        }
     }
 
     #[test]
@@ -1703,6 +1748,7 @@ mod tests {
             reopen_backoff_max: Duration::from_millis(2),
             apply_backoff_min: Duration::from_millis(1),
             apply_backoff_max: Duration::from_millis(2),
+            repeat_after: None,
         };
         let mut screen = TopScreen::start_with(
             move || {
@@ -1779,6 +1825,7 @@ mod tests {
             reopen_backoff_max: Duration::from_millis(20),
             apply_backoff_min: Duration::from_millis(5),
             apply_backoff_max: Duration::from_millis(10),
+            repeat_after: None,
         };
         let mut ts = TouchScreen::start_with(
             (800, 425),
