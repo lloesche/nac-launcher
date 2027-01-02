@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "nac-launcher"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nac-app",
  "nac-apps",
@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "nac-launcher-install"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nac-launcher-setup",
  "nac-ssh",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "nac-launcher-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nac-apps",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "nac-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "nac-draw",
